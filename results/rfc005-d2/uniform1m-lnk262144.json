@@ -1,0 +1,145 @@
+{
+ "tier": "t3",
+ "dataset": "synthetic uniform(-1, 1)",
+ "settings": {
+  "threads": 16,
+  "interval": 300,
+  "stall_interval": 10,
+  "stall_seconds": 90,
+  "stall_rate": 0,
+  "vec_chunk": 0,
+  "lnk_chunk": 0,
+  "profile": "sized",
+  "changes": "uniform",
+  "holdout": 0.1
+ },
+ "runs": [
+  {
+   "storage": "innodb",
+   "server": {
+    "version": "8.4.13",
+    "image": "mysql:8.4",
+    "profile": "sized",
+    "args": [
+     "--innodb-buffer-pool-size=16G",
+     "--innodb-redo-log-capacity=8G"
+    ]
+   },
+   "index": {
+    "rows": 1000000,
+    "dim": 768,
+    "options": "type=hnsw,dim=768,size=1311000,idcol=id,dist=L2,M=16,ef=100,threads=16,online=Y,storage=innodb"
+   },
+   "data_load_s": 98.2,
+   "build": {
+    "build_s": 319.1,
+    "stored_bytes": 3275886592,
+    "redo_bytes": 3424004608,
+    "data_bytes": 7731822080,
+    "save_ms": 78093,
+    "vector_chunks": 735,
+    "link_chunks": 504,
+    "upper_rows": 63002,
+    "save_bytes": 3216565248
+   },
+   "load": {
+    "load_s": [
+     36.87,
+     37.85,
+     36.74
+    ],
+    "same_results": true
+   },
+   "checkpoint": [
+    {
+     "change": "insert",
+     "n": 1000,
+     "apply_s": 2.0,
+     "checkpoints": 1,
+     "ckpt_ms": 3765,
+     "vector_chunks": 2,
+     "link_chunks": 505,
+     "upper_rows": 949,
+     "ckpt_bytes": 138447968,
+     "vector_nodes": 1000,
+     "link_nodes": 13098,
+     "link_groups": {
+      "1": 13098,
+      "16": 11177,
+      "64": 8539,
+      "256": 3713,
+      "2048": 489
+     },
+     "redo_bytes": 161804800,
+     "write_bytes_total": 1012396032
+    },
+    {
+     "change": "insert",
+     "n": 10000,
+     "apply_s": 19.2,
+     "checkpoints": 1,
+     "ckpt_ms": 2316,
+     "vector_chunks": 8,
+     "link_chunks": 510,
+     "upper_rows": 6222,
+     "ckpt_bytes": 166789732,
+     "vector_nodes": 10000,
+     "link_nodes": 76338,
+     "link_groups": {
+      "1": 76338,
+      "16": 41818,
+      "64": 15542,
+      "256": 3950,
+      "2048": 494
+     },
+     "redo_bytes": 228769280,
+     "write_bytes_total": 1129795584
+    },
+    {
+     "change": "update",
+     "n": 1000,
+     "apply_s": 6.9,
+     "checkpoints": 1,
+     "ckpt_ms": 51956,
+     "vector_chunks": 552,
+     "link_chunks": 510,
+     "upper_rows": 2058,
+     "ckpt_bytes": 2446847956,
+     "vector_nodes": 1000,
+     "link_nodes": 26568,
+     "link_groups": {
+      "1": 26568,
+      "16": 21671,
+      "64": 12659,
+      "256": 3944,
+      "2048": 494
+     },
+     "redo_bytes": 2625684992,
+     "write_bytes_total": 9853145088
+    },
+    {
+     "change": "update",
+     "n": 10000,
+     "apply_s": 55.0,
+     "checkpoints": 1,
+     "ckpt_ms": 53360,
+     "vector_chunks": 743,
+     "link_chunks": 510,
+     "upper_rows": 10124,
+     "ckpt_bytes": 3248119304,
+     "vector_nodes": 10000,
+     "link_nodes": 150283,
+     "link_groups": {
+      "1": 150283,
+      "16": 58082,
+      "64": 15797,
+      "256": 3950,
+      "2048": 494
+     },
+     "redo_bytes": 3557374464,
+     "write_bytes_total": 14427099136
+    }
+   ]
+  }
+ ]
+}

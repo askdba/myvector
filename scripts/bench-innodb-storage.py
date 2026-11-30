@@ -21,7 +21,13 @@ Measurements (--measure, default all):
             checkpointed
 
 Tiers (--tier): smoke 5k x 32, t1 100k x 128, t3 1M x 768 (synthetic), and
-t2 = an ann-benchmarks HDF5 file (--hdf5), e.g. fashion-mnist-784-euclidean.
+t2 = an ann-benchmarks HDF5 file (--hdf5), e.g. fashion-mnist-784-euclidean;
+its distance (euclidean or angular) sets the index's metric.
+
+The inserts and updates of the ckpt step are uniform random vectors by default.
+--changes heldout builds the index on a random 1 - --holdout share of an HDF5
+dataset and draws them from the rest (updates give existing rows held-out
+vectors), which is what an application adding its own kind of data does.
 
 Usage:
   python3 scripts/bench-innodb-storage.py --tier t1 \\
@@ -118,6 +124,9 @@ class Bench:
         self.res = {"storage": storage}
         self.trailer = None  # per-row trailer of the stored vector format
         self.rng = np.random.default_rng(42)
+        self.dist = "L2"
+        self.pool = None  # held-out vectors for the changes (--changes heldout)
+        self.pool_at = 0
 
     # ---- server ---------------------------------------------------------
     def start(self):
@@ -209,6 +218,41 @@ class Bench:
     def vectors(self, n):
         return self.rng.uniform(-1, 1, size=(n, self.dim)).astype("float32")
 
+    def change_vectors(self, n):
+        """Vectors for n inserts or updates: held-out rows of the dataset, each
+        used once, or uniform random ones."""
+        if self.pool is None:
+            return self.vectors(n)
+        if self.pool_at + n > len(self.pool):
+            raise RuntimeError("the held-out vectors are used up")
+        self.pool_at += n
+        return self.pool[self.pool_at - n:self.pool_at]
+
+    def exact_neighbors(self, base, queries, k):
+        """Row indexes (0-based, in load order) of each query's k nearest rows
+        of base, by a brute-force scan."""
+        cosine = self.dist == "Cosine"
+
+        def unit(a):
+            return a / np.maximum(np.linalg.norm(a, axis=1, keepdims=True), 1e-30)
+        q = unit(queries) if cosine else queries
+        qq = (q * q).sum(axis=1)[:, None]
+        best_d = np.full((len(q), k), np.inf)
+        best_i = np.zeros((len(q), k), dtype=np.int64)
+        for a in range(0, len(base), 100000):
+            b = base[a:a + 100000]
+            if cosine:
+                d = 1.0 - q @ unit(b).T
+            else:
+                d = qq - 2.0 * (q @ b.T) + (b * b).sum(axis=1)[None, :]
+            d_all = np.concatenate([best_d, d], axis=1)
+            i_all = np.concatenate(
+                [best_i, np.broadcast_to(np.arange(a, a + len(b)), d.shape)], axis=1)
+            top = np.argpartition(d_all, k, axis=1)[:, :k]
+            best_d = np.take_along_axis(d_all, top, axis=1)
+            best_i = np.take_along_axis(i_all, top, axis=1)
+        return best_i
+
     def create(self):
         t = self.tier
         if self.args.hdf5:
@@ -217,15 +261,42 @@ class Bench:
                 self.train = np.array(f["train"], dtype="float32")
                 self.test = np.array(f["test"], dtype="float32")[:200]
                 self.truth = np.array(f["neighbors"])[:200, :10]
+                distance = f.attrs.get("distance", "euclidean")
+            if isinstance(distance, bytes):
+                distance = distance.decode()
+            if distance not in ("euclidean", "angular"):
+                raise RuntimeError(f"unsupported dataset distance: {distance}")
+            self.dist = "Cosine" if distance == "angular" else "L2"
             self.dim = self.train.shape[1]
+            if self.dist == "Cosine":
+                # A zero vector has no direction: it cannot be a row of a
+                # cosine index. nytimes-256-angular has 239 of them.
+                keep = np.linalg.norm(self.train, axis=1) > 0
+                if not keep.all():
+                    self.res["zero_vectors_dropped"] = int((~keep).sum())
+                    self.train = self.train[keep]
+                    self.truth = self.exact_neighbors(self.train, self.test, 10)
             base = self.train
-            self.id_offset = 1  # row id = train index + 1
+            if self.args.changes == "heldout":
+                # Build on one part of the dataset and keep the rest for the
+                # inserts and updates: changes drawn from the data's own
+                # distribution. The split is random (some files are ordered).
+                perm = np.random.default_rng(7).permutation(len(self.train))
+                hold = int(len(self.train) * self.args.holdout)
+                need = sum(t["inserts"]) + sum(t["updates"])
+                if hold < need:
+                    raise RuntimeError(f"--holdout keeps {hold} vectors, the changes "
+                                       f"need {need}")
+                self.pool = self.train[perm[:hold]]
+                base = self.train[perm[hold:]]
+                self.truth = self.exact_neighbors(base, self.test, 10)
+                self.res["heldout"] = hold
         else:
             self.dim = t["dim"]
             base = None
         rows = len(base) if base is not None else t["rows"]
         extra = sum(t["inserts"]) + t["behind"] + 200000
-        opts = (f"type=hnsw,dim={self.dim},size={rows + extra},idcol=id,dist=L2,"
+        opts = (f"type=hnsw,dim={self.dim},size={rows + extra},idcol=id,dist={self.dist},"
                 f"M=16,ef=100,threads={self.args.threads},online=Y")
         if self.storage == "innodb":
             opts += ",storage=innodb"
@@ -268,11 +339,16 @@ class Bench:
         raise RuntimeError(f"index has {self.index_rows()} rows, table {self.rows}")
 
     def ckpt_lines(self):
-        """(seq, ms, vector chunks, link chunks, upper rows, bytes) of every
-        InnoDB checkpoint logged so far."""
+        """(seq, ms, vector chunks, link chunks, upper rows, bytes, then what
+        changed: vector nodes, link nodes, and the link groups those fall in
+        at group sizes 1, 16, 64, 256, 2048) of every InnoDB checkpoint logged
+        so far. The changed part is 0 from a build that does not log it."""
         pat = re.compile(r"checkpoint (\d+) written to InnoDB in (\d+) ms: (\d+) vector "
-                         r"chunks, (\d+) link chunks, (\d+) upper rows, (\d+) bytes")
-        return [tuple(int(x) for x in m.groups()) for m in pat.finditer(self.server_log())]
+                         r"chunks, (\d+) link chunks, (\d+) upper rows, (\d+) bytes"
+                         r"(?:\. Changed: (\d+) vector nodes, (\d+) link nodes in "
+                         r"(\d+)/(\d+)/(\d+)/(\d+)/(\d+) groups)?")
+        return [tuple(int(x or 0) for x in m.groups())
+                for m in pat.finditer(self.server_log())]
 
     def settled(self):
         """True when the stored index includes everything the server executed."""
@@ -418,7 +494,7 @@ class Bench:
             want = []
             for v in self.queries[:20]:
                 rows = self.sql("SELECT id FROM t ORDER BY myvector_distance(v, "
-                                f"{self.qtext(v)}, 'L2') LIMIT 10;")
+                                f"{self.qtext(v)}, '{self.dist}') LIMIT 10;")
                 want.append(set(int(x[0]) for x in rows))
         hits = sum(len(g & w) for g, w in zip(got, want))
         r["recall_at_10"] = round(hits / (10 * len(want)), 4)
@@ -451,7 +527,11 @@ class Bench:
                      vector_chunks=sum(x[2] for x in lines),
                      link_chunks=sum(x[3] for x in lines),
                      upper_rows=sum(x[4] for x in lines),
-                     ckpt_bytes=sum(x[5] for x in lines))
+                     ckpt_bytes=sum(x[5] for x in lines),
+                     vector_nodes=sum(x[6] for x in lines),
+                     link_nodes=sum(x[7] for x in lines),
+                     link_groups={str(g): sum(x[8 + i] for x in lines)
+                                  for i, g in enumerate((1, 16, 64, 256, 2048))})
         else:
             r["checkpoints"], r["ckpt_ms"] = self.file_checkpoint(file_seen)
         c1 = self.counters()
@@ -467,10 +547,10 @@ class Bench:
         out = []
         for n in self.tier["inserts"]:
             out.append(self.one_checkpoint(
-                "insert", n, lambda n=n: self.load_rows(self.vectors(n))))
+                "insert", n, lambda n=n: self.load_rows(self.change_vectors(n))))
         for n in self.tier["updates"]:
             ids = self.rng.choice(np.arange(1, self.next_id + 1), size=n, replace=False)
-            vecs = self.encode(self.vectors(n))
+            vecs = self.encode(self.change_vectors(n))
 
             def change(ids=ids, vecs=vecs):
                 q = "".join(f"UPDATE t SET v = UNHEX('{h}') WHERE id = {i};"
@@ -637,20 +717,34 @@ def main():
                          "tier's, chosen below what the index can apply)")
     ap.add_argument("--vec-chunk", type=int, default=0, help="vector chunk bytes (innodb)")
     ap.add_argument("--lnk-chunk", type=int, default=0, help="link chunk bytes (innodb)")
+    ap.add_argument("--changes", choices=("uniform", "heldout"), default="uniform",
+                    help="vectors of the inserts and updates of the ckpt step: uniform "
+                         "random, or (--hdf5) held-out rows of the dataset")
+    ap.add_argument("--holdout", type=float, default=0.1,
+                    help="share of the dataset kept out of the build for --changes heldout")
+    ap.add_argument("--inserts", help="insert counts of the ckpt step, e.g. 1000,10000")
+    ap.add_argument("--updates", help="update counts of the ckpt step")
     ap.add_argument("--workdir", default="/data/bench-p3")
     ap.add_argument("--output", default="bench-innodb-storage.json")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     if args.tier == "t2" and not args.hdf5:
         ap.error("--tier t2 needs --hdf5")
+    if args.changes == "heldout" and not args.hdf5:
+        ap.error("--changes heldout needs --hdf5")
+    tier = dict(TIERS[args.tier])
+    for key in ("inserts", "updates"):
+        if getattr(args, key) is not None:
+            tier[key] = [int(x) for x in getattr(args, key).split(",") if x]
     os.makedirs(args.workdir, exist_ok=True)
     result = {"tier": args.tier, "dataset": args.hdf5 or "synthetic uniform(-1, 1)",
               "settings": {k: getattr(args, k) for k in
                            ("threads", "interval", "stall_interval", "stall_seconds",
-                            "stall_rate", "vec_chunk", "lnk_chunk", "profile")},
+                            "stall_rate", "vec_chunk", "lnk_chunk", "profile",
+                            "changes", "holdout")},
               "runs": []}
     for storage in args.storage.split(","):
-        result["runs"].append(Bench(args, storage, TIERS[args.tier]).run())
+        result["runs"].append(Bench(args, storage, tier).run())
         os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
         with open(args.output, "w") as f:
             json.dump(result, f, indent=1)
