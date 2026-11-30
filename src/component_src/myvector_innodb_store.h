@@ -58,7 +58,7 @@ bool run(const std::function<bool(Session&, std::string*)>& fn, std::string* err
  * myvector_index_lnk_chunk_bytes in myvector.cnf). A build still limits them
  * to what max_allowed_packet allows. False if a value is out of range; the
  * targets are then unchanged. */
-constexpr size_t kMinChunkBytes = 4096;
+constexpr size_t kMinChunkBytes = 64;
 constexpr size_t kMaxChunkBytes = 256u << 20;
 bool set_chunk_targets(size_t vec_bytes, size_t lnk_bytes);
 

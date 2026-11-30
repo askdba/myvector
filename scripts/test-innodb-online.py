@@ -53,6 +53,8 @@ Part C, recovery edge cases:
       last checkpoint, as a clone or a restore does (empty Previous_gtids,
       the transactions in gtid_purged): the index is refused instead of
       loaded with those changes missing, and a rebuild recovers.
+  C7. myvector_index_lnk_chunk_bytes=64 stores one node per link row; a
+      checkpoint then writes one row per changed node, and logs that count.
 Plugin build: nothing to test (storage=innodb needs the component).
 
 Usage:
@@ -781,6 +783,33 @@ def main():
         ok, detail = verify(a)
         record("C6. a rebuild recovers", out.startswith("SUCCESS") and ok,
                f"{out[:50]} | {detail}")
+
+        # C7: one node per link row (the smallest chunk size).
+        for path in CONFIGS:
+            idle.sh(["docker", "exec", srv.name, "bash", "-c",
+                     f"sed -i '/_chunk_bytes/d' {path} && "
+                     f"echo 'myvector_index_lnk_chunk_bytes=64' >> {path}"])
+        set_interval(2)
+        n = Table(srv, "n", ",storage=innodb")
+        n.insert(500)
+        out = build(n)
+        per = srv.sql("SELECT lnk_chunk_nodes FROM myvector.index_meta WHERE index_name = "
+                      f"'{n.idx}';", db=None)
+        l0 = versions(n, "index_links", "chunk_id")
+        time.sleep(5)
+        m0 = meta(n)
+        n.update(1)
+        m1 = wait_checkpoint(n, m0)
+        l = versions(n, "index_links", "chunk_id") if m1 else (0, 0, 0, 0)
+        changed = re.findall(r"Changed: \d+ vector nodes, (\d+) link nodes in (\d+)/",
+                             srv.log())
+        ok, detail = verify(n)
+        record("C7. one node per link row: a checkpoint writes one row per changed node",
+               out.startswith("SUCCESS") and per == [["1"]] and l0[:2] == (500, 500) and
+               m1 is not None and 1 <= l[2] < 500 and l[:2] == (500, 500) and
+               bool(changed) and changed[-1] == (str(l[2]), str(l[2])) and ok,
+               f"{out[:40]} | nodes per row {per}; link rows {l0[0]} after the build; "
+               f"{l[2]} rewritten; log {changed[-1:]} | {detail}")
     except Exception as e:  # a crashed step: report it and show the log
         record("test run", False, f"{type(e).__name__}: {e}")
 
