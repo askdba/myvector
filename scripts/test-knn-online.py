@@ -167,7 +167,10 @@ def main():
         # C. online HNSW -> non-online KNN
         create("c", f"type=HNSW,dim={DIM},size=1000,online=Y,dist=L2")
         insert("c", 3)
-        build("c")
+        # The online HNSW registration must exist first, or the rebuild below
+        # has nothing to replace and C would prove nothing.
+        ok_hnsw, out_hnsw = build("c")
+        record("C0. setup: the online HNSW index builds", ok_hnsw, out_hnsw)
         srv.sql(f"ALTER TABLE c MODIFY {column(f'type=KNN,dim={DIM},dist=L2')};")
         ok, out = build("c")
         before = rows("c")
@@ -175,7 +178,7 @@ def main():
         control_step()
         after = rows("c")
         record("C. online HNSW changed to non-online KNN: INSERT not applied",
-               ok and before == 3 and after == 3,
+               ok_hnsw and ok and before == 3 and after == 3,
                f"build={out!r} rows {before} -> {after}")
 
         # D. HNSW with a lower-case online=y
