@@ -801,6 +801,12 @@ def main():
         n.update(1)
         m1 = wait_checkpoint(n, m0)
         l = versions(n, "index_links", "chunk_id") if m1 else (0, 0, 0, 0)
+        # The checkpoint is published before the rows it replaced are deleted.
+        for _ in range(20):
+            if not m1 or l[0] == l[1]:
+                break
+            time.sleep(0.5)
+            l = versions(n, "index_links", "chunk_id")
         changed = re.findall(r"Changed: \d+ vector nodes, (\d+) link nodes in (\d+)/",
                              srv.log())
         ok, detail = verify(n)
