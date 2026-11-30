@@ -1,0 +1,152 @@
+{
+ "tier": "t2",
+ "dataset": "/data/bench-datasets/fashion-mnist-784-euclidean.hdf5",
+ "settings": {
+  "threads": 16,
+  "interval": 300,
+  "stall_interval": 10,
+  "stall_seconds": 90,
+  "stall_rate": 0,
+  "vec_chunk": 0,
+  "lnk_chunk": 0,
+  "profile": "sized",
+  "changes": "heldout",
+  "holdout": 0.4
+ },
+ "runs": [
+  {
+   "storage": "innodb",
+   "server": {
+    "version": "8.4.13",
+    "image": "mysql:8.4",
+    "profile": "sized",
+    "args": [
+     "--innodb-buffer-pool-size=16G",
+     "--innodb-redo-log-capacity=8G"
+    ]
+   },
+   "heldout": 24000,
+   "index": {
+    "rows": 36000,
+    "dim": 784,
+    "options": "type=hnsw,dim=784,size=257000,idcol=id,dist=L2,M=16,ef=100,threads=16,online=Y,storage=innodb"
+   },
+   "data_load_s": 3.9,
+   "build": {
+    "build_s": 28.6,
+    "stored_bytes": 126373888,
+    "redo_bytes": 125368832,
+    "data_bytes": 276890624,
+    "save_ms": 2427,
+    "vector_chunks": 27,
+    "link_chunks": 19,
+    "upper_rows": 2202,
+    "save_bytes": 118093352
+   },
+   "load": {
+    "load_s": [
+     0.78,
+     0.78,
+     0.78
+    ],
+    "same_results": true
+   },
+   "search": {
+    "qps_1": 1300,
+    "qps_8": 9725,
+    "recall_at_10": 1.0,
+    "recall_queries": 200
+   },
+   "checkpoint": [
+    {
+     "change": "insert",
+     "n": 1000,
+     "apply_s": 0.8,
+     "checkpoints": 1,
+     "ckpt_ms": 338,
+     "vector_chunks": 2,
+     "link_chunks": 19,
+     "upper_rows": 797,
+     "ckpt_bytes": 12225344,
+     "vector_nodes": 1000,
+     "link_nodes": 12634,
+     "link_groups": {
+      "1": 12634,
+      "16": 2307,
+      "64": 579,
+      "256": 145,
+      "2048": 19
+     },
+     "redo_bytes": 17204736,
+     "write_bytes_total": 108130304
+    },
+    {
+     "change": "insert",
+     "n": 10000,
+     "apply_s": 5.8,
+     "checkpoints": 1,
+     "ckpt_ms": 790,
+     "vector_chunks": 9,
+     "link_chunks": 24,
+     "upper_rows": 2620,
+     "ckpt_bytes": 40920584,
+     "vector_nodes": 10000,
+     "link_nodes": 41312,
+     "link_groups": {
+      "1": 41312,
+      "16": 2938,
+      "64": 735,
+      "256": 184,
+      "2048": 23
+     },
+     "redo_bytes": 78218240,
+     "write_bytes_total": 403992576
+    },
+    {
+     "change": "update",
+     "n": 1000,
+     "apply_s": 7.2,
+     "checkpoints": 1,
+     "ckpt_ms": 2949,
+     "vector_chunks": 36,
+     "link_chunks": 24,
+     "upper_rows": 1380,
+     "ckpt_bytes": 154073320,
+     "vector_nodes": 1000,
+     "link_nodes": 24766,
+     "link_groups": {
+      "1": 24766,
+      "16": 2938,
+      "64": 735,
+      "256": 184,
+      "2048": 23
+     },
+     "redo_bytes": 172726784,
+     "write_bytes_total": 745504768
+    },
+    {
+     "change": "update",
+     "n": 10000,
+     "apply_s": 53.6,
+     "checkpoints": 1,
+     "ckpt_ms": 2191,
+     "vector_chunks": 36,
+     "link_chunks": 24,
+     "upper_rows": 2772,
+     "ckpt_bytes": 154171512,
+     "vector_nodes": 10000,
+     "link_nodes": 44344,
+     "link_groups": {
+      "1": 44344,
+      "16": 2938,
+      "64": 735,
+      "256": 184,
+      "2048": 23
+     },
+     "redo_bytes": 244623360,
+     "write_bytes_total": 1348935680
+    }
+   ]
+  }
+ ]
+}

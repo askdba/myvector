@@ -1,0 +1,152 @@
+{
+ "tier": "t2",
+ "dataset": "/data/bench-datasets/sift-128-euclidean.hdf5",
+ "settings": {
+  "threads": 16,
+  "interval": 300,
+  "stall_interval": 10,
+  "stall_seconds": 90,
+  "stall_rate": 0,
+  "vec_chunk": 0,
+  "lnk_chunk": 8448,
+  "profile": "sized",
+  "changes": "heldout",
+  "holdout": 0.1
+ },
+ "runs": [
+  {
+   "storage": "innodb",
+   "server": {
+    "version": "8.4.13",
+    "image": "mysql:8.4",
+    "profile": "sized",
+    "args": [
+     "--innodb-buffer-pool-size=16G",
+     "--innodb-redo-log-capacity=8G"
+    ]
+   },
+   "heldout": 100000,
+   "index": {
+    "rows": 900000,
+    "dim": 128,
+    "options": "type=hnsw,dim=128,size=1121000,idcol=id,dist=L2,M=16,ef=100,threads=16,online=Y,storage=innodb"
+   },
+   "data_load_s": 21.3,
+   "build": {
+    "build_s": 62.1,
+    "stored_bytes": 733089792,
+    "redo_bytes": 662083072,
+    "data_bytes": 1267201024,
+    "save_ms": 12132,
+    "vector_chunks": 112,
+    "link_chunks": 14063,
+    "upper_rows": 56704,
+    "save_bytes": 590912708
+   },
+   "load": {
+    "load_s": [
+     4.82,
+     4.86,
+     4.3
+    ],
+    "same_results": true
+   },
+   "search": {
+    "qps_1": 1355,
+    "qps_8": 9612,
+    "recall_at_10": 0.984,
+    "recall_queries": 200
+   },
+   "checkpoint": [
+    {
+     "change": "insert",
+     "n": 1000,
+     "apply_s": 0.8,
+     "checkpoints": 1,
+     "ckpt_ms": 2606,
+     "vector_chunks": 1,
+     "link_chunks": 9558,
+     "upper_rows": 1051,
+     "ckpt_bytes": 83828732,
+     "vector_nodes": 1000,
+     "link_nodes": 16826,
+     "link_groups": {
+      "1": 16826,
+      "16": 13926,
+      "64": 9558,
+      "256": 3484,
+      "2048": 440
+     },
+     "redo_bytes": 117204480,
+     "write_bytes_total": 950595584
+    },
+    {
+     "change": "insert",
+     "n": 10000,
+     "apply_s": 4.5,
+     "checkpoints": 1,
+     "ckpt_ms": 2809,
+     "vector_chunks": 2,
+     "link_chunks": 14234,
+     "upper_rows": 9744,
+     "ckpt_bytes": 129195332,
+     "vector_nodes": 10000,
+     "link_nodes": 152801,
+     "link_groups": {
+      "1": 152801,
+      "16": 53432,
+      "64": 14234,
+      "256": 3559,
+      "2048": 445
+     },
+     "redo_bytes": 191558656,
+     "write_bytes_total": 1316028416
+    },
+    {
+     "change": "update",
+     "n": 1000,
+     "apply_s": 5.8,
+     "checkpoints": 1,
+     "ckpt_ms": 9998,
+     "vector_chunks": 113,
+     "link_chunks": 13358,
+     "upper_rows": 2239,
+     "ckpt_bytes": 586734600,
+     "vector_nodes": 1000,
+     "link_nodes": 41045,
+     "link_groups": {
+      "1": 41045,
+      "16": 29434,
+      "64": 13358,
+      "256": 3559,
+      "2048": 445
+     },
+     "redo_bytes": 665719296,
+     "write_bytes_total": 2321178624
+    },
+    {
+     "change": "update",
+     "n": 10000,
+     "apply_s": 42.2,
+     "checkpoints": 1,
+     "ckpt_ms": 8513,
+     "vector_chunks": 113,
+     "link_chunks": 14235,
+     "upper_rows": 17453,
+     "ckpt_bytes": 595293784,
+     "vector_nodes": 10000,
+     "link_nodes": 330775,
+     "link_groups": {
+      "1": 330775,
+      "16": 56875,
+      "64": 14235,
+      "256": 3559,
+      "2048": 445
+     },
+     "redo_bytes": 706625536,
+     "write_bytes_total": 4322689024
+    }
+   ]
+  }
+ ]
+}
