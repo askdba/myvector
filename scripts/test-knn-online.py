@@ -21,6 +21,11 @@ Checks:
   D. HNSW with a lower-case online=y: an INSERT is applied.
   E. Component only: a non-online KNN index whose table is dropped is removed
      (the DROP handling of #286 must not depend on online=Y).
+  F. Component only, storage=innodb (RFC-005): a non-online InnoDB index whose
+     table is dropped is removed and its stored rows are tombstoned
+     (index_meta state 'dropped', no index rows left).
+  G. Component only: an online InnoDB index declared with a lower-case online=y
+     takes binlog INSERTs (the GTID-based path of #320).
 
 Usage:
   python3 scripts/test-knn-online.py --plugin-dir dist/plugin-8.4
@@ -197,6 +202,57 @@ def main():
         else:
             print("[SKIP] E: component only (the plugin's binlog listener does"
                   " not watch DROP statements)")
+
+        if component:
+            # storage=innodb needs GTID mode (test-innodb-storage.py does the
+            # same steps).
+            if srv.sql("SELECT @@GLOBAL.gtid_mode;", db=None)[0][0] != "ON":
+                srv.sql("SET PERSIST enforce_gtid_consistency = ON;", db=None)
+                for m in ("OFF_PERMISSIVE", "ON_PERMISSIVE", "ON"):
+                    srv.sql(f"SET PERSIST gtid_mode = {m};", db=None)
+
+            def meta(idx):
+                r = srv.sql("SELECT state, index_id FROM myvector.index_meta "
+                            f"WHERE index_name = '{idx}';", db=None)
+                return r[0] if r else None
+
+            def stored_rows(index_id):
+                return sum(int(srv.sql(
+                    f"SELECT COUNT(*) FROM myvector.{t} WHERE index_id = "
+                    f"{index_id};", db=None)[0][0])
+                    for t in ("index_vectors", "index_links", "index_upper"))
+
+            # F. non-online InnoDB index of a dropped table
+            create("f", f"type=HNSW,dim={DIM},size=1000,storage=innodb,dist=L2")
+            insert("f", 3)
+            ok, out = build("f")
+            m0 = meta("vtest.f.v")
+            srv.sql("DROP TABLE f;")
+            control_step()  # the listener has passed the DROP
+            m1 = meta("vtest.f.v")
+            left = stored_rows(m1[1]) if m1 else -1
+            evicted = re.search(r"Index vtest\.f\.v: its table was dropped",
+                                srv.log()) is not None
+            record("F. non-online InnoDB index of a dropped table: removed and"
+                   " tombstoned",
+                   ok and m0 is not None and m0[0] == "active" and evicted
+                   and m1 is not None and m1[0] == "dropped" and left == 0,
+                   f"build={out!r} meta {m0} -> {m1} stored_rows={left}"
+                   f" evicted={evicted}")
+
+            # G. online InnoDB index with a lower-case online=y
+            create("g", f"type=HNSW,dim={DIM},size=1000,storage=innodb,"
+                        f"online=y,dist=L2")
+            insert("g", 3)
+            ok, out = build("g")
+            insert("g", 2)
+            control_step()
+            got = wait_rows("g", 5, timeout=30)
+            record("G. online InnoDB index with online=y: INSERT applied",
+                   ok and got == 5, f"build={out!r} rows={got}")
+        else:
+            print("[SKIP] F, G: component only (storage=innodb needs the"
+                  " component)")
     except Exception as e:  # noqa: BLE001 - report and fail
         record("test ran to completion", False, repr(e))
     finally:
