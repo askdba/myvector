@@ -144,6 +144,23 @@
         }
     }
 
+    /* dirtyNodes() - the nodes changed since the flush lists were last
+     * cleared: whole nodes (new, or a new vector), level-0 links only, and
+     * upper-level links (RFC-005 4.4: the checkpoint's write set). */
+    void dirtyNodes(std::set<tableint> &full, std::set<tableint> &level0,
+                    std::set<tableint> &upper)
+    {
+        for (int i = 0; i < FLUSH_LIST_PARTS; i++)
+        {
+            std::unique_lock <std::mutex> locklist(m_flushListMutex[i]);
+            full.insert(m_nodeUpdates[i].begin(), m_nodeUpdates[i].end());
+            level0.insert(m_nodeLinksLevel0Updates[i].begin(),
+                          m_nodeLinksLevel0Updates[i].end());
+            upper.insert(m_nodeLinksLevelGt0Updates[i].begin(),
+                         m_nodeLinksLevelGt0Updates[i].end());
+        }
+    }
+
     typedef enum
     {
         CKPT_BEGIN_INCR_PASS1  = 10001,
@@ -207,6 +224,9 @@
 
         setCheckPointId(ckptid2);
         setCheckPointComplete(hnswFile);
+        /* setCheckPointComplete() forgets the id once it is written. The
+         * loader needs it: it is where the index follows the binlog from. */
+        setCheckPointId(ckptid2);
     }
 
     void makeIndexConsistent(const std::string & hnswFile, bool & consistent,
@@ -269,6 +289,7 @@
                       "recovery is required.", hnswFile.c_str());
         setCheckPointId(ckptid);
         doRecovery(hnswFile);
+        setCheckPointId(ckptid);  // doRecovery() ends by forgetting it, see below
         consistent = true;
       }
 
@@ -277,9 +298,17 @@
                       "not required.", hnswFile.c_str());
         setCheckPointId(ckptid);
         setCheckPointComplete(hnswFile);
+        setCheckPointId(ckptid);
         consistent = true;
       }
 
+      /* Every branch that leaves the index consistent must also leave its
+       * checkpoint id set: the caller reads the binlog position (or refresh
+       * timestamp) the index stands at from it. The recovery branches used
+       * to return with the id reset by setCheckPointComplete(), so after a
+       * checkpoint interrupted by a crash the index was loaded with no
+       * position, and every later row change was skipped as "older" until
+       * the next restart (#327). */
       return;
       
     } // makeIndexConsistent()
@@ -514,27 +543,26 @@
         unsigned int linkListSize =
           element_levels_[nodeId] > 0 ? size_links_per_element_ * element_levels_[nodeId] : 0;
         if (linkListSize) {
-            size_t datafileOfs = 0;
-            if (m_linksOffsetsInFile.find(nodeId) == m_linksOffsetsInFile.end()) {
-              // first time addition of this node
+            /* A node already in the files is rewritten in place; a new one
+             * gets a directory entry and its links at the end of the data
+             * file. "Already in the files" is whether the node is in the
+             * offsets map, not whether its offset is non-zero: the first node
+             * of the data file is at offset 0, and treating that as "new"
+             * appended a second copy of its links with no directory entry,
+             * after which every node added later was read from the wrong
+             * place at the next load. */
+            auto known = m_linksOffsetsInFile.find(nodeId);
+            if (known == m_linksOffsetsInFile.end()) {
               Lseek(linksDirOutput, 0, SEEK_END, linksLocation);
               Write(linksDirOutput, &nodeId, sizeof(nodeId),
                     linksLocation, __LINE__);
               Write(linksDirOutput, &linkListSize, sizeof(linkListSize), 
                     linksLocation, __LINE__);
-              /// MYVEC_LOG_DEBUG("Flushing new gt0 node %lu.", nodeId);
+              m_linksOffsetsInFile[nodeId] =
+                  Lseek(linksDataOutput, 0, SEEK_END, linksDataLocation);
             }
             else {
-              datafileOfs = m_linksOffsetsInFile[nodeId];
-            }
-            if (datafileOfs)
-               Lseek(linksDataOutput, datafileOfs, SEEK_SET, linksDataLocation);
-            else
-            {
-               Lseek(linksDataOutput, 0, SEEK_END, linksDataLocation);
-               m_linksOffsetsInFile[nodeId] = Lseek(linksDataOutput, 0, SEEK_CUR, linksDataLocation);
-               /// MYVEC_LOG_DEBUG("Writing Gt0 links of node %lu, size %lu, file offset %lu.",
-               ///            nodeId, linkListSize, m_linksOffsetsInFile[nodeId]);
+              Lseek(linksDataOutput, known->second, SEEK_SET, linksDataLocation);
             }
             Write(linksDataOutput, linkLists_[nodeId], linkListSize, linksDataLocation, __LINE__);
         }
@@ -647,15 +675,19 @@
 
       // Restarting after crash - read & load the offsets map for links gt 0
       size_t current_data_pos = 0;
+      size_t dirEntries = 0;
       std::map<tableint, size_t> gt0linksOffsetsInFile; // temporary
       std::ifstream inputLinksDir(linksLocation, std::ios::binary);
       while (inputLinksDir.good()) {
             unsigned int nodeID = 0,linkListSize = 0;
             readBinaryPOD(inputLinksDir, nodeID);
             readBinaryPOD(inputLinksDir, linkListSize);
+            if (!inputLinksDir.good() || !linkListSize)
+              break;  // end of the directory, not an entry for node 0
             
             gt0linksOffsetsInFile[nodeID] = current_data_pos;
             current_data_pos = current_data_pos + linkListSize;
+            dirEntries++;
       }
       inputLinksDir.close();
 
@@ -664,6 +696,19 @@
       int linksDirOutput  = Open(linksLocation.c_str(), O_RDWR);
       int linksDataOutput = Open(linksDataLocation.c_str(), O_RDWR);
 
+      /* The interrupted pass 2 appended a directory entry and then a list
+       * for each new node, and synced both files only at its end. After a
+       * host crash either file can end with a part of that: a list with no
+       * directory entry, or half an entry. This replay appends the new nodes
+       * again, so first cut both files back to what the directory's whole
+       * entries account for; otherwise the data file ends up longer than its
+       * directory says, which the loader refuses. */
+      if (ftruncate(linksDirOutput,
+                    (off_t)(dirEntries * 2 * sizeof(unsigned int))) != 0 ||
+          ftruncate(linksDataOutput, (off_t)current_data_pos) != 0)
+          throw std::runtime_error("Index recovery failed: cannot truncate the "
+                                   "links files to their last complete entry");
+
       /* ordered map is important for levelGt0NodesLists */
 
       Lseek(linksDirOutput, 0, SEEK_SET, linksLocation);
@@ -671,24 +716,21 @@
         tableint nodeId = iter.first;
         unsigned int linkListSize = iter.second.size();
         if (linkListSize) {
-            size_t datafileOfs = 0;
-            if (gt0linksOffsetsInFile.find(nodeId) == gt0linksOffsetsInFile.end()) {
+            /* As in doCheckPoint(): in the map means in the files, whatever
+             * the offset (the first node's is 0). */
+            auto known = gt0linksOffsetsInFile.find(nodeId);
+            if (known == gt0linksOffsetsInFile.end()) {
               // First time addition of this node - ordered map is key
               Lseek(linksDirOutput, 0, SEEK_END, linksLocation);
               Write(linksDirOutput, &nodeId, sizeof(nodeId),
                     linksLocation, __LINE__);
               Write(linksDirOutput, &linkListSize, sizeof(linkListSize), 
                     linksLocation, __LINE__);
+              gt0linksOffsetsInFile[nodeId] =
+                  Lseek(linksDataOutput, 0, SEEK_END, linksDataLocation);
             }
             else {
-              datafileOfs = gt0linksOffsetsInFile[nodeId];
-            }
-            if (datafileOfs)
-               Lseek(linksDataOutput, datafileOfs, SEEK_SET, linksDataLocation);
-            else
-            {
-               Lseek(linksDataOutput, 0, SEEK_END, linksDataLocation);
-               gt0linksOffsetsInFile[nodeId] = Lseek(linksDataOutput, 0, SEEK_CUR, linksDataLocation);
+              Lseek(linksDataOutput, known->second, SEEK_SET, linksDataLocation);
             }
             std::vector<unsigned char> li = iter.second;
             Write(linksDataOutput, li.data(), linkListSize, linksDataLocation, __LINE__);
@@ -853,6 +895,12 @@
         std::string linksDataLocation = hnswFileName + ".links.data";
         int gt0LinksDataF = Open(linksDataLocation.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
 
+        /* The files now hold exactly these nodes, at these offsets: later
+         * checkpoints rewrite them in place. (The map used to be filled only
+         * by a load, so the first checkpoint after a build added every changed
+         * node to the files a second time.) */
+        m_linksOffsetsInFile.clear();
+        size_t dataPos = 0;
         for (size_t i = 0; i < cur_element_count; i++) {
             unsigned int linkListSize = element_levels_[i] > 0 ? 
               (size_links_per_element_ * element_levels_[i]) : 0;
@@ -864,6 +912,8 @@
               Write(gt0LinksF, &linkListSize, sizeof(linkListSize), linksLocation, __LINE__);
 
               Write(gt0LinksDataF, linkLists_[i], linkListSize, linksDataLocation, __LINE__);
+              m_linksOffsetsInFile[nodeID] = dataPos;
+              dataPos += linkListSize;
             }
         }
         Fsync(gt0LinksF, linksLocation);
@@ -878,25 +928,16 @@
     } // saveIndex()
 
 
-    void loadIndex(const std::string &location, SpaceInterface<dist_t> *s, size_t max_elements_i = 0) {
-        size_t ts = 0;
-        bool bConsistent = true;
-        makeIndexConsistent(location, bConsistent, ts);
-        std::ifstream input(location, std::ios::binary);
+    /* Largest plausible graph level; the same ceiling for maxlevel_ and for a
+     * node's number of upper-level link lists. */
+    static constexpr int kMaxSaneLevel = 256;
 
-        if (!input.is_open())
-            throw std::runtime_error("Cannot open file");
-
-        clear();
-        // get file size:
-        input.seekg(0, input.end);
-        std::streampos total_filesize = input.tellg();
-        input.seekg(0, input.beg);
-
-        readBinaryPOD(input, offsetLevel0_);
-        readBinaryPOD(input, max_elements_);
-        readBinaryPOD(input, cur_element_count);
-
+    /* validateHeader - check the header fields of a saved index (read from a
+     * file or from InnoDB storage, RFC-005) before they size any allocation,
+     * and recompute the fields derived from maxM0_ and the space instead of
+     * trusting them. Throws std::runtime_error. max_elements_i is a
+     * caller-supplied floor for the capacity. */
+    void validateHeader(SpaceInterface<dist_t> *s, size_t max_elements_i) {
         /* Every size/count field read above (and the three below) comes
          * straight from the file via readBinaryPOD, a raw stream read with no
          * validation whatsoever -- a corrupted or maliciously crafted header
@@ -927,12 +968,6 @@
                 "Index seems to be corrupted or unsupported "
                 "(max_elements_ exceeds the internal id range)");
 
-        readBinaryPOD(input, size_data_per_element_);
-        readBinaryPOD(input, label_offset_);  // recomputed below, not trusted
-        readBinaryPOD(input, offsetData_);    // recomputed below, not trusted
-        readBinaryPOD(input, maxlevel_);
-        readBinaryPOD(input, enterpoint_node_);
-
         /* Neither was validated before, yet both are dereferenced
          * unconditionally on the very first search after load whenever
          * cur_element_count > 0 (searchKnnEf's layer-descent loop indexes
@@ -943,20 +978,15 @@
          * PR #235). maxlevel_ is the graph's top layer index, which for any
          * practical element count/M is at most a few dozen in expectation;
          * enterpoint_node_ must name an actual existing element. */
-        constexpr int kMaxSaneLevel = 256;
-        if (maxlevel_ < 0 || maxlevel_ > kMaxSaneLevel)
+        /* An empty graph is saved with maxlevel_ = -1 (no entry point yet). */
+        bool empty_sentinel = cur_element_count == 0 && maxlevel_ == -1;
+        if ((maxlevel_ < 0 && !empty_sentinel) || maxlevel_ > kMaxSaneLevel)
             throw std::runtime_error(
                 "Index seems to be corrupted or unsupported (maxlevel_ out of range)");
         if (cur_element_count > 0 && enterpoint_node_ >= cur_element_count)
             throw std::runtime_error(
                 "Index seems to be corrupted or unsupported "
                 "(enterpoint_node_ out of range)");
-
-        readBinaryPOD(input, maxM_);
-        readBinaryPOD(input, maxM0_);
-        readBinaryPOD(input, M_);
-        readBinaryPOD(input, mult_);
-        readBinaryPOD(input, ef_construction_);
 
         /* mult_ is never validated, yet every future INSERT's getRandomLevel
          * computes (int)(-log(uniform())*mult_): a NaN or non-positive value
@@ -1027,6 +1057,145 @@
                 "Index seems to be corrupted or unsupported "
                 "(size_data_per_element_ inconsistent with maxM0_/data size)");
 
+        if (max_elements_ > 0 &&
+            size_data_per_element_ >
+                (std::numeric_limits<size_t>::max() / max_elements_))
+            throw std::runtime_error(
+                "Index seems to be corrupted or unsupported (size overflow)");
+    }
+
+    /* allocateForLoad - allocate everything but data_level0_memory_ for a graph
+     * of max_elements_ nodes, after validateHeader() and once
+     * data_level0_memory_ holds cur_element_count records; register their labels
+     * and give every node level 0 until setUpperLinks() says otherwise. */
+    void allocateForLoad() {
+        size_t max_elements = max_elements_;
+        size_links_per_element_ = maxM_ * sizeof(tableint) + sizeof(linklistsizeint);
+
+        std::vector<std::mutex>(max_elements).swap(link_list_locks_);
+        std::vector<std::mutex>(MAX_LABEL_OPERATION_LOCKS).swap(label_op_locks_);
+
+        visited_list_pool_.reset(new VisitedListPool(1, max_elements));
+
+        linkLists_ = (char **) malloc(sizeof(void *) * max_elements);
+        if (linkLists_ == nullptr)
+            throw std::runtime_error("Not enough memory: loadIndex failed to allocate linklists");
+        element_levels_ = std::vector<int>(max_elements);
+        revSize_ = 1.0 / mult_;
+        ef_ = 10;
+        for (size_t i = 0; i < cur_element_count; i++) {
+            label_lookup_[getExternalLabel(i)] = i;
+            element_levels_[i] = 0;
+            linkLists_[i] = nullptr;
+        }
+
+    }
+
+    /* checkUpperLinks - reject a node id or link-list size that a real save
+     * never writes, before anything is allocated from it. Throws
+     * std::runtime_error. */
+    void checkUpperLinks(size_t nodeID, size_t linkListSize) {
+        /* nodeID comes straight from storage, with no bound check --
+         * element_levels_ and linkLists_ are both allocated to exactly
+         * max_elements entries, so an out-of-range nodeID here is an
+         * out-of-bounds heap write (audit run-1, Slice 4). Bound against
+         * cur_element_count, not max_elements: a real save never writes a link
+         * record for a nodeID that is not an actual element, and clear() only
+         * frees linkLists_[i] for i < cur_element_count, so an in-capacity but
+         * out-of-count nodeID would otherwise malloc a buffer nothing ever frees
+         * again (review of audit run-1, Slice 4: PR #235). */
+        if (nodeID >= cur_element_count)
+            throw std::runtime_error(
+                "Index links file seems to be corrupted "
+                "(nodeID out of range)");
+
+        /* linkListSize is always a whole number of levels'-worth of neighbor
+         * slots in a real save (size_links_per_element_ is the per-level
+         * stride); a non-multiple either indicates corruption or -- since
+         * element_levels_[nodeID] then truncates to 0 even though
+         * linkLists_[nodeID] still gets a real allocation -- makes clear()'s own
+         * `if (element_levels_[i] > 0) free(linkLists_[i])` cleanup loop skip
+         * freeing it, leaking that buffer on every failed load/retry. Also
+         * reject an implausibly large value (bounded by the same sane level
+         * ceiling as maxlevel_) before anything is sized off it (review of
+         * audit run-1, Slice 4: PR #235). */
+        if (linkListSize == 0 || linkListSize % size_links_per_element_ != 0 ||
+            linkListSize / size_links_per_element_ > (size_t)kMaxSaneLevel)
+            throw std::runtime_error(
+                "Index links file seems to be corrupted "
+                "(linkListSize inconsistent with maxM_)");
+    }
+
+    /* setUpperLinks - install node nodeID's links of levels 1..L (len bytes,
+     * L = len / size_links_per_element_), after checkUpperLinks(). Throws
+     * std::runtime_error; the caller frees the graph with clear(). */
+    void setUpperLinks(size_t nodeID, const char *links, size_t len) {
+        checkUpperLinks(nodeID, len);
+        element_levels_[nodeID] = (int)(len / size_links_per_element_);
+        free(linkLists_[nodeID]);  // files written before the fix can list a node twice
+        linkLists_[nodeID] = (char *) malloc(len);
+        if (linkLists_[nodeID] == nullptr)
+            throw std::runtime_error("Not enough memory: loadIndex failed to allocate linklist");
+        memcpy(linkLists_[nodeID], links, len);
+    }
+
+    /* finishLoad - final consistency check and the deleted-node count, once
+     * every node's links are in place. Throws std::runtime_error. */
+    void finishLoad() {
+        /* maxlevel_/enterpoint_node_ were already checked against
+         * cur_element_count above, but that alone doesn't confirm the graph
+         * data agrees with the claimed top level: a maxlevel_ naming a level
+         * the entry point was never actually given a link list for (the
+         * .links loop just above leaves element_levels_[i] at its default of
+         * 0 for any node it never saw a record for) makes the next search's
+         * layer-descent loop call get_linklist() against a null linkLists_
+         * slot (review of audit run-1, Slice 4: PR #235). */
+        if (cur_element_count > 0 && maxlevel_ > element_levels_[enterpoint_node_])
+            throw std::runtime_error(
+                "Index seems to be corrupted or unsupported "
+                "(maxlevel_ inconsistent with enterpoint_node_'s real level)");
+
+        for (size_t i = 0; i < cur_element_count; i++) {
+            if (isMarkedDeleted(i)) {
+                num_deleted_ += 1;
+                if (allow_replace_deleted_) deleted_elements.insert(i);
+            }
+        }
+
+    }
+
+    void loadIndex(const std::string &location, SpaceInterface<dist_t> *s, size_t max_elements_i = 0) {
+        size_t ts = 0;
+        bool bConsistent = true;
+        makeIndexConsistent(location, bConsistent, ts);
+        std::ifstream input(location, std::ios::binary);
+
+        if (!input.is_open())
+            throw std::runtime_error("Cannot open file");
+
+        clear();
+        // get file size:
+        input.seekg(0, input.end);
+        std::streampos total_filesize = input.tellg();
+        input.seekg(0, input.beg);
+
+        readBinaryPOD(input, offsetLevel0_);
+        readBinaryPOD(input, max_elements_);
+        readBinaryPOD(input, cur_element_count);
+        readBinaryPOD(input, size_data_per_element_);
+        readBinaryPOD(input, label_offset_);  // recomputed by validateHeader()
+        readBinaryPOD(input, offsetData_);    // recomputed by validateHeader()
+        readBinaryPOD(input, maxlevel_);
+        readBinaryPOD(input, enterpoint_node_);
+        readBinaryPOD(input, maxM_);
+        readBinaryPOD(input, maxM0_);
+        readBinaryPOD(input, M_);
+        readBinaryPOD(input, mult_);
+        readBinaryPOD(input, ef_construction_);
+
+        validateHeader(s, max_elements_i);
+        size_t max_elements = max_elements_;
+
         /* Structural consistency check the in-memory HierarchicalNSW::loadIndex
          * (hnswalg.h) has and this disk-persistence fork had disabled via
          * #if 0 -- reimplemented here for the three-file disk format (the
@@ -1052,12 +1221,6 @@
             throw std::runtime_error(
                 "Index seems to be corrupted or unsupported "
                 "(file too small for declared element count)");
-        if (max_elements > 0 &&
-            size_data_per_element_ >
-                (std::numeric_limits<size_t>::max() / max_elements))
-            throw std::runtime_error(
-                "Index seems to be corrupted or unsupported (size overflow)");
-
         data_level0_memory_ = (char *) malloc(max_elements * size_data_per_element_);
         if (data_level0_memory_ == nullptr)
             throw std::runtime_error("Not enough memory: loadIndex failed to allocate level0");
@@ -1081,24 +1244,7 @@
                 "Index seems to be corrupted or unsupported (short read)");
         }
 
-        size_links_per_element_ = maxM_ * sizeof(tableint) + sizeof(linklistsizeint);
-
-        std::vector<std::mutex>(max_elements).swap(link_list_locks_);
-        std::vector<std::mutex>(MAX_LABEL_OPERATION_LOCKS).swap(label_op_locks_);
-
-        visited_list_pool_.reset(new VisitedListPool(1, max_elements));
-
-        linkLists_ = (char **) malloc(sizeof(void *) * max_elements);
-        if (linkLists_ == nullptr)
-            throw std::runtime_error("Not enough memory: loadIndex failed to allocate linklists");
-        element_levels_ = std::vector<int>(max_elements);
-        revSize_ = 1.0 / mult_;
-        ef_ = 10;
-        for (size_t i = 0; i < cur_element_count; i++) {
-            label_lookup_[getExternalLabel(i)] = i;
-            element_levels_[i] = 0;
-            linkLists_[i] = nullptr;
-        }
+        allocateForLoad();
 
         /* By this point data_level0_memory_/linkLists_ are both allocated and
          * every linkLists_[i] for i < cur_element_count is either nullptr or
@@ -1121,6 +1267,7 @@
             }
 
             size_t current_data_pos = 0;
+            std::vector<char> buf;
             while (inputLinksDir.good()) {
                 unsigned int nodeID = 0,linkListSize = 0;
                 readBinaryPOD(inputLinksDir, nodeID);
@@ -1129,45 +1276,9 @@
                 if (!inputLinksDir.good() || !linkListSize)
                   break;
 
-                /* nodeID comes straight from the .links file via readBinaryPOD,
-                 * with no bound check -- element_levels_ and linkLists_ are both
-                 * allocated to exactly max_elements entries, so an out-of-range
-                 * nodeID here is a file-controlled out-of-bounds heap write
-                 * (audit run-1, Slice 4). Bound against cur_element_count, not
-                 * max_elements: a real save never writes a link record for a
-                 * nodeID that is not an actual element, and clear() only frees
-                 * linkLists_[i] for i < cur_element_count, so an in-capacity but
-                 * out-of-count nodeID would otherwise malloc a buffer nothing
-                 * ever frees again (review of audit run-1, Slice 4: PR #235). */
-                if (nodeID >= cur_element_count)
-                    throw std::runtime_error(
-                        "Index links file seems to be corrupted "
-                        "(nodeID out of range)");
-
-                /* linkListSize is always a whole number of levels'-worth of
-                 * neighbor slots in a real save (size_links_per_element_ is
-                 * the per-level stride); a non-multiple either indicates
-                 * corruption or -- since element_levels_[nodeID] below then
-                 * truncates to 0 even though linkLists_[nodeID] still gets a
-                 * real allocation -- makes clear()'s own `if
-                 * (element_levels_[i] > 0) free(linkLists_[i])` cleanup loop
-                 * skip freeing it, leaking that buffer on every failed
-                 * load/retry. Also reject an implausibly large value
-                 * (bounded by the same sane level ceiling as maxlevel_)
-                 * before the malloc below sizes off it (review of audit
-                 * run-1, Slice 4: PR #235). */
-                if (linkListSize % size_links_per_element_ != 0 ||
-                    linkListSize / size_links_per_element_ >
-                        (unsigned int)kMaxSaneLevel)
-                    throw std::runtime_error(
-                        "Index links file seems to be corrupted "
-                        "(linkListSize inconsistent with maxM_)");
-
-                element_levels_[nodeID] = linkListSize / size_links_per_element_;
-                linkLists_[nodeID] = (char *) malloc(linkListSize);
-                if (linkLists_[nodeID] == nullptr)
-                   throw std::runtime_error("Not enough memory: loadIndex failed to allocate linklist");
-                inputLinksData.read(linkLists_[nodeID], linkListSize);
+                checkUpperLinks(nodeID, linkListSize);  // before sizing buf
+                buf.resize(linkListSize);
+                inputLinksData.read(buf.data(), linkListSize);
                 /* A .links.data sidecar shorter than what .links declares would
                  * otherwise leave the tail of this buffer as uninitialized heap
                  * memory, later read as neighbor ids during ordinary graph
@@ -1176,9 +1287,21 @@
                     throw std::runtime_error(
                         "Index links data file seems to be corrupted "
                         "(short read)");
+                setUpperLinks(nodeID, buf.data(), linkListSize);
                 m_linksOffsetsInFile[nodeID] = current_data_pos;
                 current_data_pos = current_data_pos + linkListSize;
             } // while
+            /* The data file must end where the directory says: every list is
+             * found by adding up the directory's sizes. Files written before
+             * the offset fix in doCheckPoint() can hold a second copy of the
+             * first node's list that no directory entry covers; the lists
+             * after it were then read from the wrong place, and can still
+             * look like valid neighbor lists. Such a file is longer than its
+             * directory accounts for. */
+            if (inputLinksData.peek() != std::ifstream::traits_type::eof())
+                throw std::runtime_error(
+                    "Index links data file seems to be corrupted "
+                    "(more data than its directory lists)");
             inputLinksDir.close();
             inputLinksData.close();
         } catch (...) {
@@ -1186,24 +1309,16 @@
             throw;
         }
 
-        /* maxlevel_/enterpoint_node_ were already checked against
-         * cur_element_count above, but that alone doesn't confirm the graph
-         * data agrees with the claimed top level: a maxlevel_ naming a level
-         * the entry point was never actually given a link list for (the
-         * .links loop just above leaves element_levels_[i] at its default of
-         * 0 for any node it never saw a record for) makes the next search's
-         * layer-descent loop call get_linklist() against a null linkLists_
-         * slot (review of audit run-1, Slice 4: PR #235). */
-        if (cur_element_count > 0 && maxlevel_ > element_levels_[enterpoint_node_])
-            throw std::runtime_error(
-                "Index seems to be corrupted or unsupported "
-                "(maxlevel_ inconsistent with enterpoint_node_'s real level)");
-
-        for (size_t i = 0; i < cur_element_count; i++) {
-            if (isMarkedDeleted(i)) {
-                num_deleted_ += 1;
-                if (allow_replace_deleted_) deleted_elements.insert(i);
-            }
+        finishLoad();
+        /* Searches and inserts follow neighbor ids without checking them, so
+         * a graph with a bad neighbor list is refused here (the caller frees
+         * it) instead of served. The length check above catches the files the
+         * offset bug damaged; this catches lists that are wrong in themselves. */
+        try {
+            validateAdjacency();
+        } catch (...) {
+            clear();
+            throw;
         }
 
         input.close();

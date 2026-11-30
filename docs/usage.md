@@ -155,6 +155,38 @@ CALL mysql.myvector_index_load('database.table.column');
 
 If the index has no saved files, the load returns `ERROR: no saved index ...` and leaves the index in memory as it is. If the files exist but can't be read, it returns `ERROR: ... could not be loaded ...` and the index stays unloaded until a later load succeeds (once the files can be read) or it is rebuilt. Searching an index that isn't loaded fails with "Vector index is not loaded." A load or build waits for searches on that index to finish before it replaces the index's graph, and searches wait while the graph is replaced. A build then fills the new graph while searches run, so searches during a build can return partial or empty results until it finishes.
 
+## Storing an index in InnoDB (storage=innodb)
+
+Add `storage=innodb` to an HNSW column's options to keep the index in InnoDB tables (schema `myvector`) instead of files in `myvector_index_dir`. The index is then saved with the server's data, crash-safe and included in physical and logical backups.
+
+```sql
+COMMENT 'MYVECTOR COLUMN type=hnsw,dim=768,size=1000000,idcol=id,storage=innodb'
+```
+
+Build, load, status and drop work as for `storage=file`. Requirements (component build only):
+
+- `gtid_mode = ON`;
+- a writable server: not `read_only` or `super_read_only` (replicas: keep `storage=file` for now);
+- `max_allowed_packet` large enough for one node.
+
+Each server keeps its own index rows; they are not written to the binlog. Uninstalling the component keeps them. See [RFC-005](RFC-005-INNODB-INDEX-STORAGE.md) for the design.
+
+### Online indexes (online=Y)
+
+`online=Y` works with `storage=innodb`. The binlog listener applies row changes to the index in memory, as for a file-backed index, and saves what changed to InnoDB every `myvector_checkpoint_interval` seconds (default 300, set in `myvector.cnf`; see [Configuration](CONFIGURATION.md)). Only the parts of the index that changed are written, and an index with no changes is not rewritten. While a checkpoint is written the listener applies no updates; they follow when it is done.
+
+With each checkpoint the index stores the set of transactions (GTIDs) it includes. After a restart or a crash, the index is loaded from its last checkpoint and the listener applies the transactions that came after it from the binary log. A build stores the index and its set the same way.
+
+This needs the binary logs written since the last checkpoint. If they have been purged, the index is not loaded after the restart, the error log says so, and the index has to be rebuilt with `MYVECTOR_INDEX_BUILD`; a `MYVECTOR_INDEX_LOAD` is refused. Keep `binlog_expire_logs_seconds` well above the checkpoint interval plus the longest time the server may be down. The same applies to index rows restored from a backup: they are usable only if the binary logs since that backup's last checkpoint are still on the server.
+
+The listener can't read compressed transactions. Keep `binlog_transaction_compression` off: with it on, their row changes don't reach online indexes (file-backed ones too), and the error log says so once. Rebuild the affected indexes with `MYVECTOR_INDEX_BUILD` after turning it off. An index stored in InnoDB never records such a transaction as included, so it is not loaded once the binary log that holds it has been purged; until then it stays loaded without those rows.
+
+The listener's account needs `REPLICATION SLAVE` and `REPLICATION CLIENT` (it runs `SHOW BINLOG EVENTS` and `SHOW BINARY LOGS` to find where to resume).
+
+Changing `storage=` on an existing index doesn't move it: run `MYVECTOR_INDEX_BUILD` after the change, or a load finds no saved index in the new backend.
+
+Backups: the index rows are in the `myvector` schema, not in the application's database, so include it (for example `mysqldump --single-transaction --hex-blob myvector`). A backup without it still has the table data; the index then has to be rebuilt after a restore. The restoring server needs a `max_allowed_packet` large enough for one node, as the build does.
+
 ## Vector Functions
 
 **Create a Vector:**
