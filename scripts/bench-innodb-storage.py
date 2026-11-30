@@ -283,7 +283,9 @@ class Bench:
                 # distribution. The split is random (some files are ordered).
                 perm = np.random.default_rng(7).permutation(len(self.train))
                 hold = int(len(self.train) * self.args.holdout)
-                need = sum(t["inserts"]) + sum(t["updates"])
+                # Only the ckpt step uses the held-out vectors.
+                need = (sum(t["inserts"]) + sum(t["updates"])
+                        if "ckpt" in self.args.measure.split(",") else 0)
                 if hold < need:
                     raise RuntimeError(f"--holdout keeps {hold} vectors, the changes "
                                        f"need {need}")

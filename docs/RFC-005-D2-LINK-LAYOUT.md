@@ -12,7 +12,7 @@ which the same runs cover.
 1. **Real data behaves like uniform random data.** A new row changes the links of
    nodes spread over the whole id range. On sift (900,000 × 128), 1,000 inserts
    taken from the dataset's own held-out rows changed 1.9% of the link nodes and
-   440 of 454 link chunks.
+   all 454 link chunks.
 2. **No group size helps except one node per row.** Groups of 16 nodes cut the
    link bytes of a 1,000-row change by 1.1 to 4 times, depending on the dataset
    and the change, and of a 10,000-row change by almost nothing. Groups of 64
@@ -175,7 +175,7 @@ and the checkpoint's duration.
 
 ## Vector chunks
 
-| Dataset | Vector chunk | Vector chunks | Change | Vector nodes changed | Vector chunks written | Checkpoint (MB) | Checkpoint (s) |
+| Dataset | Vector chunk | Vector chunks at build | Change | Vector nodes changed | Vector chunks written | Checkpoint (MB) | Checkpoint (s) |
 |---|---|---|---|---|---|---|---|
 | sift 128 | 4 MB | 112 | 1,000 inserts | 1,000 | 1 | 122.0 | 2.5 |
 | sift 128 | 4 MB | 112 | 10,000 inserts | 10,000 | 2 | 129.2 | 2.0 |

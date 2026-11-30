@@ -96,7 +96,7 @@ def link_bytes(runs, prefix, targets):
 
 
 def vectors(runs, pairs):
-    print("| Dataset | Vector chunk | Vector chunks | Change | Vector nodes changed | "
+    print("| Dataset | Vector chunk | Vector chunks at build | Change | Vector nodes changed | "
           "Vector chunks written | Checkpoint (MB) | Checkpoint (s) |")
     print("|---|---|---|---|---|---|---|---|")
     for name, title, size in pairs:
