@@ -1395,6 +1395,18 @@ bool HNSWMemoryIndex::saveToStore() {
     return saveToStoreAs("");
 }
 
+/* How many groups of `size` consecutive node ids the sorted ids fall in. */
+static size_t myvector_count_groups(const std::vector<size_t>& sorted_ids, size_t size) {
+    size_t groups = 0, last = (size_t)-1;
+    for (size_t id : sorted_ids) {
+        if (id / size != last) {
+            last = id / size;
+            groups++;
+        }
+    }
+    return groups;
+}
+
 /* saveToStoreAs - write the whole graph as a new generation that includes the
  * transactions in gtids. For an online index m_writeGate is held exclusively. */
 bool HNSWMemoryIndex::saveToStoreAs(const std::string& gtids) {
@@ -1412,11 +1424,12 @@ bool HNSWMemoryIndex::saveToStoreAs(const std::string& gtids) {
         return false;
     }
     MYVEC_LOG_INFO("Index %s: saved to InnoDB as generation %llu in %lld ms: %zu vector "
-                   "chunks, %zu link chunks, %zu upper rows, %zu bytes.",
+                   "chunks, %zu link chunks, %zu upper rows, %zu bytes. Nodes: %zu.",
                    m_name.c_str(), pos.generation,
                    (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
                        std::chrono::steady_clock::now() - started).count(),
-                   pos.vector_chunks, pos.link_chunks, pos.upper_rows, pos.bytes);
+                   pos.vector_chunks, pos.link_chunks, pos.upper_rows, pos.bytes,
+                   (size_t)src.node_count);
     m_isDirty = false;
     m_storedOnce = true;
     m_storePos = pos;
@@ -1989,13 +2002,25 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
         IndexStore::Position pos = m_storePos;
         auto started = std::chrono::steady_clock::now();
         ok = st->checkpoint(m_name, src, delta, m_storeCleanup || pos.leftovers, &pos, &err);
-        if (ok && !delta.empty())
+        if (ok && !delta.empty()) {
+            /* What changed, apart from how it is stored: the nodes, and how
+             * many link groups they fall in at several group sizes (the link
+             * rows a layout with that many nodes per row would have written). */
+            static const size_t kGroupSizes[] = {1, 16, 64, 256, 2048};
+            size_t groups[5];
+            for (size_t i = 0; i < 5; i++)
+                groups[i] = myvector_count_groups(delta.link_nodes, kGroupSizes[i]);
             MYVEC_LOG_INFO("Index %s: checkpoint %llu written to InnoDB in %lld ms: %zu "
-                           "vector chunks, %zu link chunks, %zu upper rows, %zu bytes.",
+                           "vector chunks, %zu link chunks, %zu upper rows, %zu bytes. "
+                           "Changed: %zu vector nodes, %zu link nodes in "
+                           "%zu/%zu/%zu/%zu/%zu groups of 1/16/64/256/2048.",
                            m_name.c_str(), pos.ckpt_seq,
                            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now() - started).count(),
-                           pos.vector_chunks, pos.link_chunks, pos.upper_rows, pos.bytes);
+                           pos.vector_chunks, pos.link_chunks, pos.upper_rows, pos.bytes,
+                           delta.vector_nodes.size(), delta.link_nodes.size(), groups[0],
+                           groups[1], groups[2], groups[3], groups[4]);
+        }
         if (ok) {
             m_storePos = pos;
             m_storeCleanup = false;

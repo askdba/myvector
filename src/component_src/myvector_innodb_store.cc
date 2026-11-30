@@ -293,6 +293,7 @@ std::atomic<size_t> g_lnk_chunk_target{kLinkChunkTarget};
 constexpr size_t kTxnBytes = 64u << 20;         // RFC-005 D9
 constexpr size_t kStatementOverhead = 64u << 10;
 constexpr size_t kLoadBatchBytes = 64u << 20;   // per SELECT while loading
+constexpr size_t kChunkBatchBytes = 1u << 20;   // text of one INSERT of small chunks
 constexpr int kDeleteBatch = 1000;
 
 unsigned int crc(const std::string& d) {
@@ -394,10 +395,10 @@ struct Writer {
     Session& s;
     std::string* e;
     size_t txn = 0;    // bytes in the open transaction
-    size_t rows = 0;   // statements written
+    size_t rows = 0;   // rows written
     size_t bytes = 0;  // bytes written in all
 
-    bool put(const std::string& sql, size_t bytes) {
+    bool put(const std::string& sql, size_t bytes, size_t nrows = 1) {
         /* Commit first if this write would take the transaction past the
          * limit (a single write larger than the limit goes alone). */
         if (txn > 0 && txn + bytes > kTxnBytes && !commit())
@@ -408,7 +409,7 @@ struct Writer {
             return false;
         txn += bytes;
         this->bytes += bytes;
-        rows++;
+        rows += nrows;
         if (txn >= kTxnBytes) {
             txn = 0;
             return s.exec("COMMIT", e);
@@ -423,38 +424,33 @@ struct Writer {
     }
 };
 
-/* Upper rows go in multi-row INSERTs whose whole statement text (hex literals
- * and syntax included) stays under the statement limit. */
-struct UpperWriter {
+/* Rows of one table go in multi-row INSERTs: a statement is closed when its
+ * text (hex literals and syntax included) would pass `cap`, or its rows the
+ * transaction limit. A row larger than that goes in a statement of its own. */
+struct RowBatch {
     Writer& w;
-    const Limits& lim;
+    std::string insert;      // "INSERT INTO myvector.<table> VALUES "
     std::string row_prefix;  // "(index_id, generation, "
     std::string version;
+    size_t cap;              // statement text limit
     std::string batch;
-    size_t batch_bytes = 0;  // raw link bytes, for the transaction size
+    size_t batch_bytes = 0;  // raw blob bytes, for the transaction size
+    size_t batch_rows = 0;
 
-    static const std::string& insert() {
-        static const std::string k = "INSERT INTO myvector.index_upper VALUES ";
-        return k;
-    }
     bool flush() {
         if (batch.empty())
             return true;
-        bool ok = w.put(insert() + batch, batch_bytes);
+        bool ok = w.put(insert + batch, batch_bytes, batch_rows);
         batch.clear();
         batch_bytes = 0;
+        batch_rows = 0;
         return ok;
     }
-    bool add(size_t node, const std::string& d) {
-        std::string row = row_prefix + std::to_string(node) + ", " + version + ", " + lit(d) +
+    bool add(size_t id, const std::string& d) {
+        std::string row = row_prefix + std::to_string(id) + ", " + version + ", " + lit(d) +
                           ", " + std::to_string(crc(d)) + ")";
-        if (d.size() > lim.row_limit || insert().size() + row.size() > lim.stmt_limit) {
-            *w.e = "a node's upper-level links (" + std::to_string(d.size()) +
-                   " bytes) don't fit in max_allowed_packet (" + lim.map_s + ")";
-            return false;
-        }
         if (!batch.empty() &&
-            (insert().size() + batch.size() + 2 + row.size() > lim.stmt_limit ||
+            (insert.size() + batch.size() + 2 + row.size() > cap ||
              batch_bytes + d.size() > kTxnBytes) &&
             !flush())
             return false;
@@ -462,7 +458,44 @@ struct UpperWriter {
             batch += ", ";
         batch += row;
         batch_bytes += d.size();
+        batch_rows++;
         return true;
+    }
+};
+
+/* Vector and link chunks: small ones (a target of a few nodes per chunk) share
+ * a statement of about kChunkBatchBytes; a chunk larger than that goes alone,
+ * as before. Their size is already within the row limit (per_chunk()). */
+RowBatch chunk_batch(Writer& w, const Limits& lim, const char* table, const std::string& I,
+                     const std::string& G, const std::string& version) {
+    return RowBatch{w, std::string("INSERT INTO myvector.") + table + " VALUES ",
+                    "(" + I + ", " + G + ", ", version,
+                    std::min(lim.stmt_limit, kChunkBatchBytes)};
+}
+
+/* Upper rows: as many as the statement limit allows. A row must fit in a
+ * statement by itself. */
+struct UpperWriter {
+    Writer& w;
+    const Limits& lim;
+    RowBatch rows;
+
+    UpperWriter(Writer& w_, const Limits& lim_, const std::string& I, const std::string& G,
+                const std::string& version)
+        : w(w_), lim(lim_),
+          rows{w_, "INSERT INTO myvector.index_upper VALUES ", "(" + I + ", " + G + ", ",
+               version, lim_.stmt_limit} {}
+
+    bool flush() { return rows.flush(); }
+    bool add(size_t node, const std::string& d) {
+        /* The row's text: prefix, node id, version, hex literal, CRC. */
+        size_t text = rows.insert.size() + rows.row_prefix.size() + 2 * d.size() + 64;
+        if (d.size() > lim.row_limit || text > lim.stmt_limit) {
+            *w.e = "a node's upper-level links (" + std::to_string(d.size()) +
+                   " bytes) don't fit in max_allowed_packet (" + lim.map_s + ")";
+            return false;
+        }
+        return rows.add(node, d);
     }
 };
 
@@ -675,23 +708,19 @@ private:
         //    bounded transactions.
         Writer w{s, e};
         const size_t n = src.node_count;
-        for (size_t k = 0, first = 0; first < n; k++, first += vec_nodes) {
-            std::string d = src.vectors(first, std::min(vec_nodes, n - first));
-            if (!w.put("INSERT INTO myvector.index_vectors VALUES (" + I + ", " + G + ", " +
-                           std::to_string(k) + ", 1, " + lit(d) + ", " +
-                           std::to_string(crc(d)) + ")",
-                       d.size()))
+        RowBatch vec = chunk_batch(w, lim, "index_vectors", I, G, "1");
+        for (size_t k = 0, first = 0; first < n; k++, first += vec_nodes)
+            if (!vec.add(k, src.vectors(first, std::min(vec_nodes, n - first))))
                 return false;
-        }
-        for (size_t k = 0, first = 0; first < n; k++, first += lnk_nodes) {
-            std::string d = src.links(first, std::min(lnk_nodes, n - first));
-            if (!w.put("INSERT INTO myvector.index_links VALUES (" + I + ", " + G + ", " +
-                           std::to_string(k) + ", 1, " + lit(d) + ", " +
-                           std::to_string(crc(d)) + ")",
-                       d.size()))
+        if (!vec.flush())
+            return false;
+        RowBatch lnk = chunk_batch(w, lim, "index_links", I, G, "1");
+        for (size_t k = 0, first = 0; first < n; k++, first += lnk_nodes)
+            if (!lnk.add(k, src.links(first, std::min(lnk_nodes, n - first))))
                 return false;
-        }
-        UpperWriter up{w, lim, "(" + I + ", " + G + ", ", "1"};
+        if (!lnk.flush())
+            return false;
+        UpperWriter up{w, lim, I, G, "1"};
         size_t upper_rows = 0;
         for (size_t node = 0; node < n; node++) {
             std::string d = src.upper(node);
@@ -865,23 +894,19 @@ private:
         std::vector<size_t> vchunks(vset.begin(), vset.end()), lchunks(lset.begin(), lset.end());
         std::vector<size_t> unodes;
         Writer w{s, e};
-        for (size_t k : vchunks) {
-            std::string d = src.vectors(k * vec_nodes, std::min(vec_nodes, n - k * vec_nodes));
-            if (!w.put("INSERT INTO myvector.index_vectors VALUES (" + I + ", " + G + ", " +
-                           std::to_string(k) + ", " + V + ", " + lit(d) + ", " +
-                           std::to_string(crc(d)) + ")",
-                       d.size()))
+        RowBatch vec = chunk_batch(w, lim, "index_vectors", I, G, V);
+        for (size_t k : vchunks)
+            if (!vec.add(k, src.vectors(k * vec_nodes, std::min(vec_nodes, n - k * vec_nodes))))
                 return false;
-        }
-        for (size_t k : lchunks) {
-            std::string d = src.links(k * lnk_nodes, std::min(lnk_nodes, n - k * lnk_nodes));
-            if (!w.put("INSERT INTO myvector.index_links VALUES (" + I + ", " + G + ", " +
-                           std::to_string(k) + ", " + V + ", " + lit(d) + ", " +
-                           std::to_string(crc(d)) + ")",
-                       d.size()))
+        if (!vec.flush())
+            return false;
+        RowBatch lnk = chunk_batch(w, lim, "index_links", I, G, V);
+        for (size_t k : lchunks)
+            if (!lnk.add(k, src.links(k * lnk_nodes, std::min(lnk_nodes, n - k * lnk_nodes))))
                 return false;
-        }
-        UpperWriter up{w, lim, "(" + I + ", " + G + ", ", V};
+        if (!lnk.flush())
+            return false;
+        UpperWriter up{w, lim, I, G, V};
         for (size_t node : delta.upper_nodes) {
             if (node >= n)
                 continue;

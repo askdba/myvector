@@ -26,7 +26,8 @@ Component build (8.4, 9.7, 26.10):
  12. A reload keeps the index's search effort (ef): same results as after the
      build, on data hard enough for ef to matter.
  13. Chunk sizes set in myvector.cnf apply to a new build and not to a stored
-     index; the save is logged; out-of-range values fall back to the defaults.
+     index; the save is logged; out-of-range values fall back to the defaults;
+     the smallest size stores one node per row.
 Plugin build: storage=innodb is refused.
 
 Usage:
@@ -477,6 +478,17 @@ def main():
                "myvector_index_vec_chunk_bytes must be" in srv4.log() and
                "myvector_index_lnk_chunk_bytes must be" in srv4.log(),
                f"{d1} {chunk_nodes()}")
+        # The smallest targets: one node per row, written in multi-row INSERTs.
+        set_cnf("myvector_index_vec_chunk_bytes=64\\nmyvector_index_lnk_chunk_bytes=64\\n")
+        rc, out, err = build(srv4, idx)
+        c1 = counts(srv4, meta(srv4, idx)[3])
+        record("13g. the smallest chunk size stores one node per row, with the same "
+               "results",
+               out.startswith("SUCCESS") and chunk_nodes() == ["1", "1"] and
+               c1[0] == ROWS and c1[1] == ROWS and
+               load(srv4, idx)[1] == "SUCCESS" and searches(srv4, idx) == base4 and
+               f"{ROWS} vector chunks, {ROWS} link chunks" in srv4.log(),
+               f"{out[:50]} {chunk_nodes()} rows {c1}")
     except Exception as e:  # noqa: BLE001
         record("test ran to completion", False, repr(e))
     return finish(results, servers, args.keep)
