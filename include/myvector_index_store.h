@@ -69,6 +69,9 @@ public:
         bool leftovers = false;
         /// what the save or checkpoint that led here wrote, for the log
         size_t vector_chunks = 0, link_chunks = 0, upper_rows = 0, bytes = 0;
+        /// nodes per vector chunk and per link chunk of the generation (0 if
+        /// not known): what a caller needs to copy chunks for a checkpoint
+        size_t vec_chunk_nodes = 0, lnk_chunk_nodes = 0;
     };
 
     /* What changed since the stored state at a Position: ids of nodes whose

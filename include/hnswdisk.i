@@ -144,6 +144,18 @@
         }
     }
 
+    /* restoreFlushLists() - put back node ids a checkpoint took with
+     * dirtyNodes() + clearFlushList() and then failed to store. */
+    void restoreFlushLists(const std::set<tableint> &full,
+                           const std::set<tableint> &level0,
+                           const std::set<tableint> &upper)
+    {
+        std::unique_lock <std::mutex> locklist(m_flushListMutex[0]);
+        m_nodeUpdates[0].insert(full.begin(), full.end());
+        m_nodeLinksLevel0Updates[0].insert(level0.begin(), level0.end());
+        m_nodeLinksLevelGt0Updates[0].insert(upper.begin(), upper.end());
+    }
+
     /* dirtyNodes() - the nodes changed since the flush lists were last
      * cleared: whole nodes (new, or a new vector), level-0 links only, and
      * upper-level links (RFC-005 4.4: the checkpoint's write set). */

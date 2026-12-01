@@ -1514,6 +1514,27 @@ void readConfigFile(const char* config_file) {
     }
     g_checkpoint_interval_sec = interval;
 
+    /* RFC-005 D12: how much a checkpoint may copy so that it can be written
+     * while online updates continue. */
+    {
+        std::string text = vo.getOption("myvector_checkpoint_buffer_bytes");
+        size_t bytes = kDefaultCheckpointBufferBytes;
+        if (!text.empty()) {
+            char* end = nullptr;
+            errno = 0;
+            unsigned long long v = strtoull(text.c_str(), &end, 10);
+            bool digits = text.find_first_not_of("0123456789") == std::string::npos;
+            if (!digits || errno != 0 || *end != '\0' || v > kMaxCheckpointBufferBytes)
+                fprintf(stderr,
+                        "MyVector: myvector_checkpoint_buffer_bytes must be a number of "
+                        "bytes from 0 to %llu; using %zu.\n",
+                        kMaxCheckpointBufferBytes, kDefaultCheckpointBufferBytes);
+            else
+                bytes = (size_t)v;
+        }
+        myvector_set_checkpoint_buffer_bytes(bytes);
+    }
+
     /* Chunk sizes of indexes stored in InnoDB (RFC-005 D5): kept as read;
      * applyChunkSettings() applies them, at component start only. */
     std::lock_guard<std::mutex> l(g_cfg_chunk_mutex);

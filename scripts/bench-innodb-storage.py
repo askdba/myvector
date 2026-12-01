@@ -344,13 +344,20 @@ class Bench:
         """(seq, ms, vector chunks, link chunks, upper rows, bytes, then what
         changed: vector nodes, link nodes, and the link groups those fall in
         at group sizes 1, 16, 64, 256, 2048) of every InnoDB checkpoint logged
-        so far. The changed part is 0 from a build that does not log it."""
-        pat = re.compile(r"checkpoint (\d+) written to InnoDB in (\d+) ms: (\d+) vector "
+        so far, and last how long online updates were paused. The changed part
+        is 0 from a build that does not log it."""
+        pat = re.compile(r"checkpoint (\d+) written to InnoDB in (\d+) ms"
+                         r"(?: \(online updates paused (\d+) ms\))?: (\d+) vector "
                          r"chunks, (\d+) link chunks, (\d+) upper rows, (\d+) bytes"
                          r"(?:\. Changed: (\d+) vector nodes, (\d+) link nodes in "
                          r"(\d+)/(\d+)/(\d+)/(\d+)/(\d+) groups)?")
-        return [tuple(int(x or 0) for x in m.groups())
-                for m in pat.finditer(self.server_log())]
+        out = []
+        for m in pat.finditer(self.server_log()):
+            g = list(m.groups())
+            paused = g.pop(2)  # a build without the field paused for all of it
+            row = [int(x or 0) for x in g]
+            out.append(tuple(row + [int(paused) if paused is not None else row[1]]))
+        return out
 
     def settled(self):
         """True when the stored index includes everything the server executed."""
@@ -533,7 +540,8 @@ class Bench:
                      vector_nodes=sum(x[6] for x in lines),
                      link_nodes=sum(x[7] for x in lines),
                      link_groups={str(g): sum(x[8 + i] for x in lines)
-                                  for i, g in enumerate((1, 16, 64, 256, 2048))})
+                                  for i, g in enumerate((1, 16, 64, 256, 2048))},
+                     paused_ms=sum(x[13] for x in lines))
         else:
             r["checkpoints"], r["ckpt_ms"] = self.file_checkpoint(file_seen)
         c1 = self.counters()

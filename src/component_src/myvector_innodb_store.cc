@@ -758,6 +758,8 @@ private:
 
         at->generation = g;
         at->ckpt_seq = 1;
+        at->vec_chunk_nodes = vec_nodes;
+        at->lnk_chunk_nodes = lnk_nodes;
         at->vector_chunks = n == 0 ? 0 : (n + vec_nodes - 1) / vec_nodes;
         at->link_chunks = n == 0 ? 0 : (n + lnk_nodes - 1) / lnk_nodes;
         at->upper_rows = upper_rows;
@@ -828,6 +830,11 @@ private:
         const size_t vec_nodes = std::stoull(meta.cols[4]);
         const size_t lnk_nodes = std::stoull(meta.cols[5]);
         const size_t n = src.node_count;
+        if ((at->vec_chunk_nodes != 0 && at->vec_chunk_nodes != vec_nodes) ||
+            (at->lnk_chunk_nodes != 0 && at->lnk_chunk_nodes != lnk_nodes)) {
+            *e = "the stored index's chunk sizes are not the ones in memory";
+            return false;
+        }
         if (!delta.empty() && (vec_nodes == 0 || lnk_nodes == 0)) {
             *e = "stored index has an invalid chunk size";
             return false;
@@ -894,16 +901,33 @@ private:
         std::vector<size_t> vchunks(vset.begin(), vset.end()), lchunks(lset.begin(), lset.end());
         std::vector<size_t> unodes;
         Writer w{s, e};
+        /* The source may be a copy taken earlier (RFC-005 D12): a chunk it
+         * does not hold, or holds at another size, must never be written. */
+        auto whole = [&](const std::string& d, size_t count, size_t record, const char* what,
+                         size_t k) {
+            if (d.size() == count * record)
+                return true;
+            *e = std::string("the checkpoint's source has ") + std::to_string(d.size()) +
+                 " bytes for " + what + " chunk " + std::to_string(k) + ", expected " +
+                 std::to_string(count * record);
+            return false;
+        };
         RowBatch vec = chunk_batch(w, lim, "index_vectors", I, G, V);
-        for (size_t k : vchunks)
-            if (!vec.add(k, src.vectors(k * vec_nodes, std::min(vec_nodes, n - k * vec_nodes))))
+        for (size_t k : vchunks) {
+            size_t count = std::min(vec_nodes, n - k * vec_nodes);
+            std::string d = src.vectors(k * vec_nodes, count);
+            if (!whole(d, count, src.vector_record, "vector", k) || !vec.add(k, d))
                 return false;
+        }
         if (!vec.flush())
             return false;
         RowBatch lnk = chunk_batch(w, lim, "index_links", I, G, V);
-        for (size_t k : lchunks)
-            if (!lnk.add(k, src.links(k * lnk_nodes, std::min(lnk_nodes, n - k * lnk_nodes))))
+        for (size_t k : lchunks) {
+            size_t count = std::min(lnk_nodes, n - k * lnk_nodes);
+            std::string d = src.links(k * lnk_nodes, count);
+            if (!whole(d, count, src.link_record, "link", k) || !lnk.add(k, d))
                 return false;
+        }
         if (!lnk.flush())
             return false;
         UpperWriter up{w, lim, I, G, V};
@@ -1027,6 +1051,8 @@ private:
         }
         at->generation = std::stoull(G);
         at->ckpt_seq = std::stoull(SEQ);
+        at->vec_chunk_nodes = vec_nodes;
+        at->lnk_chunk_nodes = lnk_nodes;
         *gtids = meta.cols[14];
         return LoadStatus::Ok;
     }
