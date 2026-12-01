@@ -2104,14 +2104,28 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
             snap->upper.clear();
     }
     if (can_copy) {
-        for (size_t k : vchunks) {
-            size_t first = k * vec_nodes;
-            snap->vectors[first] = live.vectors(first, std::min(vec_nodes, n - first));
+        /* The copy can be hundreds of megabytes. If the memory is not there,
+         * write with the pause held instead of failing the listener. */
+        try {
+            for (size_t k : vchunks) {
+                size_t first = k * vec_nodes;
+                snap->vectors[first] = live.vectors(first, std::min(vec_nodes, n - first));
+            }
+            for (size_t k : lchunks) {
+                size_t first = k * lnk_nodes;
+                snap->links[first] = live.links(first, std::min(lnk_nodes, n - first));
+            }
+        } catch (const std::bad_alloc&) {
+            snap->vectors.clear();
+            snap->links.clear();
+            snap->upper.clear();
+            can_copy = false;
+            MYVEC_LOG_WARN("Index %s: no memory to copy this checkpoint's changes (%zu "
+                           "bytes); online updates wait while it is written.",
+                           m_name.c_str(), need);
         }
-        for (size_t k : lchunks) {
-            size_t first = k * lnk_nodes;
-            snap->links[first] = live.links(first, std::min(lnk_nodes, n - first));
-        }
+    }
+    if (can_copy) {
         snap->bytes = need;
         snap->next = next;
         snap->src = live;
@@ -2147,7 +2161,7 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
     }
 
     /* Too large to copy (or copying is off): write with the pause held. */
-    if (limit > 0 && vec_nodes > 0 && lnk_nodes > 0)
+    if (limit > 0 && vec_nodes > 0 && lnk_nodes > 0 && need > limit)
         MYVEC_LOG_INFO("Index %s: this checkpoint's changes (%zu bytes) do not fit in "
                        "myvector_checkpoint_buffer_bytes (%zu); online updates wait "
                        "while it is written.",
@@ -2219,10 +2233,20 @@ void HNSWMemoryIndex::writeCheckpoint(std::shared_ptr<CheckpointSnapshot> snap,
             // only the log line is lost
         }
     } else {
-        disk->restoreFlushLists(snap->full, snap->level0, snap->uppers);
         m_isDirty = true;
         m_storeCleanup = true;
-        checkpointFailed(err);
+        try {
+            disk->restoreFlushLists(snap->full, snap->level0, snap->uppers);
+        } catch (...) {
+            /* The ids could not be given back: which nodes still have to be
+             * written is no longer known, so the next checkpoint writes the
+             * whole graph. */
+            m_needFullSave = true;
+        }
+        try {
+            checkpointFailed(err);
+        } catch (...) {
+        }
     }
     m_ckptInFlight = false;
 }
