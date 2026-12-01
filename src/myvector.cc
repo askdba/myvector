@@ -928,6 +928,8 @@ private:
                          hnswlib::HierarchicalDiskNSW<FP32>* disk);
     void logCheckpoint(const IndexStore::Position& pos, const IndexStore::Delta& delta,
                        long long total_ms, long long paused_ms);
+    void giveBackCheckpoint(const CheckpointSnapshot& snap,
+                            hnswlib::HierarchicalDiskNSW<FP32>* disk) noexcept;
     void checkpointFailed(const std::string& err);
     void checkpointWorks();
     /* Wait for a checkpoint being written. Call with m_graphLock held
@@ -2076,6 +2078,7 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
     std::set<size_t> vchunks, lchunks;
     size_t need = live.header.size();
     bool can_copy = limit > 0 && vec_nodes > 0 && lnk_nodes > 0;
+    bool no_memory = false;
     if (can_copy) {
         for (size_t node : delta.vector_nodes)
             if (node < n)
@@ -2090,16 +2093,20 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
             need += std::min(vec_nodes, n - k * vec_nodes) * live.vector_record;
         for (size_t k : lchunks)
             need += std::min(lnk_nodes, n - k * lnk_nodes) * live.link_record;
-        for (size_t node : delta.upper_nodes) {
-            if (node >= n || need > limit)
-                continue;
-            std::string d = live.upper(node);
-            if (d.empty())
-                continue;
-            need += d.size();
-            snap->upper[node] = std::move(d);
+        try {
+            for (size_t node : delta.upper_nodes) {
+                if (node >= n || need > limit)
+                    continue;
+                std::string d = live.upper(node);
+                if (d.empty())
+                    continue;
+                need += d.size();
+                snap->upper[node] = std::move(d);
+            }
+        } catch (const std::bad_alloc&) {
+            no_memory = true;
         }
-        can_copy = need <= limit;
+        can_copy = !no_memory && need <= limit;
         if (!can_copy)
             snap->upper.clear();
     }
@@ -2120,11 +2127,13 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
             snap->links.clear();
             snap->upper.clear();
             can_copy = false;
-            MYVEC_LOG_WARN("Index %s: no memory to copy this checkpoint's changes (%zu "
-                           "bytes); online updates wait while it is written.",
-                           m_name.c_str(), need);
+            no_memory = true;
         }
     }
+    if (no_memory)
+        MYVEC_LOG_WARN("Index %s: no memory to copy this checkpoint's changes (%zu "
+                       "bytes); online updates wait while it is written.",
+                       m_name.c_str(), need);
     if (can_copy) {
         snap->bytes = need;
         snap->next = next;
@@ -2151,8 +2160,7 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
             m_ckptThread = std::thread([this, snap, disk]() { writeCheckpoint(snap, disk); });
         } catch (const std::exception& ex) {
             m_ckptInFlight = false;
-            disk->restoreFlushLists(snap->full, snap->level0, snap->uppers);
-            m_isDirty = true;
+            giveBackCheckpoint(*snap, disk);
             checkpointFailed(std::string("could not start the checkpoint thread: ") +
                              ex.what());
             return false;
@@ -2161,7 +2169,7 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
     }
 
     /* Too large to copy (or copying is off): write with the pause held. */
-    if (limit > 0 && vec_nodes > 0 && lnk_nodes > 0 && need > limit)
+    if (!no_memory && limit > 0 && vec_nodes > 0 && lnk_nodes > 0 && need > limit)
         MYVEC_LOG_INFO("Index %s: this checkpoint's changes (%zu bytes) do not fit in "
                        "myvector_checkpoint_buffer_bytes (%zu); online updates wait "
                        "while it is written.",
@@ -2233,22 +2241,28 @@ void HNSWMemoryIndex::writeCheckpoint(std::shared_ptr<CheckpointSnapshot> snap,
             // only the log line is lost
         }
     } else {
-        m_isDirty = true;
         m_storeCleanup = true;
-        try {
-            disk->restoreFlushLists(snap->full, snap->level0, snap->uppers);
-        } catch (...) {
-            /* The ids could not be given back: which nodes still have to be
-             * written is no longer known, so the next checkpoint writes the
-             * whole graph. */
-            m_needFullSave = true;
-        }
+        giveBackCheckpoint(*snap, disk);
         try {
             checkpointFailed(err);
         } catch (...) {
         }
     }
     m_ckptInFlight = false;
+}
+
+/* giveBackCheckpoint - a snapshot that was not stored: put the node ids it
+ * took back into the dirty lists. Never throws. If the ids cannot be given
+ * back, which nodes still have to be written is no longer known, so the next
+ * checkpoint writes the whole graph. */
+void HNSWMemoryIndex::giveBackCheckpoint(const CheckpointSnapshot& snap,
+                                         hnswlib::HierarchicalDiskNSW<FP32>* disk) noexcept {
+    m_isDirty = true;
+    try {
+        disk->restoreFlushLists(snap.full, snap.level0, snap.uppers);
+    } catch (...) {
+        m_needFullSave = true;
+    }
 }
 
 /* What a checkpoint wrote and what changed, apart from how it is stored: the

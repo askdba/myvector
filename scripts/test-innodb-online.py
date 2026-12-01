@@ -911,14 +911,15 @@ def main():
         # D3: a checkpoint that fails after it took its snapshot gives the
         # changes back: the next one stores them, and a restart loads them.
         m0 = settle(d)
+        too_small = "is too small for this index's chunks"
+        seen = srv.log().count(too_small)  # C2 logged the same message
         srv.sql("SET GLOBAL max_allowed_packet = 66560;", db=None)
         d.update(30)
         # New rows are the sharp check: nodes whose chunks were never written
         # would not be found after the restart.
         ids = d.insert(30)
         time.sleep(8)
-        failed = meta(d)["seq"] == m0["seq"] and \
-            "is too small for this index's chunks" in srv.log()
+        failed = meta(d)["seq"] == m0["seq"] and srv.log().count(too_small) > seen
         srv.sql("SET GLOBAL max_allowed_packet = 67108864;", db=None)
         m1 = wait_checkpoint(d, m0)
         stored = settle(d)
