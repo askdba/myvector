@@ -1948,6 +1948,10 @@ bool HNSWMemoryIndex::setBaseGtids(const std::string& text) {
         return false;
     std::shared_lock<std::shared_mutex> g(m_graphLock);
     std::unique_lock<std::shared_mutex> gate(m_writeGate);
+    /* A checkpoint that is still being written ends by setting the base set
+     * to what it stored: it must not do that after this (two builds of one
+     * index can interleave). */
+    finishCheckpointLocked();
     std::lock_guard<std::mutex> l(m_gtidMutex);
     m_baseGtids = set;
     m_baseKnown = true;
@@ -2079,9 +2083,25 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
         for (size_t node : delta.link_nodes)
             if (node < n)
                 lchunks.insert(node / lnk_nodes);
-        need += vchunks.size() * vec_nodes * live.vector_record +
-                lchunks.size() * lnk_nodes * live.link_record;
+        /* What the copy will hold: whole chunks (the last one of the graph
+         * only the records it has) and the upper rows, which are read here
+         * so that the limit covers them too. */
+        for (size_t k : vchunks)
+            need += std::min(vec_nodes, n - k * vec_nodes) * live.vector_record;
+        for (size_t k : lchunks)
+            need += std::min(lnk_nodes, n - k * lnk_nodes) * live.link_record;
+        for (size_t node : delta.upper_nodes) {
+            if (node >= n || need > limit)
+                continue;
+            std::string d = live.upper(node);
+            if (d.empty())
+                continue;
+            need += d.size();
+            snap->upper[node] = std::move(d);
+        }
         can_copy = need <= limit;
+        if (!can_copy)
+            snap->upper.clear();
     }
     if (can_copy) {
         for (size_t k : vchunks) {
@@ -2092,17 +2112,7 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
             size_t first = k * lnk_nodes;
             snap->links[first] = live.links(first, std::min(lnk_nodes, n - first));
         }
-        size_t bytes = need;
-        for (size_t node : delta.upper_nodes) {
-            if (node >= n)
-                continue;
-            std::string d = live.upper(node);
-            if (d.empty())
-                continue;
-            bytes += d.size();
-            snap->upper[node] = std::move(d);
-        }
-        snap->bytes = bytes;
+        snap->bytes = need;
         snap->next = next;
         snap->src = live;
         CheckpointSnapshot* raw = snap.get();  // the closures live inside *snap
@@ -2149,16 +2159,20 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
         checkpointFailed(err);
         return false;
     }
-    long long total = ms_since(paused);
-    if (!delta.empty())
-        logCheckpoint(pos, delta, total, total);
     m_storePos = pos;
     m_storeCleanup = false;
     m_isDirty = false;
     disk->clearFlushList();
     checkpointWorks();
-    std::lock_guard<std::mutex> l(m_gtidMutex);
-    m_baseGtids = next;
+    {
+        std::lock_guard<std::mutex> l(m_gtidMutex);
+        m_baseGtids = std::move(next);
+    }
+    /* Online updates waited until here. */
+    long long total = ms_since(paused);
+    gate.unlock();
+    if (!delta.empty())
+        logCheckpoint(pos, delta, total, total);
     return true;
 }
 
@@ -2184,17 +2198,26 @@ void HNSWMemoryIndex::writeCheckpoint(std::shared_ptr<CheckpointSnapshot> snap,
         err = "unexpected error";
     }
     if (ok) {
-        if (!snap->delta.empty())
-            logCheckpoint(pos, snap->delta,
-                          snap->paused_ms +
-                              (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  std::chrono::steady_clock::now() - started).count(),
-                          snap->paused_ms);
+        /* Published: record it before anything that could fail. The set is
+         * moved, not copied, so nothing is allocated here. */
         m_storePos = pos;
         m_storeCleanup = false;
-        checkpointWorks();
-        std::lock_guard<std::mutex> l(m_gtidMutex);
-        m_baseGtids = snap->next;
+        {
+            std::lock_guard<std::mutex> l(m_gtidMutex);
+            m_baseGtids = std::move(snap->next);
+        }
+        try {
+            checkpointWorks();
+            if (!snap->delta.empty())
+                logCheckpoint(
+                    pos, snap->delta,
+                    snap->paused_ms +
+                        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - started).count(),
+                    snap->paused_ms);
+        } catch (...) {
+            // only the log line is lost
+        }
     } else {
         disk->restoreFlushLists(snap->full, snap->level0, snap->uppers);
         m_isDirty = true;

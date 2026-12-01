@@ -889,8 +889,8 @@ def main():
         ok, detail = verify(d)
         record("D1. the checkpoint publishes after the lock is released, the next one "
                "stores the rows applied meanwhile, and a restart has every row",
-               m1 is not None and m2 is not None and m2["seq"] > m1["seq"] and ok and
-               "(online updates paused" in srv.log(),
+               m1 is not None and m2 is not None and m1["seq"] > m0["seq"] and
+               m2["seq"] >= m1["seq"] and ok and "(online updates paused" in srv.log(),
                f"checkpoint {m0['seq']} -> {m1['seq'] if m1 else None} -> "
                f"{m2['seq'] if m2 else None}; {detail}")
 
@@ -921,7 +921,7 @@ def main():
             "is too small for this index's chunks" in srv.log()
         srv.sql("SET GLOBAL max_allowed_packet = 67108864;", db=None)
         m1 = wait_checkpoint(d, m0)
-        settle(d)
+        stored = settle(d)
         # Everything is stored now, so the restart replays nothing from the
         # binlog: the updated rows can only come from the stored chunks.
         idle.sh(["docker", "restart", "-t", "120", srv.name])
@@ -929,7 +929,7 @@ def main():
         d.touched = ids
         ok, detail = verify(d)
         record("D3. the changes of a failed checkpoint are written by the next one",
-               m0 is not None and failed and m1 is not None and ok,
+               m0 is not None and failed and m1 is not None and stored is not None and ok,
                f"failed first: {failed}; checkpoint {m0['seq'] if m0 else None} -> "
                f"{m1['seq'] if m1 else None}; {detail}")
 
