@@ -154,10 +154,13 @@ class Bench:
             lines.append(f"myvector_index_vec_chunk_bytes={self.args.vec_chunk}")
         if self.args.lnk_chunk:
             lines.append(f"myvector_index_lnk_chunk_bytes={self.args.lnk_chunk}")
+        if self.args.ckpt_buffer is not None:
+            lines.append(f"myvector_checkpoint_buffer_bytes={self.args.ckpt_buffer}")
         text = "\\n".join(lines) + "\\n"
         for path in CONFIGS:
             idle.sh(["docker", "exec", self.name, "bash", "-c",
-                     f"sed -i '/checkpoint_interval/d;/_chunk_bytes/d' {path} && "
+                     f"sed -i '/checkpoint_interval/d;/_chunk_bytes/d;"
+                     f"/checkpoint_buffer_bytes/d' {path} && "
                      f"printf '{text}' >> {path}"])
         if restart:
             self.restart()
@@ -727,6 +730,9 @@ def main():
                          "tier's, chosen below what the index can apply)")
     ap.add_argument("--vec-chunk", type=int, default=0, help="vector chunk bytes (innodb)")
     ap.add_argument("--lnk-chunk", type=int, default=0, help="link chunk bytes (innodb)")
+    ap.add_argument("--ckpt-buffer", type=int, default=None,
+                    help="myvector_checkpoint_buffer_bytes (innodb); 0 writes every "
+                         "checkpoint with online updates paused")
     ap.add_argument("--changes", choices=("uniform", "heldout"), default="uniform",
                     help="vectors of the inserts and updates of the ckpt step: uniform "
                          "random, or (--hdf5) held-out rows of the dataset")
@@ -751,7 +757,7 @@ def main():
               "settings": {k: getattr(args, k) for k in
                            ("threads", "interval", "stall_interval", "stall_seconds",
                             "stall_rate", "vec_chunk", "lnk_chunk", "profile",
-                            "changes", "holdout")},
+                            "changes", "holdout", "ckpt_buffer")},
               "runs": []}
     for storage in args.storage.split(","):
         result["runs"].append(Bench(args, storage, tier).run())
