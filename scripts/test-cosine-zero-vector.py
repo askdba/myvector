@@ -9,6 +9,8 @@ inserted. Checks, on the plugin or a component:
   2. An online INSERT of a zero vector is skipped the same way; a rebuild gives
      the same index.
   3. An L2 index keeps zero vectors (they are ordinary points there).
+  4. A bit-vector index (HNSW_BV, Hamming distance over dim/8 bytes) keeps
+     all-zero rows even with dist=Cosine in its options.
 
 Usage:
   python3 scripts/test-cosine-zero-vector.py --component-dir dist/component-8.4
@@ -104,6 +106,20 @@ def main():
         record("3. an L2 index keeps zero vectors",
                out.startswith("SUCCESS") and "rows : 4." in out and "Skipped" not in out and
                rows == 4 and found("l") == [1, 2, 3, 4], f"{out} | search {found('l')}")
+
+        # A bit-vector index is dim/8 bytes per row and always uses Hamming
+        # distance; with dist=Cosine in its options the zero check must not
+        # read its rows as floats.
+        srv.sql("CREATE TABLE b (id INT PRIMARY KEY, v VARBINARY(100) NULL COMMENT "
+                "'MYVECTOR COLUMN type=hnsw_bv,dim=64,size=1000,idcol=id,dist=Cosine');")
+        zero_bits = "myvector_construct('[0,0,0,0,0,0,0,0]','i=string,o=bv')"
+        srv.sql(f"INSERT INTO b VALUES (1, {zero_bits}), (2, myvector_construct("
+                f"'[255,0,0,0,0,0,0,1]','i=string,o=bv')), (3, {zero_bits});")
+        out = build("b")
+        rows = idle.current_rows(srv, "vtest.b.v")
+        record("4. a bit-vector index with dist=Cosine keeps all-zero rows",
+               out.startswith("SUCCESS") and "rows : 3." in out and "Skipped" not in out and
+               rows == 3, f"{out} | index rows {rows}")
     except Exception as e:  # noqa: BLE001
         record("test ran to completion", False, repr(e))
 

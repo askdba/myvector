@@ -743,6 +743,11 @@ public:
     string getType() { return m_type; }
 
     bool isCosineMetric() const override {
+        /* HNSW_BV always uses Hamming distance over dim/8 bytes, whatever
+         * dist= says: callers that act on a cosine metric read the vector as
+         * dim floats. */
+        if (m_type == "HNSW_BV")
+            return false;
         return (m_dist == "Cosine" || m_dist == "CosineNorm" || m_dist == "Angular");
     }
 
