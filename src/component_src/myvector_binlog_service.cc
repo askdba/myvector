@@ -1,4 +1,5 @@
 #include "myvector_binlog_service.h"
+#include "myvector_log.h"
 #include <mysql/mysql.h>
 #include <mysql/plugin.h>
 #if defined(__linux__) || defined(__APPLE__)
@@ -1911,6 +1912,7 @@ void BuildMyVectorIndexSQL(const char* db,
     strcpy(errorbuf, "SUCCESS");
     readConfigFile(myvector_config_file);
     size_t nRows = 0;
+    size_t nZero = 0;  // zero vectors a cosine index skipped
     // Declared here (before every `goto cleanup;` below, with no non-trivial
     // initializer) so the later plain assignment does not cross those jumps the way
     // a declaration-with-initializer at that point would ("jump crosses
@@ -2071,9 +2073,22 @@ void BuildMyVectorIndexSQL(const char* db,
                     idval);
             continue;
         }
+        /* The online path skips these too; a build that kept them would
+         * make a row's presence depend on when it was inserted (#334). */
+        if (vi->isCosineMetric() && MyVectorIsZeroVector(vec, vi->getDimension())) {
+            if (nZero++ < 5)
+                MYVEC_LOG_WARN("Skipping zero-magnitude vector for cosine index"
+                               " (pkid=%s), row is in table but not in index.",
+                               idval);
+            continue;
+        }
         vi->insertVector(vec, 0, atol(idval));
         nRows++;
     }
+    if (nZero > 0)
+        MYVEC_LOG_WARN("Index %s: the build skipped %zu zero-magnitude vectors "
+                       "(a cosine index cannot hold them).",
+                       vi->getName().c_str(), nZero);
 
     mysql_free_result(result);
     result = nullptr;
@@ -2147,10 +2162,13 @@ void BuildMyVectorIndexSQL(const char* db,
             snprintf(errorbuf,
                      MYVECTOR_BUFF_SIZE,
                      "SUCCESS: Index created & saved at (%s %lu)"
-                     ", rows : %lu.",
+                     ", rows : %lu.%s",
                      savedBinlogFile.c_str(),
                      (unsigned long)savedBinlogPos,
-                     nRows);
+                     nRows,
+                     nZero ? (" Skipped " + std::to_string(nZero) +
+                              " zero-magnitude vectors (cosine).").c_str()
+                           : "");
         } else if (!vi->storageError().empty()) {
             snprintf(errorbuf,
                      MYVECTOR_BUFF_SIZE,

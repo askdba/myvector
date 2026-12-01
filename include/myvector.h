@@ -27,6 +27,7 @@
 #define MYVECTOR_PLUGIN_VERSION "1.0.2-rc3"
 
 #include <condition_variable>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <map>
@@ -339,6 +340,21 @@ constexpr unsigned int BITS_PER_BYTE = 8;
  * stride vector array must check its real length against this first -- neither
  * insertVector() nor searchVectorNN() can do so themselves, since they only see
  * a bare pointer with no length (audit run-1, Slice 3). */
+/* True if every component of the vector is zero. Such a vector has no
+ * direction, so a cosine index does not take it: the build, the online path
+ * and the row-adding UDF all skip it the same way (#334). vec is raw column
+ * bytes and may be unaligned. */
+inline bool MyVectorIsZeroVector(const void* vec, int dim) {
+    const unsigned char* p = static_cast<const unsigned char*>(vec);
+    for (int i = 0; i < dim; i++) {
+        float f;
+        memcpy(&f, p + (size_t)i * sizeof(float), sizeof(float));
+        if (f != 0.0f)
+            return false;
+    }
+    return true;
+}
+
 inline unsigned long MyVectorExpectedVectorBytes(AbstractVectorIndex* vi) {
     int dim = vi->getDimension();
     /* getDimension() returning non-positive isn't reachable through ordinary

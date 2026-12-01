@@ -4030,10 +4030,7 @@ PLUGIN_EXPORT bool myvector_search_add_row_udf_init(UDF_INIT* initid,
 }
 
 static bool isZeroVector(const FP32* vec, int dim) {
-    double norm = 0.0;
-    for (int i = 0; i < dim; i++)
-        norm += (double)vec[i] * vec[i];
-    return (norm == 0.0);
+    return MyVectorIsZeroVector(vec, dim);
 }
 
 /* UDF : myvector_search_add_row_udf() */
