@@ -743,6 +743,11 @@ public:
     string getType() { return m_type; }
 
     bool isCosineMetric() const override {
+        /* HNSW_BV always uses Hamming distance over dim/8 bytes, whatever
+         * dist= says: callers that act on a cosine metric read the vector as
+         * dim floats. */
+        if (m_type == "HNSW_BV")
+            return false;
         return (m_dist == "Cosine" || m_dist == "CosineNorm" || m_dist == "Angular");
     }
 
@@ -4030,10 +4035,7 @@ PLUGIN_EXPORT bool myvector_search_add_row_udf_init(UDF_INIT* initid,
 }
 
 static bool isZeroVector(const FP32* vec, int dim) {
-    double norm = 0.0;
-    for (int i = 0; i < dim; i++)
-        norm += (double)vec[i] * vec[i];
-    return (norm == 0.0);
+    return MyVectorIsZeroVector(vec, dim);
 }
 
 /* UDF : myvector_search_add_row_udf() */

@@ -45,6 +45,8 @@
 #   scripts/test-online-restart-cycles.py  a file-backed online index over three
 #                                       restart cycles (load, inserts, rotation
 #                                       checkpoint) keeps every row (#325)
+#   scripts/test-cosine-zero-vector.py a cosine index holds no zero vector,
+#                                       from a build or from an online insert (#334)
 #   scripts/test-innodb-online.py      online=Y indexes with storage=innodb
 #                                       (RFC-005 Phase 1b): binlog updates, timer
 #                                       checkpoints of changed chunks, restart and
@@ -149,7 +151,7 @@ jobs:
                    "test-hnsw-loader-hardening.py" "test-ef-search-clamp.py" \
                    "test-unloaded-index.py" "test-stale-index-overflow.py" \
                    "test-innodb-storage.py" "test-innodb-online.py" \
-                   "test-online-restart-cycles.py" \
+                   "test-online-restart-cycles.py" "test-cosine-zero-vector.py" \
                    "test-knn-online.py"; do
             read -r -a T <<< "$t"
             echo "::group::${t} (${KIND} ${MYSQL_VERSION})"

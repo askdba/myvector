@@ -1244,6 +1244,7 @@ void BuildMyVectorIndexSQL(const char* db,
                            char* errorbuf) {
     strcpy(errorbuf, "SUCCESS");
     size_t nRows = 0;
+    size_t nZero = 0;  // zero vectors a cosine index skipped
 
     // Reload config at build time to avoid startup-order races where the
     // binlog thread initializes before config/init scripts are ready.
@@ -1390,9 +1391,30 @@ void BuildMyVectorIndexSQL(const char* db,
             continue;
         }
 
+        /* The online path skips these too; a build that kept them would
+         * make a row's presence depend on when it was inserted (#334). */
+        if (vi->isCosineMetric() && MyVectorIsZeroVector(vec, vi->getDimension())) {
+            if (nZero++ < 5)
+                warning_print(
+                    "Skipping zero-magnitude vector for cosine index (pkid=%s) "
+                    "while building index for %s.%s, row is in table but not in "
+                    "index.",
+                    idval,
+                    db,
+                    table);
+            continue;
+        }
+
         vi->insertVector(vec, 0, atol(idval));  /// dim is already known by vi
         nRows++;
     }
+    if (nZero > 0)
+        warning_print(
+            "The build of the index for %s.%s skipped %lu zero-magnitude vectors "
+            "(a cosine index cannot hold them).",
+            db,
+            table,
+            (unsigned long)nZero);
 
     mysql_free_result(result);
 
@@ -1413,10 +1435,13 @@ void BuildMyVectorIndexSQL(const char* db,
             snprintf(errorbuf,
                      MYVECTOR_BUFF_SIZE,
                      "SUCCESS: Index created & saved at (%s %lu)"
-                     ", rows : %lu.",
+                     ", rows : %lu.%s",
                      currentBinlogFile.c_str(),
                      currentBinlogPos,
-                     nRows);
+                     nRows,
+                     nZero ? (" Skipped " + std::to_string(nZero) +
+                              " zero-magnitude vectors (cosine).").c_str()
+                           : "");
         } else {
             snprintf(errorbuf,
                      MYVECTOR_BUFF_SIZE,
