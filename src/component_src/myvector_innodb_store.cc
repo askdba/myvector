@@ -208,6 +208,11 @@ StoreThread g_thread;
 
 }  // namespace
 
+/* Whether a storage session has opened in this process: if one has, the
+ * internal account exists, and a later failure to open one is an error, not
+ * a server where InnoDB storage was never set up. */
+static std::atomic<bool> g_session_opened{false};
+
 bool start() { return g_thread.start(); }
 
 void stop() { g_thread.stop(); }
@@ -231,6 +236,7 @@ bool run(const std::function<bool(Session&, std::string*)>& fn, std::string* err
             mysql_service_mysql_command_factory->close(h);
             return;
         }
+        g_session_opened = true;
         LocalSession s(h);
         try {
             ok = fn(s, &e);
@@ -577,10 +583,14 @@ public:
                 return true;
             },
             err);
-        /* No schema, or no internal account (the install script was not run
-         * since storage=innodb exists): nothing is stored on this server. */
+        /* No schema: nothing is stored on this server. The same if no
+         * storage session has ever opened here, which is what a server looks
+         * like where the install script was not run since storage=innodb
+         * exists (the connect error carries no code to tell that apart).
+         * Once one has opened, a failure to open another is an error: the
+         * caller must not take it for "no stored copy". */
         if (!ok && (no_table ||
-                    (err != nullptr &&
+                    (!g_session_opened && err != nullptr &&
                      err->compare(0, 31, "could not open a storage sessio") == 0))) {
             *out = Info();
             return true;

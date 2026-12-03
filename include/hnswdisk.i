@@ -416,7 +416,10 @@
     std::string                               m_exportGen;  ///< "" or a generation number
 
     /* The export generation a saved index's files carry, without loading
-     * them: true if the status record says the files are consistent. */
+     * them: true if the status record says the files can be loaded, as they
+     * are or after the recovery a load does for an interrupted checkpoint
+     * (every record of an index carries the same generation). An interrupted
+     * full write can't be. */
     static bool readExportGen(const std::string &hnswFile, std::string *gen) {
         char buf[257];
         FILE *f = fopen((hnswFile + ".status").c_str(), "rb");
@@ -431,7 +434,9 @@
         *p = 0;
         MyVectorOptions vo{std::string(buf)};
         *gen = vo.getOption("export");
-        return atoi(vo.getOption("status").c_str()) == CKPT_CONSISTENT;
+        const int cs = atoi(vo.getOption("status").c_str());
+        return cs == CKPT_CONSISTENT || cs == CKPT_BEGIN_INCR_PASS1 ||
+               cs == CKPT_END_INCR_PASS1 || cs == CKPT_BEGIN_INCR_PASS2;
     }
 
     std::string getExportGen() const { return m_exportGen; }

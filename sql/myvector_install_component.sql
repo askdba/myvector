@@ -329,6 +329,8 @@ BEGIN
 	DECLARE cur      VARCHAR(64);
 	DECLARE newinfo  VARCHAR(1100);
 	DECLARE lit      VARCHAR(2300);
+	DECLARE prefix   VARCHAR(1024);
+	DECLARE opts     VARCHAR(1024);
 	DECLARE colinfo2 VARCHAR(1024);
 	DECLARE ctype2   TEXT;
 	DECLARE cnull2   VARCHAR(3);
@@ -365,7 +367,12 @@ BEGIN
 	  SIGNAL SQLSTATE '50002' SET MESSAGE_TEXT = 'The specified column is not a MYVECTOR column.';
 	END IF;
 
-	SET cur = REGEXP_SUBSTR(colinfo, keyre, 1, 1, 'c');
+	-- As the component reads a comment: with a '|' the options are what
+	-- follows the first one, and the text before it is free.
+	SET pos    = LOCATE('|', colinfo);
+	SET prefix = LEFT(colinfo, pos);
+	SET opts   = SUBSTR(colinfo, pos + 1);
+	SET cur = REGEXP_SUBSTR(opts, keyre, 1, 1, 'c');
 	SET cur = IF(cur IS NULL, 'file', LOWER(TRIM(SUBSTRING_INDEX(cur, '=', -1))));
 
 	IF cur <> target AND
@@ -376,10 +383,11 @@ BEGIN
 
 	-- The new comment is made, and found to fit, before anything is moved.
 	IF cur <> target THEN
-	  IF REGEXP_LIKE(colinfo, keyre, 'c') THEN
-	    SET newinfo = REGEXP_REPLACE(colinfo, keyre, CONCAT('$1storage=', target), 1, 1, 'c');
+	  IF REGEXP_LIKE(opts, keyre, 'c') THEN
+	    SET newinfo = CONCAT(prefix,
+	      REGEXP_REPLACE(opts, keyre, CONCAT('$1storage=', target), 1, 1, 'c'));
 	  ELSE
-	    SET newinfo = CONCAT(RTRIM(colinfo), ',storage=', target);
+	    SET newinfo = CONCAT(prefix, RTRIM(opts), ',storage=', target);
 	  END IF;
 	  IF CHAR_LENGTH(newinfo) > 1024 THEN
 	    SIGNAL SQLSTATE '50006' SET MESSAGE_TEXT = 'The column comment would be longer than 1024 characters with storage= added.';

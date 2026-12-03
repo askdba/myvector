@@ -275,7 +275,9 @@ def main():
                     f"'{online.vec_text(900000 + i, 0)}'),'nn=10,ef_search=200');"
                     for i in range(n))
         rc, out, err = run(q)
-        return out if rc == 0 else f"ERROR {err[:200]}"
+        if rc != 0 or len(out.splitlines()) != n:
+            raise RuntimeError(f"probe searches on {t.idx} failed: {err[:200]} {out[:200]}")
+        return out
 
     class Writer(threading.Thread):
         def __init__(self, t):
@@ -664,16 +666,18 @@ def main():
         # a comment with a quote and a backslash survives the ALTER
         q = Table(srv, "q1", "", online_updates=False)
         q.srv.sql(f"ALTER TABLE q1 MODIFY COLUMN v {q.coltype} NULL COMMENT "
-                  f"'MYVECTOR COLUMN it''s a\\\\b|{q.base[len('MYVECTOR COLUMN '):]}';")
+                  f"'MYVECTOR COLUMN it''s a\\\\b storage=innodb|{q.base[len('MYVECTOR COLUMN '):]}';")
         q.srv.sql("INSERT INTO q1 VALUES " + ", ".join(
             f"({i}, myvector_construct('{online.vec_text(i, 0)}'))" for i in range(1, 301)))
         c0 = comment(q)
         bo = build(q)
         out = migrate(q, "innodb")
         c1 = comment(q)
-        record("M10. a comment with a quote and a backslash is restated as it was",
+        record("M10. a comment with a quote, a backslash and storage= in its free text "
+               "is restated as it was, with the option added",
                bo.startswith("SUCCESS") and out.startswith("SUCCESS") and
                "it's a" in c0 and "\\" in c0 and c1 == c0 + ",storage=innodb" and
+               c0.count("storage=") == 1 and
                settled(q, "innodb"),
                f"{bo[:40]} | {out[:80]} | {c0!r} -> {c1!r}")
 

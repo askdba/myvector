@@ -918,6 +918,14 @@ private:
         std::chrono::steady_clock::time_point next_try;
         std::string error;      ///< of the last attempt; "" if none or it worked
         std::string waiting;    ///< why it has not happened yet
+        /// The answer for the callers of migrate() waiting on this request.
+        /// Each keeps its own reference, so a later request can't hand them
+        /// its result.
+        struct Outcome {
+            bool done = false;
+            std::string error;
+        };
+        std::shared_ptr<Outcome> outcome;
     };
     std::mutex m_migMutex;
     std::condition_variable m_migCv;
@@ -1378,9 +1386,21 @@ bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
          * of this generation later. */
         if (declared && rowKnown && row.state == RS::Active && files && graphUsable())
             removeFiles(path);
-    } else {
-        if (!loadFromFiles(path, requireSaved))
+    } else if (!loadFromFiles(path, requireSaved)) {
+        /* The export could not be loaded after all: the rows it was made
+         * from are still the index. */
+        if (!retireRow)
             return failed();
+        MYVEC_LOG_WARN("Index %s: its files could not be loaded; loading the copy in "
+                       "InnoDB they were exported from.",
+                       m_name.c_str());
+        retireRow = false;
+        fromStore = true;
+        m_innodb = true;
+        if (!loadFromStore(requireSaved))
+            return failed();
+        m_fileGap = false;
+    } else {
         auto* disk = dynamic_cast<hnswlib::HierarchicalDiskNSW<FP32>*>(m_alg_hnsw);
         if (needMarker && files &&
             (disk == nullptr || disk->getExportGen() != std::to_string(row.generation))) {
@@ -1417,7 +1437,9 @@ bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
                                m_name.c_str(), e.what());
             }
         }
-        if (retireRow) {
+        /* Also for a row already dropped: deleting its chunks may have failed
+         * when it was, and nothing else would try again. */
+        if (retireRow || (needMarker && row.state == RS::Dropped && files)) {
             std::string derr;
             if (!st->drop(m_name, &derr))
                 MYVEC_LOG_WARN("Index %s: loaded from its files; the older copy in "
@@ -2307,9 +2329,14 @@ void HNSWMemoryIndex::noteComment(const std::string& options) {
 void HNSWMemoryIndex::cancelMigration() {
     std::lock_guard<std::mutex> l(m_migMutex);
     if (m_mig.wanted) {
+        std::shared_ptr<Migration::Outcome> out = m_mig.outcome;
         m_mig = Migration();
         m_mig.done = true;
         m_mig.error = "the index was reloaded, rebuilt or dropped meanwhile";
+        if (out) {
+            out->done = true;
+            out->error = m_mig.error;
+        }
         m_migCv.notify_all();
     } else {
         m_mig.error.clear();
@@ -2490,12 +2517,27 @@ std::string HNSWMemoryIndex::migrate(const std::string& target, const std::strin
         return "unknown storage '" + target + "' (use 'innodb' or 'file')";
     {
         std::shared_lock<std::shared_mutex> g(m_graphLock);
-        if (isInnoDB() == to_innodb) {
+        /* A switch names its new backend before the copy there is complete,
+         * and takes it back if the save fails; it holds the write gate
+         * exclusively meanwhile. Read the backend under the gate, so that
+         * "already there" is never said of a move that may still fail. */
+        bool there = false;
+        {
+            std::shared_lock<std::shared_mutex> gate(m_writeGate);
+            there = isInnoDB() == to_innodb;
+        }
+        if (there) {
             /* Already there. A move the other way that a load left pending
              * is no longer wanted. */
             std::lock_guard<std::mutex> l(m_migMutex);
-            if (m_mig.wanted && !m_mig.running && m_mig.to_innodb != to_innodb)
+            if (m_mig.wanted && !m_mig.running && m_mig.to_innodb != to_innodb) {
+                if (m_mig.outcome) {
+                    m_mig.outcome->done = true;
+                    m_mig.outcome->error = "a move to the other storage was asked for";
+                    m_migCv.notify_all();
+                }
                 m_mig = Migration();
+            }
             return "";
         }
         if (!m_incrUpdates) {
@@ -2513,6 +2555,11 @@ std::string HNSWMemoryIndex::migrate(const std::string& target, const std::strin
         return std::string("a move to storage=") + (m_mig.to_innodb ? "innodb" : "file") +
                " is in progress; try again when it has finished";
     if (!m_mig.running && !(m_mig.wanted && m_mig.to_innodb == to_innodb)) {
+        if (m_mig.wanted && m_mig.outcome) {  // its callers are told, not left waiting
+            m_mig.outcome->done = true;
+            m_mig.outcome->error = "a move to the other storage was asked for";
+            m_migCv.notify_all();
+        }
         m_mig = Migration();
         m_mig.wanted = true;
         m_mig.to_innodb = to_innodb;
@@ -2520,17 +2567,24 @@ std::string HNSWMemoryIndex::migrate(const std::string& target, const std::strin
     }
     m_mig.done = false;
     m_mig.next_try = std::chrono::steady_clock::time_point();
-    if (!m_migCv.wait_for(l, std::chrono::seconds(120), [&] { return m_mig.done; })) {
-        if (m_mig.running) {
-            m_migCv.wait(l, [&] { return m_mig.done; });
+    if (!m_mig.outcome)
+        m_mig.outcome = std::make_shared<Migration::Outcome>();
+    /* This caller's request: m_mig may be another one by the time it wakes. */
+    const std::shared_ptr<Migration::Outcome> mine = m_mig.outcome;
+    if (!m_migCv.wait_for(l, std::chrono::seconds(120), [&] { return mine->done; })) {
+        if (m_mig.outcome == mine && m_mig.running) {
+            m_migCv.wait(l, [&] { return mine->done; });
         } else {
-            std::string why = m_mig.waiting;
-            if (!m_mig.finish)  // one a load left stays for the listener
-                m_mig = Migration();
+            std::string why = "waiting for the binlog listener";
+            if (m_mig.outcome == mine) {
+                why = m_mig.waiting;
+                if (!m_mig.finish)  // one a load left stays for the listener
+                    m_mig = Migration();
+            }
             return "not possible yet: " + why + "; try again";
         }
     }
-    return m_mig.error;
+    return mine->error;
 }
 
 std::string HNSWMemoryIndex::migrateFinish(const std::string& target,
@@ -2600,6 +2654,10 @@ void HNSWMemoryIndex::serveMigration(const MyVectorListenerPoint& at,
     m_mig.wanted = false;
     m_mig.done = true;
     m_mig.error = (r == Switch::kDone ? "" : why);
+    if (m_mig.outcome) {
+        m_mig.outcome->done = true;
+        m_mig.outcome->error = m_mig.error;
+    }
     m_migCv.notify_all();
 }
 
