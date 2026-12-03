@@ -23,6 +23,9 @@ myvector.index_meta and the files.
   M6. Only the comment is changed (as on a server that got the ALTER TABLE by
       replication): after a restart the index moves itself, and the file index
       exported that way follows the binlog from where the server stands.
+  M10. Run time: a comment changed by hand plus MYVECTOR_INDEX_LOAD moves the
+       index in memory; an online index reloaded from files is not moved until
+       a restart; a comment with a quote and a backslash is restated exactly.
   M8. Refusals: an unknown target, a KNN index, a read-only server, a column
       the procedure does not restate (and the way around it); an invisible
       column stays invisible.
@@ -450,9 +453,14 @@ def main():
         crash()
         done = wait_for(lambda: settled(d, "file"))
         ok, detail = verify(d)
-        record("M3. to file, killed after step 2: loaded from InnoDB and exported",
-               out.startswith("SUCCESS") and done and ok and marker(d) == row(d)[1],
-               f"{out[:60]} | {detail} | {state(d)}")
+        log = idle.sh(["docker", "logs", srv.name], check=False)
+        log = log.stdout + log.stderr
+        again = [l for l in log.splitlines() if d.idx in l and "moving it" in l]
+        record("M3. to file, killed after step 2: the export is loaded (it is the newer "
+               "copy) and the stored one retired, with no second export",
+               out.startswith("SUCCESS") and done and ok and marker(d) == row(d)[1] and
+               not again and "moved from its files to InnoDB" in log,
+               f"{out[:60]} | {detail} | {state(d)} | {again[:1]}")
         d.insert(100)
         crash()
         ok, detail = verify(d)
@@ -603,6 +611,71 @@ def main():
                out.startswith("SUCCESS") and col[0] == "NO" and "INVISIBLE" in col[1] and
                settled(h, "innodb"),
                f"{out[:60]} | nullable {col[0]}, extra {col[1]} | {state(h)}")
+
+        # ================= M10: moves and loads at run time =================
+        a = filled("r1", "", online_updates=False)
+        before = probes(a)
+        a.alter("innodb")
+        out = load(a)
+        record("M10. not online, comment changed by hand, then MYVECTOR_INDEX_LOAD: the "
+               "index in memory is moved",
+               out.startswith("SUCCESS") and settled(a, "innodb") and probes(a) == before,
+               f"{out[:80]} | {state(a)}")
+
+        b = filled("r2", "")
+        w = Writer(b)
+        w.start()
+        time.sleep(1)
+        b.alter("innodb")
+        out = load(b)
+        done = wait_for(lambda: settled(b, "innodb"))
+        time.sleep(1)
+        w.stop()
+        ok, detail = verify(b)
+        record("M10. online, the same under a write load: moved at the listener's next "
+               "safe point, nothing lost or applied twice",
+               out.startswith("SUCCESS") and done and ok and w.batches > 0,
+               f"{out[:80]} | {w.batches} batches | {detail} | {state(b)}")
+        b.alter("file")
+        out = load(b)
+        done = wait_for(lambda: settled(b, "file"))
+        b.insert(100)
+        b.delete(10)
+        ok, detail = verify(b)
+        record("M10. ... and back to its files the same way",
+               out.startswith("SUCCESS") and done and ok, f"{out[:80]} | {detail} | {state(b)}")
+
+        c = filled("r3", "")
+        c.insert(100)
+        lo = load(c)  # from the files, while the listener is past their checkpoint
+        out = migrate(c, "innodb")
+        refused = (out.startswith("ERROR") and "restart" in out and storage(c) == "file"
+                   and row(c) is None and "storage=innodb" not in comment(c))
+        restart()
+        out2 = migrate(c, "innodb")
+        c.insert(100)
+        ok, detail = verify(c)
+        record("M10. an online index reloaded from its files at run time is not moved "
+               "(changes may be missing); after a restart it is",
+               lo.startswith("SUCCESS") and refused and out2.startswith("SUCCESS") and ok and
+               settled(c, "innodb"),
+               f"{lo[:40]} | {out[:200]} | {out2[:60]} | {detail} | {state(c)}")
+
+        # a comment with a quote and a backslash survives the ALTER
+        q = Table(srv, "q1", "", online_updates=False)
+        q.srv.sql(f"ALTER TABLE q1 MODIFY COLUMN v {q.coltype} NULL COMMENT "
+                  f"'MYVECTOR COLUMN it''s a\\\\b|{q.base[len('MYVECTOR COLUMN '):]}';")
+        q.srv.sql("INSERT INTO q1 VALUES " + ", ".join(
+            f"({i}, myvector_construct('{online.vec_text(i, 0)}'))" for i in range(1, 301)))
+        c0 = comment(q)
+        bo = build(q)
+        out = migrate(q, "innodb")
+        c1 = comment(q)
+        record("M10. a comment with a quote and a backslash is restated as it was",
+               bo.startswith("SUCCESS") and out.startswith("SUCCESS") and
+               "it's a" in c0 and "\\" in c0 and c1 == c0 + ",storage=innodb" and
+               settled(q, "innodb"),
+               f"{bo[:40]} | {out[:80]} | {c0!r} -> {c1!r}")
 
         # ================= soak (--soak) =================
         if args.soak:

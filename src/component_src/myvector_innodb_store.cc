@@ -546,6 +546,12 @@ public:
         bool ok = run(
             [&](Session& s, std::string* e) {
                 std::string state, gen, stored_name;
+                /* Bounded, as session_setup() does (which needs the schema):
+                 * the default metadata lock wait is a year, and this thread
+                 * serves every index. */
+                if (!s.exec("SET SESSION lock_wait_timeout = 120", e) ||
+                    !s.exec("SET SESSION innodb_lock_wait_timeout = 120", e))
+                    return false;
                 if (!s.query("SELECT state, generation, HEX(index_name) FROM "
                              "myvector.index_meta WHERE " + by_name(name),
                              [&](const Row& r) {
@@ -571,7 +577,11 @@ public:
                 return true;
             },
             err);
-        if (!ok && no_table) {
+        /* No schema, or no internal account (the install script was not run
+         * since storage=innodb exists): nothing is stored on this server. */
+        if (!ok && (no_table ||
+                    (err != nullptr &&
+                     err->compare(0, 31, "could not open a storage sessio") == 0))) {
             *out = Info();
             return true;
         }

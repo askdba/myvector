@@ -379,6 +379,13 @@
         if (!m_exportGen.empty())
           ss << ",export=" << m_exportGen;
         ss << ",status=" << status << "|";
+        /* A record has a 256-byte slot; a longer one would run into the
+         * slot of the previous checkpoint. */
+        if (ss.str().length() > 256) {
+          Close(ckptf, statusFileName);
+          throw std::runtime_error("checkpoint record of " + statusFileName +
+                                   " is longer than 256 bytes");
+        }
 
         memset(&buf[0], '.', 256);
         memcpy(buf, ss.str().c_str(), ss.str().length());
@@ -407,6 +414,25 @@
     std::unordered_map<tableint, size_t>      m_linksOffsetsInFile;
     std::string                               m_checkPointId;
     std::string                               m_exportGen;  ///< "" or a generation number
+
+    /* The export generation a saved index's files carry, without loading
+     * them: true if the status record says the files are consistent. */
+    static bool readExportGen(const std::string &hnswFile, std::string *gen) {
+        char buf[257];
+        FILE *f = fopen((hnswFile + ".status").c_str(), "rb");
+        if (f == nullptr)
+            return false;
+        size_t n = fread(buf, 1, 256, f);
+        fclose(f);
+        buf[n] = 0;
+        char *p = strchr(buf, '|');
+        if (p == nullptr)
+            return false;
+        *p = 0;
+        MyVectorOptions vo{std::string(buf)};
+        *gen = vo.getOption("export");
+        return atoi(vo.getOption("status").c_str()) == CKPT_CONSISTENT;
+    }
 
     std::string getExportGen() const { return m_exportGen; }
     void setExportGen(const std::string &g) { m_exportGen = g; }

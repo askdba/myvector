@@ -204,8 +204,16 @@ public:
         shards_[item->pkid_ % shards_.size()]->enqueue(item);
     }
     void wait_until_empty() {
-        std::lock_guard lk(m_);
-        for (auto& q : shards_)
+        /* Not under m_: a worker that has not fetched its shard yet (shard()
+         * takes m_) could never drain it. The shards live as long as the
+         * queue; resize() runs before the workers start. */
+        std::vector<EventsQ*> qs;
+        {
+            std::lock_guard lk(m_);
+            for (auto& q : shards_)
+                qs.push_back(q.get());
+        }
+        for (EventsQ* q : qs)
             q->wait_until_empty();
     }
     void request_shutdown() {

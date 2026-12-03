@@ -178,6 +178,14 @@ public:
         return static_cast<int>(result);
     }
 
+    /* Whether two option lists say the same apart from one key. */
+    bool sameExcept(const MyVectorOptions& other, const std::string& key) const {
+        OptionsMap a = m_options, b = other.m_options;
+        a.erase(key);
+        b.erase(key);
+        return a == b;
+    }
+
 private:
     OptionsMap m_options;
     bool m_valid;
