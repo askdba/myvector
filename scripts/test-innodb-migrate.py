@@ -681,6 +681,22 @@ def main():
                settled(q, "innodb"),
                f"{bo[:40]} | {out[:80]} | {c0!r} -> {c1!r}")
 
+        # step 3 called alone on an index this server never loaded
+        u = filled("u1", ",storage=innodb", online_updates=False)
+        u.alter("file")
+        crash()  # not online: nothing loads it at startup
+        r0 = row(u)
+        out = step(u, "migrate_finish", "file")
+        r1 = row(u)
+        o2 = migrate(u, "file")
+        ok, detail = verify(u)
+        record("M10. step 3 alone on an index that is not loaded removes nothing; the "
+               "procedure then moves it",
+               out.startswith("ERROR") and "not loaded" in out and r0 == r1 and
+               r0[0] == "active" and r0[2] > 0 and o2.startswith("SUCCESS") and ok and
+               settled(u, "file"),
+               f"{out[:120]} | {r0} -> {r1} | {o2[:60]} | {detail} | {state(u)}")
+
         # ================= soak (--soak) =================
         if args.soak:
             set_interval(2)

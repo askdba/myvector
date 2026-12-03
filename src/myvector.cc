@@ -915,6 +915,7 @@ private:
     struct Migration {
         bool wanted = false, to_innodb = false, finish = false;
         bool running = false, done = false;
+        unsigned attempt = 0;   ///< counts the listener's attempts at it
         /// a request left by a load is tried again after a failure, not sooner
         std::chrono::steady_clock::time_point next_try;
         std::string error;      ///< of the last attempt; "" if none or it worked
@@ -2590,10 +2591,13 @@ std::string HNSWMemoryIndex::migrate(const std::string& target, const std::strin
     /* This caller's request: m_mig may be another one by the time it wakes. */
     const std::shared_ptr<Migration::Outcome> mine = m_mig.outcome;
     if (!m_migCv.wait_for(l, std::chrono::seconds(120), [&] { return mine->done; })) {
-        /* An attempt is under way: wait for it, but only for it. It may end
-         * without an answer (not possible at that point of the binlog). */
+        /* An attempt is under way: wait for it, but only for it (not for a
+         * later one). It may end without an answer (not possible at that
+         * point of the binlog). */
+        const unsigned seen = m_mig.attempt;
         m_migCv.wait(l, [&] {
-            return mine->done || !(m_mig.outcome == mine && m_mig.running);
+            return mine->done ||
+                   !(m_mig.outcome == mine && m_mig.running && m_mig.attempt == seen);
         });
         if (!mine->done) {
             std::string why = "waiting for the binlog listener";
@@ -2621,6 +2625,20 @@ std::string HNSWMemoryIndex::migrateFinish(const std::string& target,
         return "the index is not on storage=" + target + " yet";
     if (m_declaredInnodb != to_innodb)
         return "the column comment does not say storage=" + target;
+    /* The other copy is removed only next to a complete one on the target:
+     * an index that was never loaded here is on neither as far as this
+     * server knows (its backend is just what the comment says). */
+    if (!graphUsable())
+        return "the index is not loaded; call MYVECTOR_INDEX_MIGRATE";
+    if (to_innodb) {
+        if (!m_storedOnce)
+            return "the index has no copy in InnoDB yet; call MYVECTOR_INDEX_MIGRATE";
+    } else {
+        std::string marker;
+        if (!hnswlib::HierarchicalDiskNSW<FP32>::readExportGen(
+                MyVectorIndexBase(path, m_name) + ".hnsw.index", &marker))
+            return "the index has no complete files yet; call MYVECTOR_INDEX_MIGRATE";
+    }
     finishCheckpointLocked();
     return finishSwitch(to_innodb, path);
 }
@@ -2647,6 +2665,7 @@ void HNSWMemoryIndex::serveMigration(const MyVectorListenerPoint& at,
             std::chrono::steady_clock::now() < m_mig.next_try)
             return;
         m_mig.running = true;
+        m_mig.attempt++;
         to_innodb = m_mig.to_innodb;
         finish = m_mig.finish;
     }
