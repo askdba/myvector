@@ -27,6 +27,10 @@ myvector.index_meta and the files.
       the procedure does not restate (and the way around it); an invisible
       column stays invisible.
 
+  --soak SECONDS adds a loop of moves under a write load with kill -9 at random
+  moments; after each, the procedure is called again and the index compared
+  with the table.
+
 Plugin build: nothing to test (storage=innodb needs the component).
 
 Usage:
@@ -94,6 +98,9 @@ def main():
     mode.add_argument("--plugin-dir")
     ap.add_argument("--image", default="mysql:8.4")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--soak", type=int, default=0, metavar="SECONDS",
+                    help="afterwards, move an online index back and forth under a "
+                         "write load for this long, with kill -9 at random moments")
     args = ap.parse_args()
     if not args.component_dir:
         print("[PASS] plugin build: storage=innodb needs the component; nothing to test")
@@ -596,6 +603,41 @@ def main():
                out.startswith("SUCCESS") and col[0] == "NO" and "INVISIBLE" in col[1] and
                settled(h, "innodb"),
                f"{out[:60]} | nullable {col[0]}, extra {col[1]} | {state(h)}")
+
+        # ================= soak (--soak) =================
+        if args.soak:
+            set_interval(2)
+            z = filled("z1", "")
+            target, rounds, kills, failures = "innodb", 0, 0, []
+            end = time.time() + args.soak
+            while time.time() < end:
+                w = Writer(z)
+                w.start()
+                killer = None
+                if random.random() < 0.6:
+                    killer = threading.Timer(
+                        random.uniform(0, 6),
+                        lambda: idle.sh(["docker", "kill", "-s", "KILL", srv.name],
+                                        check=False))
+                    killer.start()
+                migrate(z, target)
+                time.sleep(random.uniform(0, 2))
+                if killer:
+                    killer.join()
+                w.stop()
+                if killer:
+                    idle.sh(["docker", "start", srv.name])
+                    srv.wait_ready()
+                    kills += 1
+                # Whatever the kill interrupted, calling it again completes it.
+                moved = wait_for(lambda: migrate(z, target).startswith("SUCCESS"), 90)
+                ok, detail = verify(z)
+                if not (moved and ok and wait_for(lambda: settled(z, target))):
+                    failures.append(f"round {rounds} to {target}: {detail} | {state(z)}")
+                rounds += 1
+                target = "file" if target == "innodb" else "innodb"
+            record(f"soak: {rounds} moves under a write load, {kills} with a kill -9",
+                   not failures and rounds > 0, str(failures[:2]))
 
         log = srv.log()
         bad = [l for l in log.splitlines()

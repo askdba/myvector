@@ -1202,9 +1202,10 @@ bool HNSWMemoryIndex::saveIndex(const string& path, const string& option) {
                            m_name.c_str(), ierr.c_str());
             row = IndexStore::Info();
         }
-        alg_hnsw->setExportGen(row.state == IndexStore::RowState::None
-                                   ? ""
-                                   : std::to_string(row.generation));
+        const std::string gen =
+            row.state == IndexStore::RowState::None ? "" : std::to_string(row.generation);
+        if (alg_hnsw->getExportGen() != gen)  // a checkpoint may be reading it
+            alg_hnsw->setExportGen(gen);
     }
 
     /* hnswlib reports I/O errors (unwritable directory, disk full, ...) by throwing

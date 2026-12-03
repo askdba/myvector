@@ -183,7 +183,7 @@ The listener can't read compressed transactions. Keep `binlog_transaction_compre
 
 The listener's account needs `REPLICATION SLAVE` and `REPLICATION CLIENT` (it runs `SHOW BINLOG EVENTS` and `SHOW BINARY LOGS` to find where to resume).
 
-Changing `storage=` on an existing index doesn't move it: run `MYVECTOR_INDEX_BUILD` after the change, or a load finds no saved index in the new backend.
+To change `storage=` on an existing index, use `MYVECTOR_INDEX_MIGRATE` (see "Moving an index between files and InnoDB" below). If only the comment is changed, the index is moved the next time it is loaded.
 
 Backups: the index rows are in the `myvector` schema, not in the application's database, so include it (for example `mysqldump --single-transaction --hex-blob myvector`). A backup without it still has the table data; the index then has to be rebuilt after a restore. The restoring server needs a `max_allowed_packet` large enough for one node, as the build does.
 
