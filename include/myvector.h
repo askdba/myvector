@@ -450,7 +450,7 @@ void myvector_checkpoint_index_gtids(const std::string& vecid, const MyVectorGti
 /* RFC-005 D12. A checkpoint of an online index stored in InnoDB copies what
  * changed and writes the copy while online updates continue, if the copy fits
  * in this many bytes (myvector_checkpoint_buffer_bytes; 0: never copy). */
-constexpr size_t kDefaultCheckpointBufferBytes = 512u << 20;
+constexpr size_t kDefaultCheckpointBufferBytes = 1u << 30;
 constexpr unsigned long long kMaxCheckpointBufferBytes = 64ull << 30;
 void myvector_set_checkpoint_buffer_bytes(size_t bytes);
 /* Wait for every checkpoint that is being written (component shutdown,
