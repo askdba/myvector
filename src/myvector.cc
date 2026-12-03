@@ -793,6 +793,7 @@ public:
     bool onlineDelete(const MyVectorGtid* gtid, KeyTypeInteger id) override;
     bool checkpointGtids(const MyVectorGtidSet& applied) override;
     void markStale(const std::string& why, const MyVectorGtidSet& observed) override;
+    void finishCheckpoint() override;
 
     bool searchVectorNN(VectorPtr qvec,
                         int dim,
@@ -874,7 +875,8 @@ private:
     /// is rebuilt or reloaded (#285)
     atomic<bool> m_graphFailed{false};
 
-    bool m_isDirty{false};
+    /// atomic: online workers and a checkpoint's writer thread both set it
+    std::atomic<bool> m_isDirty{false};
     string m_storage;       ///< "file" (default) or "innodb"
     string m_storageError;  ///< last storage failure, for the caller's message
     std::mutex m_storageErrorMutex;  ///< saves run under the shared graph lock
@@ -906,6 +908,42 @@ private:
     bool m_storeCleanup{true};   ///< a checkpoint may have left unpublished rows
     bool m_needFullSave{false};  ///< the graph was rebuilt and is not stored yet
     std::string m_lastCkptError;  ///< logged once, not at every interval
+
+    /* ---- checkpoints written off the listener thread (RFC-005 4.4, D12) ----
+     * checkpointGtids() copies what changed under m_writeGate and hands the
+     * copy to m_ckptThread, which writes it while online updates continue.
+     * While m_ckptInFlight is set the thread owns m_storePos, m_storeCleanup
+     * and m_lastCkptError, and nobody else touches them: the listener skips
+     * the index, and everything that replaces the graph or its stored
+     * generation calls finishCheckpointLocked() first. The thread takes
+     * neither m_graphLock nor m_writeGate, so waiting for it under them
+     * cannot deadlock. */
+    struct CheckpointSnapshot {
+        IndexStore::GraphSource src;  ///< header, counts, gtids; closures read the maps
+        IndexStore::Delta delta;
+        std::map<size_t, std::string> vectors, links, upper;  ///< by first node / node
+        std::set<hnswlib::tableint> full, level0, uppers;     ///< taken dirty sets
+        MyVectorGtidSet next;
+        size_t bytes = 0;
+        long long paused_ms = 0;
+    };
+    std::thread m_ckptThread;
+    std::atomic<bool> m_ckptInFlight{false};
+    void writeCheckpoint(std::shared_ptr<CheckpointSnapshot> snap,
+                         hnswlib::HierarchicalDiskNSW<FP32>* disk);
+    void logCheckpoint(const IndexStore::Position& pos, const IndexStore::Delta& delta,
+                       long long total_ms, long long paused_ms);
+    void giveBackCheckpoint(const CheckpointSnapshot& snap,
+                            hnswlib::HierarchicalDiskNSW<FP32>* disk) noexcept;
+    void checkpointFailed(const std::string& err);
+    void checkpointWorks();
+    /* Wait for a checkpoint being written. Call with m_graphLock held
+     * exclusively, or shared with m_writeGate exclusive: that is also what
+     * serializes the join. */
+    void finishCheckpointLocked() {
+        if (m_ckptThread.joinable())
+            m_ckptThread.join();
+    }
 
     bool m_incrUpdates;
     bool m_incrRefresh;
@@ -983,6 +1021,7 @@ HNSWMemoryIndex::HNSWMemoryIndex(const string& name, const string& options)
 }
 
 HNSWMemoryIndex::~HNSWMemoryIndex() {
+    finishCheckpointLocked();  // the writer thread uses the graph's dirty lists
     if (m_alg_hnsw)
         delete m_alg_hnsw;
     if (m_space)
@@ -1128,6 +1167,7 @@ bool HNSWMemoryIndex::saveIndexIncr(const string& path, const string& option) {
 
 bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
     std::unique_lock<std::shared_mutex> g(m_graphLock);  // replaces the graph
+    finishCheckpointLocked();  // the load reads what a checkpoint may be publishing
     if (isInnoDB())
         return loadFromStore(requireSaved);
 
@@ -1238,6 +1278,7 @@ bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
 
 bool HNSWMemoryIndex::dropIndex(const string& path) {
     std::unique_lock<std::shared_mutex> g(m_graphLock);  // deletes the graph
+    finishCheckpointLocked();
     dropGraph(path);
     if (isInnoDB()) {
         /* A build's rebuildIndex() keeps the stored generation until the new
@@ -1262,6 +1303,7 @@ bool HNSWMemoryIndex::dropIndex(const string& path) {
 
 bool HNSWMemoryIndex::rebuildIndex(const string& path) {
     std::unique_lock<std::shared_mutex> g(m_graphLock);
+    finishCheckpointLocked();
     dropGraph(path);
     /* A new graph must be saved even if no row is added to it (an emptied
      * table): with storage=innodb an unchanged-looking index skips its save. */
@@ -1315,6 +1357,11 @@ hnswlib::SpaceInterface<float>* HNSWMemoryIndex::getSpace(size_t dim) {
 static IndexStore* g_index_store = nullptr;
 IndexStore* myvector_index_store() { return g_index_store; }
 void myvector_set_index_store(IndexStore* store) { g_index_store = store; }
+
+/* RFC-005 D12: the most a checkpoint may copy so that it can be written while
+ * online updates continue (myvector_checkpoint_buffer_bytes in myvector.cnf). */
+static std::atomic<size_t> g_checkpoint_buffer_bytes{kDefaultCheckpointBufferBytes};
+void myvector_set_checkpoint_buffer_bytes(size_t bytes) { g_checkpoint_buffer_bytes = bytes; }
 
 /* The binlog listener, as far as loads need it (Phase 1b). */
 static std::atomic<GtidListenerFn> g_gtid_listener{nullptr};
@@ -1379,6 +1426,7 @@ bool HNSWMemoryIndex::saveToStore() {
          * which transactions the graph includes. A whole save from here is
          * needed only while the build's own save has not succeeded. */
         std::unique_lock<std::shared_mutex> gate(m_writeGate);
+        finishCheckpointLocked();  // a whole save replaces what it is writing into
         if (m_storedOnce && !m_needFullSave)
             return true;
         std::string gtids;
@@ -1907,6 +1955,10 @@ bool HNSWMemoryIndex::setBaseGtids(const std::string& text) {
         return false;
     std::shared_lock<std::shared_mutex> g(m_graphLock);
     std::unique_lock<std::shared_mutex> gate(m_writeGate);
+    /* A checkpoint that is still being written ends by setting the base set
+     * to what it stored: it must not do that after this (two builds of one
+     * index can interleave). */
+    finishCheckpointLocked();
     std::lock_guard<std::mutex> l(m_gtidMutex);
     m_baseGtids = set;
     m_baseKnown = true;
@@ -1965,6 +2017,14 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
     if (st == nullptr || disk == nullptr)
         return true;  // not loaded: nothing to write
     std::unique_lock<std::shared_mutex> gate(m_writeGate);
+    auto paused = std::chrono::steady_clock::now();
+    auto ms_since = [](std::chrono::steady_clock::time_point t) {
+        return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - t).count();
+    };
+    if (m_ckptInFlight)
+        return true;  // the previous one is still being written: next interval
+    finishCheckpointLocked();
     if (m_isParallelBuild)
         return true;  // a build holds rows it has not added yet; its save follows
     MyVectorGtidSet base;
@@ -1977,85 +2037,287 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied) {
     MyVectorGtidSet next = base;
     next.unionWith(applied);
 
-    std::string err;
-    bool ok = true;
     if (m_graphFailed) {
         /* As saveIndex(): a graph an insert left inconsistent is never stored. */
-        ok = false;
-        err = "an insert failed part-way; rebuild the index with MYVECTOR_INDEX_BUILD";
-    } else if (m_needFullSave || !m_storedOnce) {
-        ok = saveToStoreAs(next.toString());
-        if (!ok)
-            err = storageError();
-    } else {
-        std::set<hnswlib::tableint> full, level0, upper;
-        disk->dirtyNodes(full, level0, upper);
-        IndexStore::Delta delta;
-        /* A whole node: its vector and label, its level-0 links and, if it has
-         * upper levels, those too (the store skips nodes without any). */
-        std::set<size_t> links(level0.begin(), level0.end());
-        std::set<size_t> uppers(upper.begin(), upper.end());
-        links.insert(full.begin(), full.end());
-        uppers.insert(full.begin(), full.end());
-        delta.vector_nodes.assign(full.begin(), full.end());
-        delta.link_nodes.assign(links.begin(), links.end());
-        delta.upper_nodes.assign(uppers.begin(), uppers.end());
-        if (delta.empty() && next == base)
-            return true;  // nothing happened since the last checkpoint
-        IndexStore::GraphSource src = storeSource(disk);
-        src.gtids = next.toString();
-        IndexStore::Position pos = m_storePos;
-        auto started = std::chrono::steady_clock::now();
-        ok = st->checkpoint(m_name, src, delta, m_storeCleanup || pos.leftovers, &pos, &err);
-        if (ok && !delta.empty()) {
-            /* What changed, apart from how it is stored: the nodes, and how
-             * many link groups they fall in at several group sizes (the link
-             * rows a layout with that many nodes per row would have written). */
-            static const size_t kGroupSizes[] = {1, 16, 64, 256, 2048};
-            size_t groups[5];
-            for (size_t i = 0; i < 5; i++)
-                groups[i] = myvector_count_groups(delta.link_nodes, kGroupSizes[i]);
-            MYVEC_LOG_INFO("Index %s: checkpoint %llu written to InnoDB in %lld ms: %zu "
-                           "vector chunks, %zu link chunks, %zu upper rows, %zu bytes. "
-                           "Changed: %zu vector nodes, %zu link nodes in "
-                           "%zu/%zu/%zu/%zu/%zu groups of 1/16/64/256/2048.",
-                           m_name.c_str(), pos.ckpt_seq,
-                           (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::steady_clock::now() - started).count(),
-                           pos.vector_chunks, pos.link_chunks, pos.upper_rows, pos.bytes,
-                           delta.vector_nodes.size(), delta.link_nodes.size(), groups[0],
-                           groups[1], groups[2], groups[3], groups[4]);
-        }
-        if (ok) {
-            m_storePos = pos;
-            m_storeCleanup = false;
-            m_isDirty = false;
-            disk->clearFlushList();
-        } else {
-            m_storeCleanup = true;
-        }
-    }
-    if (!ok) {
-        setStorageError(err);
-        if (err != m_lastCkptError) {
-            MYVEC_LOG_ERROR("Index %s: checkpoint into InnoDB failed: %s. The index in "
-                            "memory is unaffected; the checkpoint is retried.",
-                            m_name.c_str(), err.c_str());
-            m_lastCkptError = err;
-        }
+        checkpointFailed("an insert failed part-way; rebuild the index with "
+                         "MYVECTOR_INDEX_BUILD");
         return false;
     }
-    if (!m_lastCkptError.empty()) {
-        MYVEC_LOG_INFO("Index %s: checkpoints into InnoDB work again.", m_name.c_str());
-        m_lastCkptError.clear();
+    if (m_needFullSave || !m_storedOnce) {
+        if (!saveToStoreAs(next.toString())) {
+            checkpointFailed(storageError());
+            return false;
+        }
+        checkpointWorks();
+        std::lock_guard<std::mutex> l(m_gtidMutex);
+        m_baseGtids = next;
+        return true;
     }
-    std::lock_guard<std::mutex> l(m_gtidMutex);
-    m_baseGtids = next;
+
+    auto snap = std::make_shared<CheckpointSnapshot>();
+    disk->dirtyNodes(snap->full, snap->level0, snap->uppers);
+    IndexStore::Delta& delta = snap->delta;
+    {
+        /* A whole node: its vector and label, its level-0 links and, if it has
+         * upper levels, those too (the store skips nodes without any). */
+        std::set<size_t> links(snap->level0.begin(), snap->level0.end());
+        std::set<size_t> uppers(snap->uppers.begin(), snap->uppers.end());
+        links.insert(snap->full.begin(), snap->full.end());
+        uppers.insert(snap->full.begin(), snap->full.end());
+        delta.vector_nodes.assign(snap->full.begin(), snap->full.end());
+        delta.link_nodes.assign(links.begin(), links.end());
+        delta.upper_nodes.assign(uppers.begin(), uppers.end());
+    }
+    if (delta.empty() && next == base)
+        return true;  // nothing happened since the last checkpoint
+    IndexStore::GraphSource live = storeSource(disk);
+    live.gtids = next.toString();
+
+    /* Copy, then write (RFC-005 4.4): if what changed fits in the buffer, copy
+     * the chunks holding it here, under the gate, and let a thread write the
+     * copy while online updates continue. The copy, the dirty sets taken and
+     * `next` describe the same instant. */
+    const size_t n = live.node_count;
+    const size_t vec_nodes = m_storePos.vec_chunk_nodes, lnk_nodes = m_storePos.lnk_chunk_nodes;
+    const size_t limit = g_checkpoint_buffer_bytes.load();
+    std::set<size_t> vchunks, lchunks;
+    size_t need = live.header.size();
+    bool can_copy = limit > 0 && vec_nodes > 0 && lnk_nodes > 0;
+    bool no_memory = false;
+    if (can_copy) {
+        for (size_t node : delta.vector_nodes)
+            if (node < n)
+                vchunks.insert(node / vec_nodes);
+        for (size_t node : delta.link_nodes)
+            if (node < n)
+                lchunks.insert(node / lnk_nodes);
+        /* What the copy will hold: whole chunks (the last one of the graph
+         * only the records it has) and the upper rows, which are read here
+         * so that the limit covers them too. */
+        for (size_t k : vchunks)
+            need += std::min(vec_nodes, n - k * vec_nodes) * live.vector_record;
+        for (size_t k : lchunks)
+            need += std::min(lnk_nodes, n - k * lnk_nodes) * live.link_record;
+        try {
+            for (size_t node : delta.upper_nodes) {
+                if (node >= n || need > limit)
+                    continue;
+                std::string d = live.upper(node);
+                if (d.empty())
+                    continue;
+                need += d.size();
+                snap->upper[node] = std::move(d);
+            }
+        } catch (const std::bad_alloc&) {
+            no_memory = true;
+        }
+        can_copy = !no_memory && need <= limit;
+        if (!can_copy)
+            snap->upper.clear();
+    }
+    if (can_copy) {
+        /* The copy can be hundreds of megabytes. If the memory is not there,
+         * write with the pause held instead of failing the listener. */
+        try {
+            for (size_t k : vchunks) {
+                size_t first = k * vec_nodes;
+                snap->vectors[first] = live.vectors(first, std::min(vec_nodes, n - first));
+            }
+            for (size_t k : lchunks) {
+                size_t first = k * lnk_nodes;
+                snap->links[first] = live.links(first, std::min(lnk_nodes, n - first));
+            }
+        } catch (const std::bad_alloc&) {
+            snap->vectors.clear();
+            snap->links.clear();
+            snap->upper.clear();
+            can_copy = false;
+            no_memory = true;
+        }
+    }
+    if (no_memory)
+        MYVEC_LOG_WARN("Index %s: no memory to copy this checkpoint's changes (%zu "
+                       "bytes); online updates wait while it is written.",
+                       m_name.c_str(), need);
+    if (can_copy) {
+        snap->bytes = need;
+        snap->next = next;
+        snap->src = live;
+        CheckpointSnapshot* raw = snap.get();  // the closures live inside *snap
+        snap->src.vectors = [raw](size_t first, size_t) {
+            auto it = raw->vectors.find(first);
+            return it == raw->vectors.end() ? std::string() : it->second;
+        };
+        snap->src.links = [raw](size_t first, size_t) {
+            auto it = raw->links.find(first);
+            return it == raw->links.end() ? std::string() : it->second;
+        };
+        snap->src.upper = [raw](size_t node) {
+            auto it = raw->upper.find(node);
+            return it == raw->upper.end() ? std::string() : it->second;
+        };
+        /* Changes from here on belong to the next checkpoint. */
+        disk->clearFlushList();
+        m_isDirty = false;
+        snap->paused_ms = ms_since(paused);
+        m_ckptInFlight = true;
+        try {
+            m_ckptThread = std::thread([this, snap, disk]() { writeCheckpoint(snap, disk); });
+        } catch (const std::exception& ex) {
+            m_ckptInFlight = false;
+            giveBackCheckpoint(*snap, disk);
+            checkpointFailed(std::string("could not start the checkpoint thread: ") +
+                             ex.what());
+            return false;
+        }
+        return true;
+    }
+
+    /* Too large to copy (or copying is off): write with the pause held. */
+    if (!no_memory && limit > 0 && vec_nodes > 0 && lnk_nodes > 0 && need > limit)
+        MYVEC_LOG_INFO("Index %s: this checkpoint's changes (%zu bytes) do not fit in "
+                       "myvector_checkpoint_buffer_bytes (%zu); online updates wait "
+                       "while it is written.",
+                       m_name.c_str(), need, limit);
+    std::string err;
+    IndexStore::Position pos = m_storePos;
+    if (!st->checkpoint(m_name, live, delta, m_storeCleanup || pos.leftovers, &pos, &err)) {
+        m_storeCleanup = true;
+        checkpointFailed(err);
+        return false;
+    }
+    m_storePos = pos;
+    m_storeCleanup = false;
+    m_isDirty = false;
+    disk->clearFlushList();
+    checkpointWorks();
+    {
+        std::lock_guard<std::mutex> l(m_gtidMutex);
+        m_baseGtids = std::move(next);
+    }
+    /* Online updates waited until here. */
+    long long total = ms_since(paused);
+    gate.unlock();
+    if (!delta.empty())
+        logCheckpoint(pos, delta, total, total);
     return true;
+}
+
+/* writeCheckpoint - the checkpoint thread: write a snapshot and publish it.
+ * Holds no index lock. On failure the node ids it took go back into the dirty
+ * lists, so the next checkpoint writes them (with whatever changed since). */
+void HNSWMemoryIndex::writeCheckpoint(std::shared_ptr<CheckpointSnapshot> snap,
+                                      hnswlib::HierarchicalDiskNSW<FP32>* disk) {
+    auto started = std::chrono::steady_clock::now();
+    std::string err;
+    bool ok = false;
+    IndexStore::Position pos = m_storePos;
+    try {
+        IndexStore* st = myvector_index_store();
+        if (st == nullptr)
+            err = "the MyVector component is stopping";
+        else
+            ok = st->checkpoint(m_name, snap->src, snap->delta,
+                                m_storeCleanup || pos.leftovers, &pos, &err);
+    } catch (const std::exception& ex) {
+        err = ex.what();
+    } catch (...) {
+        err = "unexpected error";
+    }
+    if (ok) {
+        /* Published: record it before anything that could fail. The set is
+         * moved, not copied, so nothing is allocated here. */
+        m_storePos = pos;
+        m_storeCleanup = false;
+        {
+            std::lock_guard<std::mutex> l(m_gtidMutex);
+            m_baseGtids = std::move(snap->next);
+        }
+        try {
+            checkpointWorks();
+            if (!snap->delta.empty())
+                logCheckpoint(
+                    pos, snap->delta,
+                    snap->paused_ms +
+                        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - started).count(),
+                    snap->paused_ms);
+        } catch (...) {
+            // only the log line is lost
+        }
+    } else {
+        m_storeCleanup = true;
+        giveBackCheckpoint(*snap, disk);
+        try {
+            checkpointFailed(err);
+        } catch (...) {
+        }
+    }
+    m_ckptInFlight = false;
+}
+
+/* giveBackCheckpoint - a snapshot that was not stored: put the node ids it
+ * took back into the dirty lists. Never throws. If the ids cannot be given
+ * back, which nodes still have to be written is no longer known, so the next
+ * checkpoint writes the whole graph. */
+void HNSWMemoryIndex::giveBackCheckpoint(const CheckpointSnapshot& snap,
+                                         hnswlib::HierarchicalDiskNSW<FP32>* disk) noexcept {
+    m_isDirty = true;
+    try {
+        disk->restoreFlushLists(snap.full, snap.level0, snap.uppers);
+    } catch (...) {
+        m_needFullSave = true;
+    }
+}
+
+/* What a checkpoint wrote and what changed, apart from how it is stored: the
+ * nodes, and how many link groups they fall in at several group sizes (the
+ * link rows a layout with that many nodes per row would have written). */
+void HNSWMemoryIndex::logCheckpoint(const IndexStore::Position& pos,
+                                    const IndexStore::Delta& delta, long long total_ms,
+                                    long long paused_ms) {
+    static const size_t kGroupSizes[] = {1, 16, 64, 256, 2048};
+    size_t groups[5];
+    for (size_t i = 0; i < 5; i++)
+        groups[i] = myvector_count_groups(delta.link_nodes, kGroupSizes[i]);
+    MYVEC_LOG_INFO("Index %s: checkpoint %llu written to InnoDB in %lld ms (online "
+                   "updates paused %lld ms): %zu "
+                   "vector chunks, %zu link chunks, %zu upper rows, %zu bytes. "
+                   "Changed: %zu vector nodes, %zu link nodes in "
+                   "%zu/%zu/%zu/%zu/%zu groups of 1/16/64/256/2048.",
+                   m_name.c_str(), pos.ckpt_seq, total_ms, paused_ms, pos.vector_chunks,
+                   pos.link_chunks, pos.upper_rows, pos.bytes, delta.vector_nodes.size(),
+                   delta.link_nodes.size(), groups[0], groups[1], groups[2], groups[3],
+                   groups[4]);
+}
+
+void HNSWMemoryIndex::checkpointFailed(const std::string& err) {
+    setStorageError(err);
+    if (err != m_lastCkptError) {
+        MYVEC_LOG_ERROR("Index %s: checkpoint into InnoDB failed: %s. The index in "
+                        "memory is unaffected; the checkpoint is retried.",
+                        m_name.c_str(), err.c_str());
+        m_lastCkptError = err;
+    }
+}
+
+void HNSWMemoryIndex::checkpointWorks() {
+    if (m_lastCkptError.empty())
+        return;
+    MYVEC_LOG_INFO("Index %s: checkpoints into InnoDB work again.", m_name.c_str());
+    m_lastCkptError.clear();
+}
+
+/* finishCheckpoint - wait for a checkpoint that is being written (component
+ * shutdown). */
+void HNSWMemoryIndex::finishCheckpoint() {
+    std::unique_lock<std::shared_mutex> g(m_graphLock);
+    finishCheckpointLocked();
 }
 
 void HNSWMemoryIndex::markStale(const std::string& why, const MyVectorGtidSet& observed) {
     std::unique_lock<std::shared_mutex> g(m_graphLock);
+    finishCheckpointLocked();
     {
         std::lock_guard<std::mutex> l(m_gtidMutex);
         if (!m_baseKnown || !(m_baseGtids == observed))
@@ -2229,6 +2491,18 @@ bool VectorIndexCollection::has(const string& name) {
 /* FindEarliestBinlogFile() - Find the oldest binlog file from all
  * the "online" vector indexes checkpoint info.
  */
+/* finishCheckpoints() - wait for every checkpoint that is being written. */
+void VectorIndexCollection::finishCheckpoints() {
+    std::vector<AbstractVectorIndex*> all;
+    {
+        lock_guard<mutex> l(m_mutex);
+        for (auto& entry : m_indexes)
+            all.push_back(entry.second);
+    }
+    for (AbstractVectorIndex* vi : all)
+        vi->finishCheckpoint();
+}
+
 string VectorIndexCollection::FindEarliestBinlogFile() {
     string ret = "";
     for (auto entry : m_indexes) {
@@ -4443,6 +4717,8 @@ void myvector_checkpoint_index_gtids(const string& vecid, const MyVectorGtidSet&
     if (vi->usesGtids())
         vi->checkpointGtids(applied);
 }
+
+void myvector_finish_checkpoints() { g_indexes.finishCheckpoints(); }
 
 string myvector_find_earliest_binlog_file() {
     return g_indexes.FindEarliestBinlogFile();

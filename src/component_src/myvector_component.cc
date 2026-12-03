@@ -117,6 +117,9 @@ static int myvector_component_deinit() {
     return ret;
   }
 
+  /* The listener is stopped: no new checkpoint starts. One that is still
+   * being written uses the store, so wait for it before the store goes. */
+  myvector_finish_checkpoints();
   myvector_set_index_store(nullptr);
   myvector_store::stop();
   myvector_component_udf_metadata = nullptr;

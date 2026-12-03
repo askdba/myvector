@@ -55,6 +55,18 @@ Part C, recovery edge cases:
       loaded with those changes missing, and a rebuild recovers.
   C7. myvector_index_lnk_chunk_bytes=64 stores one node per link row; a
       checkpoint then writes one row per changed node, and logs that count.
+Part D, checkpoints written off the listener thread (RFC-005 D12): a
+checkpoint copies what changed and writes the copy while online updates go on.
+  D1. Rows inserted while a checkpoint waits to publish are searchable; the
+      checkpoint publishes without them, the next one stores them, and a
+      restart has every row.
+  D2. kill -9 while a checkpoint is being written and rows were applied after
+      its snapshot: nothing missing, nothing applied twice.
+  D3. A checkpoint that fails after its snapshot gives its changes back: the
+      next one writes them.
+  D4. A rebuild started while a checkpoint is being written waits for it.
+  D5. A write set larger than myvector_checkpoint_buffer_bytes is written with
+      updates paused; a value that is not a size falls back to the default.
 Plugin build: nothing to test (storage=innodb needs the component).
 
 Usage:
@@ -816,6 +828,160 @@ def main():
                bool(changed) and changed[-1] == (str(l[2]), str(l[2])) and ok,
                f"{out[:40]} | nodes per row {per}; link rows {l0[0]} after the build; "
                f"{l[2]} rewritten; log {changed[-1:]} | {detail}")
+
+        # ============ Part D: checkpoints written off the listener ============
+        # A session holding a read lock on index_meta makes a checkpoint write
+        # its rows and then wait to publish them, as in B5.
+        def hold():
+            h = subprocess.Popen(
+                ["docker", "exec", "-i", srv.name, "mysql", "-uroot", f"-p{idle.PW}", "-e",
+                 "LOCK TABLES myvector.index_meta READ; SELECT SLEEP(301);"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(2)
+            return h
+
+        def release(h):
+            for r in srv.sql("SELECT id FROM information_schema.processlist WHERE info "
+                             "LIKE '%SLEEP(301)%' AND id <> CONNECTION_ID();", db=None):
+                srv.sql(f"KILL {r[0]};", db=None, check=False)
+            h.wait(timeout=30)
+
+        def held_checkpoint(t):
+            """Change t under a held lock; True once a checkpoint has written
+            rows it cannot publish."""
+            t.update(20)
+            for _ in range(40):
+                if versions(t, "index_links", "chunk_id")[3]:
+                    return True
+                time.sleep(0.5)
+            return False
+
+        for path in CONFIGS:
+            idle.sh(["docker", "exec", srv.name, "bash", "-c",
+                     f"sed -i '/_chunk_bytes/d' {path}"])
+        set_interval(2)
+        # Checkpoints of all indexes are written by one storage thread, in
+        # turn: with the lock held, another index's checkpoint would wait in
+        # front of this one's. Leave only the index under test.
+        for r in srv.sql("SELECT index_name FROM myvector.index_meta WHERE state = "
+                         "'active';", db=None):
+            run(f"CALL mysql.myvector_index_drop('{r[0]}');")
+        d = Table(srv, "d", ",storage=innodb")
+        d.insert(600)
+        out = build(d)
+        settle(d)
+        time.sleep(5)
+
+        m0 = meta(d)
+        h = hold()
+        waiting = held_checkpoint(d)
+        d.insert(50)
+        ok, detail = verify(d, timeout=20)
+        still = meta(d)
+        record("D1. rows inserted while a checkpoint waits to publish are searchable",
+               out.startswith("SUCCESS") and waiting and ok and still["seq"] == m0["seq"],
+               f"checkpoint waiting: {waiting}, still at {still['seq']}; {detail}")
+        release(h)
+        m1 = wait_checkpoint(d, m0)
+        m2 = settle(d)
+        idle.sh(["docker", "restart", "-t", "120", srv.name])
+        srv.wait_ready()
+        ok, detail = verify(d)
+        record("D1. the checkpoint publishes after the lock is released, the next one "
+               "stores the rows applied meanwhile, and a restart has every row",
+               m1 is not None and m2 is not None and m1["seq"] > m0["seq"] and
+               m2["seq"] >= m1["seq"] and ok and "(online updates paused" in srv.log(),
+               f"checkpoint {m0['seq']} -> {m1['seq'] if m1 else None} -> "
+               f"{m2['seq'] if m2 else None}; {detail}")
+
+        time.sleep(5)
+        mb = meta(d)
+        h = hold()
+        waiting = held_checkpoint(d)
+        ins = d.insert(50)
+        d.delete(10)
+        d.touched = d.touched + ins
+        applied, _ = verify(d, timeout=20)
+        crash()
+        ok, detail = verify(d)
+        record("D2. kill -9 while a checkpoint is being written and rows were applied "
+               "after its snapshot: nothing missing, nothing applied twice",
+               waiting and applied and ok, f"applied before the kill: {applied}; {detail}")
+
+        # D3: a checkpoint that fails after it took its snapshot gives the
+        # changes back: the next one stores them, and a restart loads them.
+        m0 = settle(d)
+        too_small = "is too small for this index's chunks"
+        seen = srv.log().count(too_small)  # C2 logged the same message
+        srv.sql("SET GLOBAL max_allowed_packet = 66560;", db=None)
+        d.update(30)
+        # New rows are the sharp check: nodes whose chunks were never written
+        # would not be found after the restart.
+        ids = d.insert(30)
+        time.sleep(8)
+        failed = meta(d)["seq"] == m0["seq"] and srv.log().count(too_small) > seen
+        srv.sql("SET GLOBAL max_allowed_packet = 67108864;", db=None)
+        m1 = wait_checkpoint(d, m0)
+        stored = settle(d)
+        # Everything is stored now, so the restart replays nothing from the
+        # binlog: the updated rows can only come from the stored chunks.
+        idle.sh(["docker", "restart", "-t", "120", srv.name])
+        srv.wait_ready()
+        d.touched = ids
+        ok, detail = verify(d)
+        record("D3. the changes of a failed checkpoint are written by the next one",
+               m0 is not None and failed and m1 is not None and stored is not None and ok,
+               f"failed first: {failed}; checkpoint {m0['seq'] if m0 else None} -> "
+               f"{m1['seq'] if m1 else None}; {detail}")
+
+        # D4: a rebuild started while a checkpoint is being written waits for it.
+        time.sleep(5)
+        h = hold()
+        waiting = held_checkpoint(d)
+        box = {}
+        th = threading.Thread(target=lambda: box.update(out=build(d)))
+        th.start()
+        time.sleep(3)
+        blocked = th.is_alive()
+        release(h)
+        th.join(timeout=180)
+        d.insert(20)
+        ok, detail = verify(d)
+        m = settle(d)
+        v = versions(d, "index_vectors", "chunk_id")
+        record("D4. a rebuild during a checkpoint waits for it and leaves a consistent index",
+               waiting and blocked and box.get("out", "").startswith("SUCCESS") and ok and
+               m is not None and v[3] == 0,
+               f"waited: {blocked}; {box.get('out', '')[:40]}; {detail}")
+
+        # D5: a write set larger than the buffer is written with the pause
+        # held; a value that is not a size falls back to the default.
+        def set_buffer(value):
+            for path in CONFIGS:
+                idle.sh(["docker", "exec", srv.name, "bash", "-c",
+                         f"sed -i '/myvector_checkpoint_buffer_bytes/d' {path}" +
+                         (f" && echo 'myvector_checkpoint_buffer_bytes={value}' >> {path}"
+                          if value is not None else "")])
+            idle.sh(["docker", "restart", "-t", "120", srv.name])
+            srv.wait_ready()
+
+        set_buffer(1)
+        m0 = settle(d)
+        d.update(5)
+        m1 = wait_checkpoint(d, m0) if m0 else None
+        ok, detail = verify(d)
+        record("D5. a checkpoint larger than myvector_checkpoint_buffer_bytes is written "
+               "with online updates paused",
+               m1 is not None and ok and
+               "do not fit in myvector_checkpoint_buffer_bytes" in srv.log(), detail)
+        set_buffer("12x")
+        m0 = settle(d)
+        d.update(5)
+        m1 = wait_checkpoint(d, m0) if m0 else None
+        record("D5. a value that is not a size is reported and the default used",
+               m1 is not None and
+               "myvector_checkpoint_buffer_bytes must be" in srv.log(), "")
+        set_buffer(None)
     except Exception as e:  # a crashed step: report it and show the log
         record("test run", False, f"{type(e).__name__}: {e}")
 

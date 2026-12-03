@@ -393,7 +393,7 @@ chunks. If the checkpoint fails, the sets it took are merged back into the curre
 ones, and the next checkpoint retries them.
 
 Online updates pause for the copy, not for the SQL writes. If the dirty chunks don't
-fit in `myvector_checkpoint_buffer_bytes` (default 512 MB), the checkpoint writes
+fit in `myvector_checkpoint_buffer_bytes` (default 1 GB), the checkpoint writes
 with the queue still paused, as today, and logs that it did.
 
 **Steps.** A checkpoint with sequence number `s = ckpt_seq + 1`:

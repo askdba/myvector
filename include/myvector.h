@@ -243,6 +243,9 @@ public:
      * set + applied as the new base set. */
     virtual bool checkpointGtids(const MyVectorGtidSet& /* applied */) { return true; }
 
+    /* finishCheckpoint - wait for a checkpoint that is still being written. */
+    virtual void finishCheckpoint() {}
+
     /* markStale - the stored index can't be brought up to date (binlogs gone):
      * free the graph, so searches fail until the index is rebuilt. Only if
      * the index's base set is still `observed`, the one that was judged: an
@@ -306,6 +309,7 @@ public:
     bool has(const std::string& name);
 
     std::string FindEarliestBinlogFile();
+    void finishCheckpoints();
     bool FindEarliestCheckpoint(std::string& binlogfile, size_t& binlogpos);
 
 private:
@@ -458,5 +462,15 @@ void myvector_gtid_index_stale(const std::string& vecid, const std::string& why,
 /* Checkpoint the index if it follows the binlog by GTID (see
  * AbstractVectorIndex::checkpointGtids). */
 void myvector_checkpoint_index_gtids(const std::string& vecid, const MyVectorGtidSet& applied);
+
+/* RFC-005 D12. A checkpoint of an online index stored in InnoDB copies what
+ * changed and writes the copy while online updates continue, if the copy fits
+ * in this many bytes (myvector_checkpoint_buffer_bytes; 0: never copy). */
+constexpr size_t kDefaultCheckpointBufferBytes = 1u << 30;
+constexpr unsigned long long kMaxCheckpointBufferBytes = 64ull << 30;
+void myvector_set_checkpoint_buffer_bytes(size_t bytes);
+/* Wait for every checkpoint that is being written (component shutdown,
+ * before the store goes away). */
+void myvector_finish_checkpoints();
 
 #endif  // PLUGIN_MYVECTOR_H

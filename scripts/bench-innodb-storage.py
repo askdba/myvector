@@ -154,10 +154,13 @@ class Bench:
             lines.append(f"myvector_index_vec_chunk_bytes={self.args.vec_chunk}")
         if self.args.lnk_chunk:
             lines.append(f"myvector_index_lnk_chunk_bytes={self.args.lnk_chunk}")
+        if self.args.ckpt_buffer is not None:
+            lines.append(f"myvector_checkpoint_buffer_bytes={self.args.ckpt_buffer}")
         text = "\\n".join(lines) + "\\n"
         for path in CONFIGS:
             idle.sh(["docker", "exec", self.name, "bash", "-c",
-                     f"sed -i '/checkpoint_interval/d;/_chunk_bytes/d' {path} && "
+                     f"sed -i '/checkpoint_interval/d;/_chunk_bytes/d;"
+                     f"/checkpoint_buffer_bytes/d' {path} && "
                      f"printf '{text}' >> {path}"])
         if restart:
             self.restart()
@@ -344,13 +347,20 @@ class Bench:
         """(seq, ms, vector chunks, link chunks, upper rows, bytes, then what
         changed: vector nodes, link nodes, and the link groups those fall in
         at group sizes 1, 16, 64, 256, 2048) of every InnoDB checkpoint logged
-        so far. The changed part is 0 from a build that does not log it."""
-        pat = re.compile(r"checkpoint (\d+) written to InnoDB in (\d+) ms: (\d+) vector "
+        so far, and last how long online updates were paused. The changed part
+        is 0 from a build that does not log it."""
+        pat = re.compile(r"checkpoint (\d+) written to InnoDB in (\d+) ms"
+                         r"(?: \(online updates paused (\d+) ms\))?: (\d+) vector "
                          r"chunks, (\d+) link chunks, (\d+) upper rows, (\d+) bytes"
                          r"(?:\. Changed: (\d+) vector nodes, (\d+) link nodes in "
                          r"(\d+)/(\d+)/(\d+)/(\d+)/(\d+) groups)?")
-        return [tuple(int(x or 0) for x in m.groups())
-                for m in pat.finditer(self.server_log())]
+        out = []
+        for m in pat.finditer(self.server_log()):
+            g = list(m.groups())
+            paused = g.pop(2)  # a build without the field paused for all of it
+            row = [int(x or 0) for x in g]
+            out.append(tuple(row + [int(paused) if paused is not None else row[1]]))
+        return out
 
     def settled(self):
         """True when the stored index includes everything the server executed."""
@@ -533,7 +543,8 @@ class Bench:
                      vector_nodes=sum(x[6] for x in lines),
                      link_nodes=sum(x[7] for x in lines),
                      link_groups={str(g): sum(x[8 + i] for x in lines)
-                                  for i, g in enumerate((1, 16, 64, 256, 2048))})
+                                  for i, g in enumerate((1, 16, 64, 256, 2048))},
+                     paused_ms=sum(x[13] for x in lines))
         else:
             r["checkpoints"], r["ckpt_ms"] = self.file_checkpoint(file_seen)
         c1 = self.counters()
@@ -719,6 +730,9 @@ def main():
                          "tier's, chosen below what the index can apply)")
     ap.add_argument("--vec-chunk", type=int, default=0, help="vector chunk bytes (innodb)")
     ap.add_argument("--lnk-chunk", type=int, default=0, help="link chunk bytes (innodb)")
+    ap.add_argument("--ckpt-buffer", type=int, default=None,
+                    help="myvector_checkpoint_buffer_bytes (innodb); 0 writes every "
+                         "checkpoint with online updates paused")
     ap.add_argument("--changes", choices=("uniform", "heldout"), default="uniform",
                     help="vectors of the inserts and updates of the ckpt step: uniform "
                          "random, or (--hdf5) held-out rows of the dataset")
@@ -743,7 +757,7 @@ def main():
               "settings": {k: getattr(args, k) for k in
                            ("threads", "interval", "stall_interval", "stall_seconds",
                             "stall_rate", "vec_chunk", "lnk_chunk", "profile",
-                            "changes", "holdout")},
+                            "changes", "holdout", "ckpt_buffer")},
               "runs": []}
     for storage in args.storage.split(","):
         result["runs"].append(Bench(args, storage, tier).run())

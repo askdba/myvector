@@ -173,7 +173,7 @@ Each server keeps its own index rows; they are not written to the binlog. Uninst
 
 ### Online indexes (online=Y)
 
-`online=Y` works with `storage=innodb`. The binlog listener applies row changes to the index in memory, as for a file-backed index, and saves what changed to InnoDB every `myvector_checkpoint_interval` seconds (default 300, set in `myvector.cnf`; see [Configuration](CONFIGURATION.md)). Only the parts of the index that changed are written, and an index with no changes is not rewritten. While a checkpoint is written the listener applies no updates; they follow when it is done.
+`online=Y` works with `storage=innodb`. The binlog listener applies row changes to the index in memory, as for a file-backed index, and saves what changed to InnoDB every `myvector_checkpoint_interval` seconds (default 300, set in `myvector.cnf`; see [Configuration](CONFIGURATION.md)). Only the parts of the index that changed are written, and an index with no changes is not rewritten. A checkpoint pauses online updates only while it copies what changed, then writes the copy while updates continue. If the copy would be larger than `myvector_checkpoint_buffer_bytes` (default 1 GB), the checkpoint is written with updates paused, and the error log says so.
 
 With each checkpoint the index stores the set of transactions (GTIDs) it includes. After a restart or a crash, the index is loaded from its last checkpoint and the listener applies the transactions that came after it from the binary log. A build stores the index and its set the same way.
 
