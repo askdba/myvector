@@ -57,6 +57,7 @@
 #define myvector_unlink(path) _unlink(path)
 #define myvector_strcasecmp(s1, s2) _stricmp((s1), (s2))
 #else
+#include <fcntl.h>
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
@@ -2491,6 +2492,23 @@ std::string HNSWMemoryIndex::finishSwitch(bool to_innodb, const std::string& pat
         m_awaitActive = false;
         removeFiles(path);
     } else {
+        /* The files are written and synced, but a new file's name is durable
+         * only once its directory is: without this a power failure after the
+         * rows are dropped could leave neither copy. */
+#ifndef _WIN32
+        const std::string file = MyVectorIndexBase(path, m_name) + ".hnsw.index";
+        const size_t slash = file.rfind('/');
+        const std::string dir = slash == std::string::npos ? "." : file.substr(0, slash + 1);
+        int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd < 0 || fsync(dfd) != 0) {
+            err = "could not sync the index directory (" + std::string(strerror(errno)) +
+                  "); the copy in InnoDB is kept";
+            if (dfd >= 0)
+                close(dfd);
+            return err;
+        }
+        close(dfd);
+#endif
         if (!st->drop(m_name, &err))
             return err;
         m_storedOnce = false;
@@ -2572,14 +2590,19 @@ std::string HNSWMemoryIndex::migrate(const std::string& target, const std::strin
     /* This caller's request: m_mig may be another one by the time it wakes. */
     const std::shared_ptr<Migration::Outcome> mine = m_mig.outcome;
     if (!m_migCv.wait_for(l, std::chrono::seconds(120), [&] { return mine->done; })) {
-        if (m_mig.outcome == mine && m_mig.running) {
-            m_migCv.wait(l, [&] { return mine->done; });
-        } else {
+        /* An attempt is under way: wait for it, but only for it. It may end
+         * without an answer (not possible at that point of the binlog). */
+        m_migCv.wait(l, [&] {
+            return mine->done || !(m_mig.outcome == mine && m_mig.running);
+        });
+        if (!mine->done) {
             std::string why = "waiting for the binlog listener";
             if (m_mig.outcome == mine) {
                 why = m_mig.waiting;
                 if (!m_mig.finish)  // one a load left stays for the listener
                     m_mig = Migration();
+                else
+                    m_mig.outcome.reset();
             }
             return "not possible yet: " + why + "; try again";
         }
@@ -2639,6 +2662,7 @@ void HNSWMemoryIndex::serveMigration(const MyVectorListenerPoint& at,
     m_mig.running = false;
     if (r == Switch::kLater) {
         m_mig.waiting = why;
+        m_migCv.notify_all();  // a caller waiting for this attempt only
         return;
     }
     if (r == Switch::kFailed && finish) {
@@ -2649,6 +2673,14 @@ void HNSWMemoryIndex::serveMigration(const MyVectorListenerPoint& at,
                             m_name.c_str(), to_innodb ? "innodb" : "file", why.c_str());
         m_mig.waiting = "failed (" + why + "), trying again";
         m_mig.next_try = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        /* The request stays; a caller of migrate() that joined it gets this
+         * attempt's answer. */
+        if (m_mig.outcome) {
+            m_mig.outcome->done = true;
+            m_mig.outcome->error = why;
+            m_mig.outcome.reset();
+        }
+        m_migCv.notify_all();
         return;
     }
     m_mig.wanted = false;
