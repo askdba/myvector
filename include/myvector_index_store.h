@@ -97,9 +97,26 @@ public:
     virtual std::string checkServer() = 0;
 
     /* Write the graph as a new generation and publish it (RFC-005 4.6). *at
-     * is the published position. */
+     * is the published position. from_file: publish it as
+     * 'migrating_from_file' instead of 'active' (4.11): complete, but the
+     * column comment still names the files; activate() ends that. */
     virtual bool save(const std::string& name, const GraphSource& src, Position* at,
-                      std::string* err) = 0;
+                      std::string* err, bool from_file = false) = 0;
+
+    /* What index_meta says about an index (4.11's load rules). */
+    enum class RowState { None, Active, Dropped, MigratingFromFile, MigratingToFile };
+    struct Info {
+        RowState state = RowState::None;
+        unsigned long long generation = 0;
+    };
+    /* False if the row could not be read (*err says why); a missing row, or a
+     * missing myvector schema, is RowState::None. */
+    virtual bool info(const std::string& name, Info* out, std::string* err) = 0;
+
+    /* 'migrating_from_file' -> 'active' for this generation; true also if it
+     * is active already. */
+    virtual bool activate(const std::string& name, unsigned long long generation,
+                          std::string* err) = 0;
 
     /* Read the published generation in one consistent snapshot (4.7). The
      * stored metric and dimension must match. NotSaved: no active index. On Ok,

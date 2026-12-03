@@ -922,6 +922,18 @@ earlier migration.
 the index is gone at once and the generation counter is kept), then delete its chunks
 in batches, then remove any index files.
 
+**As implemented in Phase 2 (standalone).** (1) An online index changes backend
+at a point where the binlog listener is between two transactions with nothing
+queued, so the graph holds exactly the transactions before the listener's
+position. Moving to files uses that position as the file index's resume
+position, once the listener has passed every transaction in `ckpt_gtids`; no
+separate binlog scan is needed, and the prefix condition above holds by
+construction. The same applies when a load finds `file` / `active`: the index is
+loaded from InnoDB, follows the binlog by GTID, and is exported at the first such
+point. (2) After file → innodb the index's files are deleted. (3)
+`migrating_to_file` and `myvector_migration_retain_seconds` are not used in
+standalone mode, where step 4 runs at once; they arrive with replicated mode.
+
 ### 4.12 Checkpoint timer
 
 ```text

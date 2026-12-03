@@ -187,6 +187,24 @@ Changing `storage=` on an existing index doesn't move it: run `MYVECTOR_INDEX_BU
 
 Backups: the index rows are in the `myvector` schema, not in the application's database, so include it (for example `mysqldump --single-transaction --hex-blob myvector`). A backup without it still has the table data; the index then has to be rebuilt after a restore. The restoring server needs a `max_allowed_packet` large enough for one node, as the build does.
 
+### Moving an index between files and InnoDB
+
+`CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'innodb')` moves an existing index into InnoDB without rebuilding it; `'file'` moves it back. The procedure saves the index to the new storage, changes `storage=` in the column comment with an `ALTER TABLE` run as the caller, and then removes the old copy. Searches continue while it runs. Online updates wait while the index is saved, about as long as a build's save takes.
+
+The caller needs the `ALTER` privilege on the table. Moving to InnoDB has the requirements listed above. For an online index the binlog listener must be running.
+
+If the procedure or the server stops part-way, call the procedure again with the same arguments; it continues from the step it reached. After a restart the index is loaded from the copy that is complete.
+
+The `ALTER TABLE` replicates. Each server keeps its own copy of an index, so another server moves its own copy the next time it loads the index (at a restart, or with `MYVECTOR_INDEX_LOAD`), and uses the index it has in memory until then.
+
+Before downgrading to a MyVector version without `storage=innodb`, move every such index back to `file`.
+
+### Sizing
+
+- **Redo log.** Everything a build or a checkpoint stores goes through the InnoDB redo log. Set `innodb_redo_log_capacity` to several times the largest checkpoint you expect (the default is 100 MB). The error log reports the bytes each checkpoint wrote.
+- **Disk space.** A checkpoint writes new versions of the chunks that changed and then deletes the old ones. InnoDB frees deleted rows only when no open transaction can still see them, so a long transaction (for example `mysqldump --single-transaction`) lets the `myvector` tables grow by about one checkpoint per interval until it ends. The space is reused afterwards, but the files do not shrink without `OPTIMIZE TABLE`. A build stores the new index before it deletes the previous one, so it needs room for both.
+- **Memory.** A checkpoint copies what changed before writing it, up to `myvector_checkpoint_buffer_bytes` (default 1 GB) for each index.
+
 ## Vector Functions
 
 **Create a Vector:**

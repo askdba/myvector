@@ -532,9 +532,75 @@ public:
     }
 
     bool save(const std::string& name, const GraphSource& src, Position* at,
-              std::string* err) override {
+              std::string* err, bool from_file) override {
         return run(
-            [&](Session& s, std::string* e) { return save_in(s, name, src, at, e); }, err);
+            [&](Session& s, std::string* e) {
+                return save_in(s, name, src, at, e, from_file);
+            },
+            err);
+    }
+
+    bool info(const std::string& name, Info* out, std::string* err) override {
+        *out = Info();
+        bool no_table = false;
+        bool ok = run(
+            [&](Session& s, std::string* e) {
+                std::string state, gen, stored_name;
+                if (!s.query("SELECT state, generation, HEX(index_name) FROM "
+                             "myvector.index_meta WHERE " + by_name(name),
+                             [&](const Row& r) {
+                                 state = r.cols[0];
+                                 gen = r.cols[1];
+                                 stored_name = r.cols[2];
+                                 return false;
+                             },
+                             e)) {
+                    /* A server where the install script's schema was never
+                     * created has no index stored in it. */
+                    no_table = e->compare(0, 11, "error 1146:") == 0 ||  // no such table
+                               e->compare(0, 11, "error 1049:") == 0;    // no such schema
+                    return false;
+                }
+                if (state.empty() || stored_name != hex(name.data(), name.size()))
+                    return true;
+                out->generation = std::stoull(gen);
+                out->state = state == "active"                ? RowState::Active
+                             : state == "dropped"             ? RowState::Dropped
+                             : state == "migrating_from_file" ? RowState::MigratingFromFile
+                                                              : RowState::MigratingToFile;
+                return true;
+            },
+            err);
+        if (!ok && no_table) {
+            *out = Info();
+            return true;
+        }
+        return ok;
+    }
+
+    bool activate(const std::string& name, unsigned long long generation,
+                  std::string* err) override {
+        return run(
+            [&](Session& s, std::string* e) {
+                if (!session_setup(s, e))
+                    return false;
+                const std::string where = " WHERE " + by_name(name) + " AND generation = " +
+                                          std::to_string(generation);
+                if (!s.exec("UPDATE myvector.index_meta SET state = 'active'" + where +
+                                " AND state = 'migrating_from_file'",
+                            e))
+                    return false;
+                if (s.affected_rows() == 1)
+                    return true;
+                std::string state;
+                if (!scalar(s, "SELECT state FROM myvector.index_meta" + where, &state, e))
+                    return false;
+                if (state == "active")
+                    return true;
+                *e = "the stored index changed during the migration";
+                return false;
+            },
+            err);
     }
 
     bool checkpoint(const std::string& name, const GraphSource& src, const Delta& delta,
@@ -622,7 +688,7 @@ private:
      * storage thread, one at a time, so generation allocation, cleanup of
      * leftovers and publication can't interleave with another build's. */
     static bool save_in(Session& s, const std::string& name, const GraphSource& src,
-                        Position* at, std::string* e) {
+                        Position* at, std::string* e, bool from_file) {
         if (!session_setup(s, e))
             return false;
         std::string problem = server_problem(s);
@@ -736,7 +802,8 @@ private:
         // 4. Publish with a compare-and-set: exactly one row must change.
         if (!s.exec("UPDATE myvector.index_meta SET generation = " + G +
                         ", ckpt_seq = 1, ckpt_chunks = " + std::to_string(w.rows) +
-                        ", state = 'active', format_version = " +
+                        ", state = '" + (from_file ? "migrating_from_file" : "active") +
+                        "', format_version = " +
                         std::to_string(kFormatVersion) + ", header = " + lit(src.header) +
                         ", header_crc32 = " + std::to_string(crc(src.header)) +
                         ", metric = CONVERT(" + lit(src.metric) + " USING utf8mb4), dim = " +

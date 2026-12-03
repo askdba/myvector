@@ -228,6 +228,8 @@
         string ckptid2 = vo2.getOption("ckptid");
         CheckPointState cs2 = static_cast<CheckPointState>(atoi(status2.c_str()));
 
+        /* The record being restored is the one the files correspond to. */
+        m_exportGen = vo2.getOption("export");
         if (cs1 == CKPT_CONSISTENT || cs2 != CKPT_CONSISTENT)
         {
             /// TODO
@@ -263,6 +265,7 @@
         MyVectorOptions vo(logr1);
         string status = vo.getOption("status");
         string ckptid = vo.getOption("ckptid");
+        m_exportGen = vo.getOption("export");
         MYVEC_LOG_DEBUG("makeIndexConsistent %s, current checkpoint status : %s %s",
                     hnswFile.c_str(), status.c_str(), ckptid.c_str());
 
@@ -370,7 +373,12 @@
 
         std::stringstream ss;
         ss << "time=" << tstr  << ",ts=" << tv.tv_sec << ":" << tv.tv_usec
-           << ",ckptid=" << getCheckPointId() << ",status=" << status << "|";
+           << ",ckptid=" << getCheckPointId();
+        /* RFC-005 4.11: which stored generation these files were written for,
+         * if the index has (or had) a row in myvector.index_meta. */
+        if (!m_exportGen.empty())
+          ss << ",export=" << m_exportGen;
+        ss << ",status=" << status << "|";
 
         memset(&buf[0], '.', 256);
         memcpy(buf, ss.str().c_str(), ss.str().length());
@@ -398,6 +406,17 @@
     std::set<tableint>                        m_nodeLinksLevelGt0Updates[FLUSH_LIST_PARTS];
     std::unordered_map<tableint, size_t>      m_linksOffsetsInFile;
     std::string                               m_checkPointId;
+    std::string                               m_exportGen;  ///< "" or a generation number
+
+    std::string getExportGen() const { return m_exportGen; }
+    void setExportGen(const std::string &g) { m_exportGen = g; }
+    /* Rewrite the status record of consistent files with the current export
+     * generation; the checkpoint id must be the one the files stand at. */
+    void writeExportGen(const std::string &hnswFile, const std::string &ckptid) {
+        setCheckPointId(ckptid);
+        setCheckPointComplete(hnswFile);
+        setCheckPointId(ckptid);
+    }
 
     void doCheckPoint(const std::string &hnswFileName)
     {
