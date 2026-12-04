@@ -916,6 +916,9 @@ private:
         bool wanted = false, to_innodb = false, finish = false;
         bool running = false, done = false;
         unsigned attempt = 0;   ///< counts the listener's attempts at it
+        /// its caller gave up while an attempt ran: dropped if that attempt
+        /// ends without moving the index
+        bool abandoned = false;
         /// a request left by a load is tried again after a failure, not sooner
         std::chrono::steady_clock::time_point next_try;
         std::string error;      ///< of the last attempt; "" if none or it worked
@@ -2585,6 +2588,7 @@ std::string HNSWMemoryIndex::migrate(const std::string& target, const std::strin
         m_mig.waiting = "waiting for the binlog listener";
     }
     m_mig.done = false;
+    m_mig.abandoned = false;  // wanted again
     m_mig.next_try = std::chrono::steady_clock::time_point();
     if (!m_mig.outcome)
         m_mig.outcome = std::make_shared<Migration::Outcome>();
@@ -2603,10 +2607,16 @@ std::string HNSWMemoryIndex::migrate(const std::string& target, const std::strin
             std::string why = "waiting for the binlog listener";
             if (m_mig.outcome == mine) {
                 why = m_mig.waiting;
-                if (!m_mig.finish)  // one a load left stays for the listener
+                if (m_mig.running) {
+                    /* A later attempt has started: it owns the request until
+                     * it ends, and answers whoever else joined it. */
+                    if (!m_mig.finish)
+                        m_mig.abandoned = true;
+                } else if (!m_mig.finish) {  // one a load left stays for the listener
                     m_mig = Migration();
-                else
+                } else {
                     m_mig.outcome.reset();
+                }
             }
             return "not possible yet: " + why + "; try again";
         }
@@ -2681,6 +2691,13 @@ void HNSWMemoryIndex::serveMigration(const MyVectorListenerPoint& at,
     m_mig.running = false;
     if (r == Switch::kLater) {
         m_mig.waiting = why;
+        if (m_mig.abandoned) {
+            if (m_mig.outcome) {  // a caller that joined after the first gave up
+                m_mig.outcome->done = true;
+                m_mig.outcome->error = "not possible yet: " + why + "; try again";
+            }
+            m_mig = Migration();
+        }
         m_migCv.notify_all();  // a caller waiting for this attempt only
         return;
     }

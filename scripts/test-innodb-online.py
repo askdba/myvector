@@ -236,6 +236,19 @@ def main():
                     f"WHERE index_id = {m['id']} AND generation = {m['gen']};", db=None)[0]
         return tuple(int(x) for x in r)
 
+    def settled_versions(t, timeout=30):
+        """versions() of the vector and link chunks once a checkpoint has
+        finished: it publishes first (which is what wait_checkpoint() sees)
+        and deletes the versions it replaced just after."""
+        deadline = time.time() + timeout
+        while True:
+            v = versions(t, "index_vectors", "chunk_id")
+            l = versions(t, "index_links", "chunk_id")
+            if (v[0] == v[1] and l[0] == l[1] and not v[3] and not l[3]) or \
+                    time.time() > deadline:
+                return v, l
+            time.sleep(0.5)
+
     def index_rows(t):
         rc, out, err = run(f"CALL mysql.myvector_index_status('{t.idx}');")
         m = re.search(r"Current Rows : (\d+)", out.replace("\\n", "\n"))
@@ -448,8 +461,7 @@ def main():
         a.update(1)
         executed = srv.sql("SELECT @@GLOBAL.gtid_executed;", db=None)[0][0]
         m1 = wait_checkpoint(a, m0)
-        v = versions(a, "index_vectors", "chunk_id") if m1 else (0, 0, 0, 0)
-        l = versions(a, "index_links", "chunk_id") if m1 else (0, 0, 0, 0)
+        v, l = settled_versions(a) if m1 else ((0, 0, 0, 0), (0, 0, 0, 0))
         record("B1. a timer checkpoint writes the changed chunks only",
                m1 is not None and 1 <= v[2] <= 2 and v[1] >= 20 and 1 <= l[2] < l[1],
                f"checkpoint {m0['seq']} -> {m1['seq'] if m1 else None}; vector chunks: "
@@ -528,7 +540,7 @@ def main():
         time.sleep(2)
         a.update(30)
         unpublished = 0
-        for _ in range(40):
+        for _ in range(120):  # a loaded machine: the checkpoint may start late
             unpublished = versions(a, "index_links", "chunk_id")[3]
             if unpublished:
                 break
@@ -554,8 +566,7 @@ def main():
         md = meta(a)
         a.update(5)
         me = wait_checkpoint(a, md)
-        v = versions(a, "index_vectors", "chunk_id") if me else (0, 1, 0, 1)
-        l = versions(a, "index_links", "chunk_id") if me else (0, 1, 0, 1)
+        v, l = settled_versions(a) if me else ((0, 1, 0, 1), (0, 1, 0, 1))
         record("B5. the next checkpoint removes the unpublished rows and the replaced "
                "versions an interrupted one left",
                me is not None and replaced[0] >= 2 * replaced[1] and replaced[1] > 100 and
