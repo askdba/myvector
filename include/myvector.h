@@ -99,6 +99,17 @@ inline bool parseKeyList(const char* s,
 
 /* using namespace std; - Removed for code quality */
 
+/* Where the binlog listener stands when it is between two transactions with
+ * nothing queued (RFC-005 4.11): every online index's graph then holds exactly
+ * the row changes before (file, pos). gtids_known: `applied` is every
+ * transaction before that position. */
+struct MyVectorListenerPoint {
+    MyVectorGtidSet applied;
+    bool gtids_known = false;
+    std::string file;
+    size_t pos = 0;
+};
+
 /* Interface for various types of vector indexes. Initial design is based
  * on 2 index types - 1) KNN in-memory using vector<> and priority_queue<>
  * 2) HNSW in-memory with persistence from hnswlib.
@@ -245,6 +256,27 @@ public:
 
     /* finishCheckpoint - wait for a checkpoint that is still being written. */
     virtual void finishCheckpoint() {}
+
+    /* ---- moving an index between files and InnoDB (RFC-005 4.11) ----
+     * noteComment: the column comment as it is now; its storage= option is the
+     * backend the index should be on.
+     * migrate: save the index to `target` ("innodb" or "file") and use that
+     * backend from now on; the other copy stays. "" or an error.
+     * migrateFinish: the comment names `target` now: remove the other copy.
+     * migrationWanted / serveMigration: an online index switches when the
+     * binlog listener calls serveMigration() at a MyVectorListenerPoint. */
+    virtual void noteComment(const std::string& /* options */) {}
+    virtual std::string migrate(const std::string& /* target */,
+                                const std::string& /* path */) {
+        return "storage= is for HNSW indexes; a KNN index is kept in memory only";
+    }
+    virtual std::string migrateFinish(const std::string& /* target */,
+                                      const std::string& /* path */) {
+        return "storage= is for HNSW indexes; a KNN index is kept in memory only";
+    }
+    virtual bool migrationWanted() { return false; }
+    virtual void serveMigration(const MyVectorListenerPoint& /* at */,
+                                const std::string& /* path */) {}
 
     /* markStale - the stored index can't be brought up to date (binlogs gone):
      * free the graph, so searches fail until the index is rebuilt. Only if
@@ -472,5 +504,10 @@ void myvector_set_checkpoint_buffer_bytes(size_t bytes);
 /* Wait for every checkpoint that is being written (component shutdown,
  * before the store goes away). */
 void myvector_finish_checkpoints();
+
+/* RFC-005 4.11: true if an online index waits to change backend; the listener
+ * then calls myvector_serve_migrations() at its next safe point. */
+bool myvector_migrations_wanted();
+void myvector_serve_migrations(const MyVectorListenerPoint& at);
 
 #endif  // PLUGIN_MYVECTOR_H

@@ -204,8 +204,16 @@ public:
         shards_[item->pkid_ % shards_.size()]->enqueue(item);
     }
     void wait_until_empty() {
-        std::lock_guard lk(m_);
-        for (auto& q : shards_)
+        /* Not under m_: a worker that has not fetched its shard yet (shard()
+         * takes m_) could never drain it. The shards live as long as the
+         * queue; resize() runs before the workers start. */
+        std::vector<EventsQ*> qs;
+        {
+            std::lock_guard lk(m_);
+            for (auto& q : shards_)
+                qs.push_back(q.get());
+        }
+        for (EventsQ* q : qs)
             q->wait_until_empty();
     }
     void request_shutdown() {
@@ -2668,6 +2676,37 @@ private:
         last_gtid_checkpoint_ = std::chrono::steady_clock::now();
     }
 
+    /* Online indexes that are to change backend (RFC-005 4.11) do it here:
+     * between two transactions and with the queue empty, each graph holds
+     * exactly the row changes before the listener's position. Asked a few
+     * times a second at most; the listener reads no events meanwhile. */
+    std::chrono::steady_clock::time_point last_migration_poll_;
+    void maybe_serve_migrations() {
+        if (in_trx_)
+            return;
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_migration_poll_ < std::chrono::milliseconds(200))
+            return;
+        last_migration_poll_ = now;
+        if (!myvector_migrations_wanted())
+            return;
+        gqueue_.wait_until_empty();
+        MyVectorListenerPoint at;
+        {
+            std::lock_guard<std::mutex> l(gtid_mutex_);
+            at.applied = applied_;
+            at.gtids_known = gtid_known_ && !applied_incomplete_;
+        }
+        {
+            std::lock_guard<std::mutex> lock(binlog_stream_mutex_);
+            at.file = currentBinlogFile;
+            at.pos = currentBinlogPos;
+        }
+        if (at.file.empty() || at.pos == 0)
+            return;
+        myvector_serve_migrations(at);
+    }
+
     // MySQL error codes (mysqld_error.h) for a failed login.
     static constexpr unsigned int kErAccessDenied = 1045;
     static constexpr unsigned int kErAccessDeniedNoPassword = 1698;
@@ -3051,6 +3090,7 @@ private:
             bool eventsHaveChecksum = false;
             while (!shutdown_binlog_thread_.load()) {
                 maybe_checkpoint_gtid_indexes();
+                maybe_serve_migrations();
                 int fetch_rc = mysql_binlog_fetch(&mysql, &rpl);
                 if (fetch_rc != 0) {
                     if (shutdown_binlog_thread_.load()) {

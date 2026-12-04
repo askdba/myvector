@@ -52,6 +52,10 @@
 #                                       checkpoints of changed chunks, restart and
 #                                       kill -9 recovery from the stored GTID set,
 #                                       purged binlogs
+#   scripts/test-innodb-migrate.py     MYVECTOR_INDEX_MIGRATE between files and
+#                                       InnoDB (RFC-005 Phase 2): both directions,
+#                                       online and not, kill -9 between the steps,
+#                                       drop during a move, stale files refused
 #   scripts/test-knn-online.py          online (binlog) updates follow online=Y for
 #                                       KNN indexes too, and online=y is accepted
 #                                       for HNSW (#287)
@@ -152,7 +156,7 @@ jobs:
                    "test-unloaded-index.py" "test-stale-index-overflow.py" \
                    "test-innodb-storage.py" "test-innodb-online.py" \
                    "test-online-restart-cycles.py" "test-cosine-zero-vector.py" \
-                   "test-knn-online.py"; do
+                   "test-knn-online.py" "test-innodb-migrate.py"; do
             read -r -a T <<< "$t"
             echo "::group::${t} (${KIND} ${MYSQL_VERSION})"
             if python3 "scripts/${T[0]}" "${ARGS[@]}" "${T[@]:1}"; then

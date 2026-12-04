@@ -228,6 +228,8 @@
         string ckptid2 = vo2.getOption("ckptid");
         CheckPointState cs2 = static_cast<CheckPointState>(atoi(status2.c_str()));
 
+        /* The record being restored is the one the files correspond to. */
+        m_exportGen = vo2.getOption("export");
         if (cs1 == CKPT_CONSISTENT || cs2 != CKPT_CONSISTENT)
         {
             /// TODO
@@ -263,6 +265,7 @@
         MyVectorOptions vo(logr1);
         string status = vo.getOption("status");
         string ckptid = vo.getOption("ckptid");
+        m_exportGen = vo.getOption("export");
         MYVEC_LOG_DEBUG("makeIndexConsistent %s, current checkpoint status : %s %s",
                     hnswFile.c_str(), status.c_str(), ckptid.c_str());
 
@@ -370,7 +373,19 @@
 
         std::stringstream ss;
         ss << "time=" << tstr  << ",ts=" << tv.tv_sec << ":" << tv.tv_usec
-           << ",ckptid=" << getCheckPointId() << ",status=" << status << "|";
+           << ",ckptid=" << getCheckPointId();
+        /* RFC-005 4.11: which stored generation these files were written for,
+         * if the index has (or had) a row in myvector.index_meta. */
+        if (!m_exportGen.empty())
+          ss << ",export=" << m_exportGen;
+        ss << ",status=" << status << "|";
+        /* A record has a 256-byte slot; a longer one would run into the
+         * slot of the previous checkpoint. */
+        if (ss.str().length() > 256) {
+          Close(ckptf, statusFileName);
+          throw std::runtime_error("checkpoint record of " + statusFileName +
+                                   " is longer than 256 bytes");
+        }
 
         memset(&buf[0], '.', 256);
         memcpy(buf, ss.str().c_str(), ss.str().length());
@@ -398,6 +413,41 @@
     std::set<tableint>                        m_nodeLinksLevelGt0Updates[FLUSH_LIST_PARTS];
     std::unordered_map<tableint, size_t>      m_linksOffsetsInFile;
     std::string                               m_checkPointId;
+    std::string                               m_exportGen;  ///< "" or a generation number
+
+    /* The export generation a saved index's files carry, without loading
+     * them: true if the status record says the files can be loaded, as they
+     * are or after the recovery a load does for an interrupted checkpoint
+     * (every record of an index carries the same generation). An interrupted
+     * full write can't be. */
+    static bool readExportGen(const std::string &hnswFile, std::string *gen) {
+        char buf[257];
+        FILE *f = fopen((hnswFile + ".status").c_str(), "rb");
+        if (f == nullptr)
+            return false;
+        size_t n = fread(buf, 1, 256, f);
+        fclose(f);
+        buf[n] = 0;
+        char *p = strchr(buf, '|');
+        if (p == nullptr)
+            return false;
+        *p = 0;
+        MyVectorOptions vo{std::string(buf)};
+        *gen = vo.getOption("export");
+        const int cs = atoi(vo.getOption("status").c_str());
+        return cs == CKPT_CONSISTENT || cs == CKPT_BEGIN_INCR_PASS1 ||
+               cs == CKPT_END_INCR_PASS1 || cs == CKPT_BEGIN_INCR_PASS2;
+    }
+
+    std::string getExportGen() const { return m_exportGen; }
+    void setExportGen(const std::string &g) { m_exportGen = g; }
+    /* Rewrite the status record of consistent files with the current export
+     * generation; the checkpoint id must be the one the files stand at. */
+    void writeExportGen(const std::string &hnswFile, const std::string &ckptid) {
+        setCheckPointId(ckptid);
+        setCheckPointComplete(hnswFile);
+        setCheckPointId(ckptid);
+    }
 
     void doCheckPoint(const std::string &hnswFileName)
     {
