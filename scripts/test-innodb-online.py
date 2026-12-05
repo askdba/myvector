@@ -529,13 +529,20 @@ def main():
         record("B4. kill -9 after a checkpoint and more changes: nothing missing, "
                "nothing applied twice", mc is not None and ok, detail)
 
-        # B5: another session holds a read lock on index_meta, so a checkpoint
-        # writes its chunk rows and then waits to publish them.
+        # B5: another session holds a lock on this index's row of index_meta,
+        # so a checkpoint writes its chunk rows and then waits to publish them.
+        # The row, not the table: all indexes share one storage thread, and
+        # the other online index publishes at each interval too (its stored
+        # GTID set moves with any transaction). Behind a table lock that
+        # publish can reach the thread first and hold it, and this index's
+        # checkpoint then never writes its chunks (Part D drops the other
+        # indexes for the same reason).
         time.sleep(5)
         mb = meta(a)
         holder = subprocess.Popen(
             ["docker", "exec", "-i", srv.name, "mysql", "-uroot", f"-p{idle.PW}", "-e",
-             "LOCK TABLES myvector.index_meta READ; SELECT SLEEP(300);"],
+             "BEGIN; SELECT index_id FROM myvector.index_meta WHERE index_id = "
+             f"{mb['id']} FOR UPDATE; SELECT SLEEP(300);"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(2)
         a.update(30)
@@ -545,6 +552,11 @@ def main():
             if unpublished:
                 break
             time.sleep(0.5)
+        if not unpublished:  # say what the server was doing instead
+            print("B5: no unpublished rows; sessions:", srv.sql(
+                "SELECT user, command, time, state, LEFT(info, 120) FROM "
+                "information_schema.processlist WHERE command <> 'Sleep';", db=None),
+                flush=True)
         mk = meta(a)  # still the checkpoint from before: the new rows are not published
         # And what a checkpoint interrupted after publishing leaves: an older
         # version of rows that have a newer one.
