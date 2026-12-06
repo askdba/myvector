@@ -536,13 +536,15 @@ def main():
         # GTID set moves with any transaction). Behind a table lock that
         # publish can reach the thread first and hold it, and this index's
         # checkpoint then never writes its chunks (Part D drops the other
-        # indexes for the same reason).
+        # indexes for the same reason). A shared lock is enough to hold back
+        # the publish, which updates the row, and lets through anything that
+        # only reads or share-locks it before the chunk rows are written.
         time.sleep(5)
         mb = meta(a)
         holder = subprocess.Popen(
             ["docker", "exec", "-i", srv.name, "mysql", "-uroot", f"-p{idle.PW}", "-e",
              "BEGIN; SELECT index_id FROM myvector.index_meta WHERE index_id = "
-             f"{mb['id']} FOR UPDATE; SELECT SLEEP(300);"],
+             f"{mb['id']} FOR SHARE; SELECT SLEEP(300);"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(2)
         a.update(30)
