@@ -640,7 +640,10 @@ def main():
             def load():
                 while not stop[0]:
                     try:
-                        a.insert(random.randint(20, 200), check=False)
+                        # Every node ever inserted counts towards the
+                        # index's size= limit, deleted or not: stay below it.
+                        if a.next_id < SIZE - 2000:
+                            a.insert(random.randint(5, 40), check=False)
                         a.update(random.randint(5, 60), check=False)
                         a.delete(random.randint(5, 40), check=False)
                     except Exception:
