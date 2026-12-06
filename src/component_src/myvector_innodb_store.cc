@@ -428,7 +428,7 @@ bool session_setup(Session& s, std::string* err) {
  * use of a stored index does (a load makes this server its writer), so a
  * read-only server is refused outright; in replicated mode a read-only server
  * loads and follows what the writer stores. */
-std::string server_problem(Session& s, bool writes) {
+std::string server_problem(Session& s, bool writes, bool logged = true) {
     std::string err;
     std::string gtid, ro, sro;
     if (!scalar(s, "SELECT @@GLOBAL.gtid_mode", &gtid, &err) ||
@@ -450,6 +450,8 @@ std::string server_problem(Session& s, bool writes) {
         return std::string("this server is read-only (") +
                (sro == "1" ? "super_read_only" : "read_only") +
                "): it can't write index rows";
+    if (!logged)
+        return "";  // rows only this server has: deleted with sql_log_bin = 0
     /* Statements that name @@server_uuid must reach the replicas as rows.
      * A server without the variable logs rows only. */
     std::string fmt, ignore;
@@ -535,9 +537,17 @@ bool mode_problem(Session& s, const MetaRow& m, IndexStore::Write what, std::str
                        "index is built on the primary";
         return true;
     }
-    if (m.found && m.format == kFormatReplicated && m.state != "dropped")
-        *problem = "it was stored in replicated mode (writer " + m.writer_uuid +
-                   "); set myvector_index_replication=ON here";
+    if (m.found && m.format == kFormatReplicated) {
+        if (m.state != "dropped")
+            *problem = "it was stored in replicated mode (writer " + m.writer_uuid +
+                       "); set myvector_index_replication=ON here";
+        /* Its tombstone is on every server of that topology too: a row made
+         * here in its place, and later made anew in replicated mode, would
+         * meet the tombstone on the replicas as a duplicate key. */
+        else if (what != IndexStore::Write::Drop)
+            *problem = "it was dropped in replicated mode, and its row is kept on every "
+                       "server; set myvector_index_replication=ON here to build it again";
+    }
     return true;
 }
 
@@ -713,25 +723,31 @@ bool wild_match(const char* p, const char* t) {
     return !*t;
 }
 
-std::vector<std::string> split_list(const std::string& text) {
+/* The names of a filter rule. fold: the server compares names without regard
+ * to case (lower_case_table_names is not 0). Spaces inside a name stay. */
+std::vector<std::string> split_list(const std::string& text, bool fold) {
     std::vector<std::string> out;
     std::string cur;
+    auto flush = [&] {
+        const size_t a = cur.find_first_not_of(' ');
+        if (a != std::string::npos)
+            out.push_back(cur.substr(a, cur.find_last_not_of(' ') - a + 1));
+        cur.clear();
+    };
     for (char c : text) {
-        if (c == ',') {
-            out.push_back(cur);
-            cur.clear();
-        } else if (c != ' ' && c != '`') {
-            cur += (char)tolower((unsigned char)c);
-        }
+        if (c == ',')
+            flush();
+        else if (c != '`')
+            cur += fold ? (char)tolower((unsigned char)c) : c;
     }
-    if (!cur.empty())
-        out.push_back(cur);
+    flush();
     return out;
 }
 
 /* Which replication filter keeps changes of the myvector schema from this
  * server ("NAME = rule"), or "". filters: (FILTER_NAME, FILTER_RULE) rows. */
-std::string filter_problem(const std::vector<std::pair<std::string, std::string>>& filters) {
+std::string filter_problem(const std::vector<std::pair<std::string, std::string>>& filters,
+                           bool fold) {
     const char* tables[] = {"myvector.index_meta", "myvector.index_vectors",
                             "myvector.index_links", "myvector.index_upper"};
     auto has = [](const std::vector<std::string>& v, const std::string& x) {
@@ -754,7 +770,7 @@ std::string filter_problem(const std::vector<std::pair<std::string, std::string>
         if (f.second.empty())
             continue;
         if (f.first == "REPLICATE_DO_TABLE" || f.first == "REPLICATE_WILD_DO_TABLE") {
-            std::vector<std::string> rule = split_list(f.second);
+            std::vector<std::string> rule = split_list(f.second, fold);
             auto& into = f.first == "REPLICATE_DO_TABLE" ? do_table : wild_do;
             into.insert(into.end(), rule.begin(), rule.end());
             do_text += (do_text.empty() ? "" : "; ") + f.first + " = " + f.second;
@@ -768,7 +784,7 @@ std::string filter_problem(const std::vector<std::pair<std::string, std::string>
         const std::string& name = f.first;
         if (f.second.empty())
             continue;
-        const std::vector<std::string> rule = split_list(f.second);
+        const std::vector<std::string> rule = split_list(f.second, fold);
         bool bad = false;
         if (name == "REPLICATE_DO_DB")
             bad = !has(rule, "myvector");
@@ -893,7 +909,12 @@ public:
                                           std::to_string(generation);
                 if (!s.exec("UPDATE myvector.index_meta SET state = 'active'" + where +
                                 " AND state = 'migrating_from_file'" +
-                                (g_replicated ? " AND writer_uuid = @@server_uuid" : ""),
+                                /* Replicated mode: never a row from standalone
+                                 * mode, which the replicas do not have. */
+                                (g_replicated ? " AND writer_uuid = @@server_uuid AND "
+                                                "format_version = " +
+                                                    std::to_string(kFormatReplicated)
+                                              : std::string()),
                             e))
                     return false;
                 if (s.affected_rows() == 1)
@@ -1016,13 +1037,12 @@ public:
 
     std::string writeProblem(const std::string& name, Write what) override {
         std::string problem, err;
-        run(
+        bool ok = run(
             [&](Session& s, std::string* e) {
                 if (!s.exec("SET SESSION lock_wait_timeout = 120", e) ||
                     !s.exec("SET SESSION innodb_lock_wait_timeout = 120", e))
                     return false;
                 MetaRow m;
-                /* No schema or no session: the write itself says so. */
                 if (!read_meta(s, name, false, &m, e))
                     return false;
                 if (m.found && !m.name_matches)
@@ -1031,11 +1051,19 @@ public:
                     problem = *e;
                     return true;
                 }
+                /* A drop of rows from standalone mode is not logged. */
+                const bool logged = !(what == Write::Drop &&
+                                      (!m.found || m.format == kFormatStandalone));
                 if (problem.empty() && g_replicated)
-                    problem = server_problem(s, true);
+                    problem = server_problem(s, true, logged);
                 return true;
             },
             &err);
+        /* Not found out is not allowed: the caller would give up the index
+         * it serves for a write that is then refused. */
+        if (!ok && problem.empty())
+            problem = "whether this server may write its stored index could not be "
+                      "checked (" + err + ")";
         return problem;
     }
 
@@ -1122,8 +1150,11 @@ public:
                              },
                              e))
                     return false;
+                std::string lctn;
+                if (!scalar(s, "SELECT @@GLOBAL.lower_case_table_names", &lctn, e))
+                    return false;
                 for (const auto& ch : filters) {
-                    std::string f = filter_problem(ch.second);
+                    std::string f = filter_problem(ch.second, lctn != "0");
                     if (f.empty())
                         continue;
                     problem = "a replication filter (" + f + ") of channel '" + ch.first +
@@ -1719,7 +1750,7 @@ private:
         if (!s.query("SELECT index_id, state, format_version, generation, ckpt_seq, "
                      "HEX(header), header_crc32, metric, dim, vec_chunk_nodes, "
                      "lnk_chunk_nodes, node_count, HEX(index_name), update_ts, ckpt_gtids, "
-                     "writer_uuid = @@server_uuid, writer_uuid "
+                     "writer_uuid = @@server_uuid, writer_uuid, ckpt_chunks "
                      "FROM myvector.index_meta WHERE " + by_name(name),
                      [&](const Row& r) {
                          found = true;
@@ -1750,6 +1781,28 @@ private:
                      : "it was stored in replicated mode (writer " + meta.cols[16] +
                            "); set myvector_index_replication=ON here";
             return LoadStatus::Refused;
+        }
+        /* Another server's rows (4.10, step 3): all of the last checkpoint's
+         * must have arrived, as for a checkpoint applied to a loaded graph.
+         * Without one of them the previous version of that chunk would be
+         * read as this checkpoint. */
+        if (g_replicated && meta.cols[15] != "1") {
+            unsigned long long have = 0;
+            for (const char* t : {"index_vectors", "index_links", "index_upper"}) {
+                std::string c;
+                if (!scalar(s, std::string("SELECT COUNT(*) FROM myvector.") + t +
+                                   " WHERE index_id = " + I + " AND generation = " + G +
+                                   " AND version = " + SEQ,
+                            &c, e))
+                    return LoadStatus::Unavailable;
+                have += std::stoull(c);
+            }
+            const unsigned long long want = std::stoull(meta.cols[17]);
+            if (have < want) {
+                *e = "only " + std::to_string(have) + " of the " + std::to_string(want) +
+                     " rows of checkpoint " + SEQ + " have arrived by replication";
+                return LoadStatus::Refused;
+            }
         }
         if (!unhex(meta.cols[5], &header) || crc(header) != std::stoul(meta.cols[6])) {
             *e = "stored index header fails its CRC check";

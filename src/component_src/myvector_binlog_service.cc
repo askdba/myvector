@@ -3395,9 +3395,12 @@ private:
                  * every server that logs what it replicates (RFC-005 4.10).
                  * Never a table with a vector column to follow. */
                 const bool peeked = peek_table_name(event_buf, event_len, peekDb, peekTbl);
-                if (!peeked || peekDb != "myvector")
+                const bool stored = peeked && peekDb == "myvector" &&
+                                    (peekTbl == "index_meta" || peekTbl == "index_vectors" ||
+                                     peekTbl == "index_links" || peekTbl == "index_upper");
+                if (!stored)
                     user_change_since_ckpt_ = true;
-                if (peeked && peekDb != "myvector") {
+                if (peeked && !stored) {
                     std::string peekKey = peekDb + "." + peekTbl;
                     bool known = false;
                     {

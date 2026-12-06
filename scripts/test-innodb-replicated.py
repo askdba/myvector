@@ -65,6 +65,7 @@ _spec.loader.exec_module(idle)
 DIM = 8
 ROWS = 2000
 SIZE = 60000
+WAIT_TIMEOUT = 6  # myvector_follower_wait_timeout in the test, seconds
 CONFIGS = ("/var/lib/mysql/myvector.cnf", "/myvector.cnf")
 PROBES = 25
 
@@ -346,7 +347,7 @@ def main():
                f"{out[:60]}; primary row {m0}; replica row {meta(R, old)}")
 
         for n in (P, R):
-            n.set_config(myvector_index_replication="ON", myvector_follower_wait_timeout=6)
+            n.set_config(myvector_index_replication="ON", myvector_follower_wait_timeout=WAIT_TIMEOUT)
         R.sql("SET PERSIST super_read_only = ON;", db=None)
         P.restart()
         R.restart()
@@ -512,10 +513,17 @@ def main():
         before = meta(P, a)
         at = following(R, a)
         a.insert(100)
-        wait_checkpoint(a, before)
+        published = wait_checkpoint(a, before)
         wait_settled(a)
-        time.sleep(3)
-        held = following(R, a) == at
+        # The checkpoint must be there to apply: its header row on the replica.
+        arrived = False
+        deadline = time.time() + 60
+        while published is not None and time.time() < deadline and not arrived:
+            mr, mp = meta(R, a), meta(P, a)
+            arrived = bool(mr) and mr["seq"] == mp["seq"] and mp["seq"] > before["seq"]
+            time.sleep(0.5)
+        time.sleep(3)  # three polls of the follower
+        held = arrived and following(R, a) == at
         R.sql("STOP REPLICA; SET GLOBAL replica_preserve_commit_order = ON; START REPLICA;",
               db=None)
         ok2, _ = wait_status(R, a, "Not following", present=False)
@@ -551,7 +559,15 @@ def main():
         R.sql("SET SESSION sql_log_bin = 0; UPDATE myvector.index_meta SET "
               f"ckpt_seq = ckpt_seq + 1, ckpt_chunks = 7 WHERE index_name = '{a.idx}';",
               db=None)
+        # Reported after myvector_follower_wait_timeout, not at the first poll.
+        t0 = time.monotonic()
+        time.sleep(max(1, WAIT_TIMEOUT - 3))
+        early = "have arrived" in R.status(a.idx)
         ok, s = wait_status(R, a, "have arrived", timeout=30)
+        ok = ok and not early and time.monotonic() - t0 >= WAIT_TIMEOUT
+        # A load of the whole index must not take the incomplete checkpoint either.
+        rc, lout, lerr = R.run(f"CALL mysql.myvector_index_load('{a.idx}');")
+        ok = ok and "have arrived by replication" in (lout + lerr)
         unchanged = following(R, a) == at and probes(R, a) == answers
         R.sql("SET SESSION sql_log_bin = 0; UPDATE myvector.index_meta SET "
               f"ckpt_seq = ckpt_seq - 1, ckpt_chunks = {chunks} WHERE index_name = "

@@ -936,6 +936,9 @@ private:
      * m_graphEpoch counts the graphs put in place or freed, so that work
      * prepared without the lock is dropped if the graph changed meanwhile. */
     std::atomic<bool> m_follower{false};
+    /* Writer: a transaction that changed something other than the stored
+     * indexes was read since the last checkpoint taken (checkpointGtids()). */
+    std::atomic<bool> m_userChangePending{true};
     std::string m_writerUuid;
     unsigned long long m_graphEpoch{0};
     /// the follower thread's own state; m_followMutex for what getStatus() reads
@@ -2102,6 +2105,19 @@ bool HNSWMemoryIndex::followReload(unsigned long long epoch) {
         return false;
     }
     setStorageError("");
+    /* The replacement was read into an object of its own: if it is no good,
+     * the graph being served is still what it was. Only a graph a checkpoint
+     * was half applied to has nothing to keep. */
+    if (r.status != IndexStore::LoadStatus::Ok && graphUsable()) {
+        std::string why =
+            (r.err.empty() ? std::string("its stored index could not be loaded") : r.err) +
+            "; still serving checkpoint " + std::to_string(m_storePos.ckpt_seq) +
+            " of generation " + std::to_string(m_storePos.generation);
+        r.discard();
+        g.unlock();
+        followProblem(why);
+        return false;
+    }
     if (!installFromStore(&r, true)) {
         std::string why = storageError();
         g.unlock();
@@ -3119,6 +3135,11 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied, bool own_o
     std::shared_lock<std::shared_mutex> g(m_graphLock);
     if (!usesGtids() || m_follower)
         return true;  // a follower's rows are its writer's (4.10)
+    /* Kept until a checkpoint that includes those transactions is taken: a
+     * round can end early below (the previous checkpoint still being
+     * written, a build, a migration). */
+    if (!own_only)
+        m_userChangePending = true;
     IndexStore* st = myvector_index_store();
     auto* disk = dynamic_cast<hnswlib::HierarchicalDiskNSW<FP32>*>(m_alg_hnsw);
     if (st == nullptr || disk == nullptr)
@@ -3185,7 +3206,8 @@ bool HNSWMemoryIndex::checkpointGtids(const MyVectorGtidSet& applied, bool own_o
      * nothing else happened since the last checkpoint, the stored set moves
      * forward on this server only; logged, that update would be the next
      * checkpoint's reason to write another, on an idle server for ever. */
-    live.unlogged = own_only && delta.empty();
+    live.unlogged = !m_userChangePending.load() && delta.empty();
+    m_userChangePending = false;  // checkpointFailed() sets it again
 
     /* Copy, then write (RFC-005 4.4): if what changed fits in the buffer, copy
      * the chunks holding it here, under the gate, and let a thread write the
@@ -3406,6 +3428,7 @@ void HNSWMemoryIndex::logCheckpoint(const IndexStore::Position& pos,
 }
 
 void HNSWMemoryIndex::checkpointFailed(const std::string& err) {
+    m_userChangePending = true;  // what it was to record is still to be recorded
     setStorageError(err);
     if (err != m_lastCkptError) {
         MYVEC_LOG_ERROR("Index %s: checkpoint into InnoDB failed: %s. The index in "
@@ -5086,6 +5109,16 @@ void myvector_open_index_impl(char* vecid,
          * refused before the index it serves is given up. Checked again
          * below for the index as opened from the new options. */
         string refused = vi->writeProblem(action);
+        /* The new options may name InnoDB for an index that is on files. */
+        if (refused.empty() && myvector_index_store() != nullptr &&
+            myvector_index_store()->replicated()) {
+            string wanted = MyVectorOptions(effective_details).getOption("storage");
+            transform(wanted.begin(), wanted.end(), wanted.begin(),
+                      [](unsigned char c) { return static_cast<char>(tolower(c)); });
+            if (wanted == "innodb")
+                refused = myvector_index_store()->writeProblem(vecid,
+                                                               IndexStore::Write::Build);
+        }
         if (!refused.empty()) {
             vi->unlockShared();
             snprintf(result, 255, "ERROR: index %.60s: %.180s", vecid, refused.c_str());
@@ -5151,7 +5184,9 @@ void myvector_open_index_impl(char* vecid,
     /* The comment's storage= may have changed since the index was opened
      * (MYVECTOR_INDEX_MIGRATE, or an ALTER TABLE that arrived by replication):
      * a load moves the index to the backend it names (RFC-005 4.11). */
-    if (!strcmp(action, "load") || migrates)
+    const bool migrateRefused = migrates && myvector_index_store() != nullptr &&
+                                myvector_index_store()->replicated();
+    if (!strcmp(action, "load") || (migrates && !migrateRefused))
         vi->noteComment(effective_details);
 
     /* storage=innodb needs the component, GTID mode and a writable server, and
