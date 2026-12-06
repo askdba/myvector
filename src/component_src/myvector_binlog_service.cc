@@ -2333,6 +2333,59 @@ public:
 
     int start_binlog_monitoring() override {
         std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        adopt_foreign_state_ = false;
+        return start_locked();
+    }
+
+    bool restart_binlog_monitoring(bool* copied) override {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        stop_locked();  // joins the threads: nothing below races with them
+        {
+            std::lock_guard<std::mutex> lock(conn_ids_mutex_);
+            conn_ids_.clear();  // they end by themselves within about a second
+        }
+        {
+            /* What the stopped thread registered: its start registers the
+             * online columns again, and a column must not be there twice. */
+            std::lock_guard<std::mutex> lock(binlog_stream_mutex_);
+            g_OnlineVectorIndexes.clear();
+        }
+        {
+            std::lock_guard<std::mutex> l(gtid_mutex_);
+            applied_ = MyVectorGtidSet();
+            open_gtid_ = MyVectorGtid();
+            in_trx_ = false;
+            item_gtid_ = nullptr;
+        }
+        user_change_since_ckpt_ = true;
+        /* A server copied from another one has that server's saved stream
+         * position, and its listener does not start (preflight). The caller
+         * has just made this server the writer: the position is dropped, and
+         * the start is chosen from what the indexes hold. */
+        adopt_foreign_state_ = true;
+        adopted_foreign_state_.store(false);
+        start_locked();
+        /* Until the new thread has loaded the online indexes and chosen its
+         * start, has given up, or a minute has passed (it may be waiting for
+         * the server). */
+        bool streaming = false;
+        if (binlog_thread_) {
+            for (int i = 0; i < 600 && !streaming && !listener_exited_.load(); i++) {
+                {
+                    std::lock_guard<std::mutex> l(gtid_mutex_);
+                    streaming = gtid_phase_ == GtidListenerState::kStreaming ||
+                                gtid_phase_ == GtidListenerState::kUnknown;
+                }
+                if (!streaming)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+        if (copied)
+            *copied = adopted_foreign_state_.load();
+        return streaming;
+    }
+
+    int start_locked() {
         if (binlog_thread_) {
             // Already running
             return 0;
@@ -2375,6 +2428,7 @@ public:
         // when MySQL loads the component at startup it does not accept
         // connections yet, so the thread retries until it can (#186).
         shutdown_binlog_thread_.store(false);
+        listener_exited_.store(false);
         gqueue_.clear_shutdown();  // reset for restart (stop sets it, never clears)
         myvector_set_gtid_listener(&listener_gtid_state);
         binlog_thread_ = new std::thread(&MyVectorBinlogServiceImpl::binlog_loop_fn, this, myvector_index_bg_threads);
@@ -2496,6 +2550,11 @@ private:
     /// the transactions before (start_binlog_file_, start_binlog_pos_), when
     /// preflight knows them (saved state, or the server's current position)
     bool start_gtids_valid_ = false;
+    /// set by restart_binlog_monitoring(), read by the listener thread it starts
+    bool adopt_foreign_state_ = false;
+    std::atomic<bool> adopted_foreign_state_{false};
+    /// the listener thread has ended (by itself or asked to)
+    std::atomic<bool> listener_exited_{false};
     MyVectorGtidSet start_gtids_;
 
     void set_gtid_phase(GtidListenerState p) {
@@ -2833,6 +2892,26 @@ private:
 
         BinlogState state;
         bool has_state = load_binlog_state(&state);
+        if (has_state && state.server_uuid != server_uuid_ && adopt_foreign_state_) {
+            /* MYVECTOR_INDEX_TAKEOVER on a copy of another server. Removed,
+             * not kept until the next save: a restart before that would find
+             * it again and leave the listener off. */
+            if (std::remove(binlog_state_path().c_str()) != 0) {
+                fprintf(stderr,
+                        "MyVector: the saved binlog state of another server (%s) could "
+                        "not be removed; online index updates (online=Y) are off.\n",
+                        binlog_state_path().c_str());
+                mysql_close(mysql_ptr);
+                return Preflight::kFatal;
+            }
+            fprintf(stderr,
+                    "MyVector: this server was copied from another one (server_uuid %s): "
+                    "its saved binlog position is dropped. Online indexes stored in "
+                    "files (storage=file) must be built again on this server.\n",
+                    state.server_uuid.c_str());
+            adopted_foreign_state_.store(true);
+            has_state = false;
+        }
         if (has_state && state.server_uuid != server_uuid_) {
             fprintf(stderr,
                     "MyVector: saved binlog state belongs to another server "
@@ -2950,7 +3029,10 @@ private:
         }
         struct PhaseReset {  // however the thread ends, loads stop asking it
             MyVectorBinlogServiceImpl* self;
-            ~PhaseReset() { self->set_gtid_phase(GtidListenerState::kNotRunning); }
+            ~PhaseReset() {
+                self->set_gtid_phase(GtidListenerState::kNotRunning);
+                self->listener_exited_.store(true);
+            }
         } phase_reset{this};
         if (!wait_for_preflight()) {
             secure_zero_string(g_conn_config.password);

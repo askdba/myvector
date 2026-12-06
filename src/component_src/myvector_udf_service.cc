@@ -884,6 +884,87 @@ void myvector_binlog_stop_deinit(UDF_INIT* initid) {
         free(initid->ptr);
 }
 
+// UDF: myvector_index_takeover() - RFC-005 4.10: makes this server the writer of
+// every index stored in replicated mode, restarts the binlog listener so that the
+// online ones resume from their last checkpoint, and returns a JSON array of
+// lines, one per index. mysql.MYVECTOR_INDEX_TAKEOVER() calls this and shows them.
+constexpr size_t MYVECTOR_TAKEOVER_MAX_LEN = 1 << 20;
+
+bool myvector_index_takeover_init(UDF_INIT* initid, UDF_ARGS* args, char* message) {
+    if (args->arg_count != 0) {
+        strcpy(message, ER_MYVECTOR_INCORRECT_ARGUMENTS);
+        return true;
+    }
+    // It changes which server writes every stored index and restarts the
+    // listener; MySQL has no EXECUTE privilege for UDFs, so check here. The
+    // privilege is the one a promotion needs anyway (STOP REPLICA).
+    if (!myvector_current_user_has_global_grant("REPLICATION_SLAVE_ADMIN")) {
+        snprintf(message, MYSQL_ERRMSG_SIZE,
+                 "myvector_index_takeover() requires the REPLICATION_SLAVE_ADMIN privilege");
+        return true;
+    }
+    initid->max_length = MYVECTOR_TAKEOVER_MAX_LEN;
+    initid->ptr = nullptr;
+    return false;
+}
+
+char* myvector_index_takeover(UDF_INIT* initid,
+                              UDF_ARGS*,
+                              char*,
+                              unsigned long* length,
+                              unsigned char*,
+                              unsigned char*) {
+    std::vector<std::string> lines;
+    unsigned long long claimed = 0;
+    bool replays_logged = false;
+    std::string problem = myvector_takeover_claim(&claimed, &replays_logged);
+    if (!problem.empty()) {
+        lines.push_back("ERROR: " + problem);
+    } else {
+        bool copied = false;
+        const bool listening = get_binlog_service().restart_binlog_monitoring(&copied);
+        myvector_takeover_report(replays_logged, listening, &lines);
+        if (copied)
+            lines.push_back("This server was copied from another one: online indexes "
+                            "stored in files (storage=file) must be built again here.");
+        lines.push_back("This server now writes the index rows (" + std::to_string(claimed) +
+                        " taken over). The old primary must be stopped or read-only "
+                        "before this server takes writes.");
+    }
+    std::string out = "[";
+    for (size_t i = 0; i < lines.size(); i++) {
+        out += i ? ",\"" : "\"";
+        for (unsigned char c : lines[i]) {
+            if (c == '"' || c == '\\') {
+                out += '\\';
+                out += (char)c;
+            } else if (c < 0x20) {
+                out += ' ';
+            } else {
+                out += (char)c;
+            }
+        }
+        out += '"';
+    }
+    out += "]";
+    if (out.size() >= MYVECTOR_TAKEOVER_MAX_LEN)
+        out = "[\"ERROR: the result is too long; see MYVECTOR_INDEX_STATUS for each index\"]";
+    free(initid->ptr);
+    initid->ptr = static_cast<char*>(malloc(out.size() + 1));
+    if (initid->ptr == nullptr) {
+        *length = 0;
+        return nullptr;
+    }
+    memcpy(initid->ptr, out.data(), out.size());
+    *length = out.size();
+    return initid->ptr;
+}
+
+void myvector_index_takeover_deinit(UDF_INIT* initid) {
+    if (initid && initid->ptr)
+        free(initid->ptr);
+}
+
 // UDF: myvector_distance
 bool myvector_distance_init(UDF_INIT* initid,
                                           UDF_ARGS* args,
@@ -1090,6 +1171,9 @@ const UdfDef kUdfs[] = {
     {"myvector_binlog_stop", STRING_RESULT,
      reinterpret_cast<Udf_func_any>(myvector_binlog_stop),
      myvector_binlog_stop_init, myvector_binlog_stop_deinit},
+    {"myvector_index_takeover", STRING_RESULT,
+     reinterpret_cast<Udf_func_any>(myvector_index_takeover),
+     myvector_index_takeover_init, myvector_index_takeover_deinit},
     {"myvector_hamming_distance", REAL_RESULT,
      reinterpret_cast<Udf_func_any>(myvector_hamming_distance),
      myvector_hamming_distance_init, myvector_hamming_distance_deinit},

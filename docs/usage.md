@@ -166,7 +166,7 @@ COMMENT 'MYVECTOR COLUMN type=hnsw,dim=768,size=1000000,idcol=id,storage=innodb'
 Build, load, status and drop work as for `storage=file`. Requirements (component build only):
 
 - `gtid_mode = ON`;
-- a writable server: not `read_only` or `super_read_only` (replicas: keep `storage=file` for now);
+- a writable server: not `read_only` or `super_read_only`, unless the servers run in replicated mode (below);
 - `max_allowed_packet` large enough for one node.
 
 Each server keeps its own index rows; they are not written to the binlog. Uninstalling the component keeps them. See [RFC-005](RFC-005-INNODB-INDEX-STORAGE.md) for the design.
@@ -186,6 +186,25 @@ The listener's account needs `REPLICATION SLAVE` and `REPLICATION CLIENT` (it ru
 To change `storage=` on an existing index, use `MYVECTOR_INDEX_MIGRATE` (see "Moving an index between files and InnoDB" below). If only the comment is changed, the index is moved the next time it is loaded.
 
 Backups: the index rows are in the `myvector` schema, not in the application's database, so include it (for example `mysqldump --single-transaction --hex-blob myvector`). A backup without it still has the table data; the index then has to be rebuilt after a restore. The restoring server needs a `max_allowed_packet` large enough for one node, as the build does.
+
+### Replicas: replicated mode
+
+By default every server keeps its own copy of a `storage=innodb` index and writes it, which a read-only replica cannot do. With `myvector_index_replication = ON` in `myvector.cnf` on **every** server of the topology, the index rows are replicated instead: the primary builds and checkpoints, and replicas load the primary's index and follow its checkpoints, also when they are read-only. A replica's index is as new as the primary's last checkpoint (`myvector_checkpoint_interval`).
+
+Requirements, on top of those above: `binlog_format = ROW`; on replicas `replica_preserve_commit_order = ON` if `replica_parallel_workers` is above 1, and no replication filter on the `myvector` schema. `MYVECTOR_INDEX_STATUS` shows `Replication : writer` or `follower of <server_uuid>`, and why a replica is not following if it is not.
+
+Turning it on for existing indexes: an index stored before the setting was turned on is not converted. Drop it on each replica (with `read_only` off for the call), then build it again on the primary.
+
+**After a failover**, or on a server restored or cloned from the primary, no server writes the index rows until one takes over:
+
+```sql
+-- on the new primary, after STOP REPLICA; RESET REPLICA ALL; and read_only off
+CALL mysql.MYVECTOR_INDEX_TAKEOVER();
+```
+
+**Stop the old primary or make it read-only first.** Two servers that both write the index rows cannot be told apart from inside the database. The call lists every index: those that resumed, and those that need `MYVECTOR_INDEX_BUILD` because the changes since their last checkpoint are no longer in this server's binary logs. To be able to resume, a replica that may be promoted needs `log_replica_updates = ON` and binary logs kept for longer than the checkpoint interval plus its replication delay. An old primary that rejoins as a replica follows the new one by itself.
+
+Not available in this mode yet: `MYVECTOR_INDEX_MIGRATE` and Group Replication.
 
 ### Moving an index between files and InnoDB
 

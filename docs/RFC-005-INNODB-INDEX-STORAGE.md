@@ -872,6 +872,16 @@ the transactions of the primary's last checkpoint; takeover has to allow for tha
 in replicated mode follow in later parts; until then `MYVECTOR_INDEX_MIGRATE` is
 refused while the setting is on.
 
+**As implemented (Phase 2b, second part).** (1) `MYVECTOR_INDEX_TAKEOVER` always
+makes the server the writer of every index, and reports per index whether it
+resumed or needs a build: a refusal would leave no server that may rebuild.
+(2) It is refused while a replication channel is configured, so the old
+primary's rows cannot arrive afterwards. (3) Online indexes are promoted by
+restarting the binlog listener, whose start loads them as writer and chooses
+the stream position from their `ckpt_gtids`. (4) A writer whose row names
+another server becomes a follower at the next poll and reloads. (5) Migration in
+replicated mode and Group Replication follow.
+
 ### 4.11 Migration and drop
 
 A new procedure, `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.t.v', 'innodb' | 'file')`,

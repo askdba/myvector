@@ -22,6 +22,13 @@ public:
     // connections it opened, comma-separated ("" if it was not running). Their server
     // sessions end shortly after; UNINSTALL COMPONENT fails until they have (#189).
     virtual std::string stop_and_list_connections() = 0;
+    // Stops the binlog thread and the follower thread and starts them again, as
+    // a component start does: the online indexes are loaded anew and the binlog
+    // stream's start is chosen from what they hold (MYVECTOR_INDEX_TAKEOVER,
+    // RFC-005 4.10). A saved stream position that belongs to another server
+    // (this one is a copy of it) is dropped, and *copied says so. Returns
+    // whether the listener is streaming afterwards.
+    virtual bool restart_binlog_monitoring(bool* copied) = 0;
 
 protected:
     // Destructor is protected to ensure proper memory management through factory methods

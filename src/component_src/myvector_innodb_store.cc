@@ -793,11 +793,13 @@ std::string filter_problem(const std::vector<std::pair<std::string, std::string>
             bad = has(rule, "myvector");
         else if (name == "REPLICATE_REWRITE_DB")
         {
-            std::string r = f.second;
-            if (fold)
-                std::transform(r.begin(), r.end(), r.begin(),
-                               [](unsigned char c) { return (char)tolower(c); });
-            bad = r.find("myvector") != std::string::npos;
+            /* "(from,to),(from,to)": a pair that names the schema on either
+             * side takes its rows elsewhere, or brings others into it. */
+            std::string names;
+            for (char c : f.second)
+                if (c != '(' && c != ')')
+                    names += c;
+            bad = has(split_list(names, fold), "myvector");
         }
         else
             for (const char* t : tables) {
@@ -1180,6 +1182,52 @@ public:
             },
             err);
         return status;
+    }
+
+    bool takeover(std::string* problem, unsigned long long* claimed, bool* replays_logged,
+                  std::string* err) override {
+        problem->clear();
+        *claimed = 0;
+        *replays_logged = false;
+        return run(
+            [&](Session& s, std::string* e) {
+                if (!g_replicated) {
+                    *problem = "myvector_index_replication is OFF on this server: there "
+                               "is nothing to take over";
+                    return true;
+                }
+                if (!session_setup(s, e))
+                    return false;
+                *problem = server_problem(s, true);
+                if (!problem->empty())
+                    return true;
+                long long channels = 0;
+                if (!channel_count(s, &channels, e))
+                    return false;
+                if (channels > 0) {
+                    /* After a takeover nothing from the old primary may
+                     * arrive here. (SIGNAL carries 128 characters.) */
+                    *problem = "a replication channel is configured here: run STOP REPLICA "
+                               "and RESET REPLICA ALL first";
+                    return true;
+                }
+                std::string lru;
+                if (!scalar(s, "SELECT @@GLOBAL.log_replica_updates", &lru, e))
+                    return false;
+                *replays_logged = lru == "1";
+                /* Every row of replicated mode, tombstones too (their names
+                 * are built again here). One statement, one transaction:
+                 * this server's replicas, and the old writer if it comes
+                 * back as one, get all of it or none. */
+                if (!s.exec("UPDATE myvector.index_meta SET writer_uuid = @@server_uuid "
+                            "WHERE format_version = " + std::to_string(kFormatReplicated) +
+                                " AND writer_uuid <> @@server_uuid",
+                            e))
+                    return false;
+                *claimed = s.affected_rows();
+                return true;
+            },
+            err);
     }
 
     bool followerProblem(std::string* problem_out, std::string* warning,
