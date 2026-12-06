@@ -539,6 +539,11 @@ def main():
         filters = R.sql("SELECT FILTER_NAME, FILTER_RULE FROM "
                         "performance_schema.replication_applier_filters;", db=None)
         ok, s = wait_status(R, a, "replication filter")
+        # A load of the whole index is refused for the same reason, and the
+        # graph being served stays.
+        at = following(R, a)
+        rc, lout, lerr = R.run(f"CALL mysql.myvector_index_load('{a.idx}');")
+        ok = ok and "replication filter" in (lout + lerr) and following(R, a) == at
         R.sql("STOP REPLICA SQL_THREAD; CHANGE REPLICATION FILTER "
               "REPLICATE_WILD_IGNORE_TABLE = (); START REPLICA SQL_THREAD;", db=None)
         ok2, _ = wait_status(R, a, "Not following", present=False)

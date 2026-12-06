@@ -18,6 +18,7 @@
 #include <deque>
 #include <future>
 #include <mutex>
+#include <algorithm>
 #include <map>
 #include <set>
 #include <system_error>
@@ -791,7 +792,13 @@ std::string filter_problem(const std::vector<std::pair<std::string, std::string>
         else if (name == "REPLICATE_IGNORE_DB")
             bad = has(rule, "myvector");
         else if (name == "REPLICATE_REWRITE_DB")
-            bad = f.second.find("myvector") != std::string::npos;
+        {
+            std::string r = f.second;
+            if (fold)
+                std::transform(r.begin(), r.end(), r.begin(),
+                               [](unsigned char c) { return (char)tolower(c); });
+            bad = r.find("myvector") != std::string::npos;
+        }
         else
             for (const char* t : tables) {
                 if (name == "REPLICATE_IGNORE_TABLE")
@@ -803,6 +810,68 @@ std::string filter_problem(const std::vector<std::pair<std::string, std::string>
             return name + " = " + f.second;
     }
     return "";
+}
+
+/* What keeps this server from following the indexes other servers write
+ * (*problem), or "" (RFC-005 4.10); *warning: something to tell the operator
+ * that does not. False if it could not be found out (*e). */
+bool follower_requirements(Session& s, std::string* problem, std::string* warning,
+                           std::string* e) {
+    problem->clear();
+    warning->clear();
+    long long channels = 0;
+    if (!channel_count(s, &channels, e))
+        return false;
+    if (channels == 0)
+        return true;  // not a replica: nothing to follow
+    std::string workers, order;
+    if (!scalar(s, "SELECT @@GLOBAL.replica_parallel_workers", &workers, e) ||
+        !scalar(s, "SELECT @@GLOBAL.replica_preserve_commit_order", &order, e))
+        return false;
+    if (!workers.empty() && std::stoll(workers) > 1 && order != "1") {
+        *problem = "replica_preserve_commit_order must be ON while "
+                  "replica_parallel_workers is above 1: otherwise a checkpoint "
+                  "can become visible here before all of its rows";
+        return true;
+    }
+    /* The filters each channel applies. The global ones are only
+     * what a new channel starts with, and a channel's own rule of
+     * a type replaces the global one, so they say nothing here.
+     * Which channel brings the index rows is not known: every
+     * one must let them through. */
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> filters;
+    if (!s.query("SELECT CHANNEL_NAME, FILTER_NAME, FILTER_RULE FROM "
+                 "performance_schema.replication_applier_filters",
+                 [&](const Row& r) {
+                     filters[r.cols[0]].emplace_back(r.cols[1], r.cols[2]);
+                     return true;
+                 },
+                 e))
+        return false;
+    std::string lctn;
+    if (!scalar(s, "SELECT @@GLOBAL.lower_case_table_names", &lctn, e))
+        return false;
+    for (const auto& ch : filters) {
+        std::string f = filter_problem(ch.second, lctn != "0");
+        if (f.empty())
+            continue;
+        *problem = "a replication filter (" + f + ") of channel '" + ch.first +
+                  "' keeps changes of the myvector schema from this server: "
+                  "the index rows would never arrive";
+        return true;
+    }
+    std::string local;
+    if (scalar(s,
+               "SELECT COUNT(*) FROM myvector.index_meta WHERE format_version = " +
+                   std::to_string(kFormatStandalone),
+               &local, e) &&
+        !local.empty() && local != "0")
+        *warning = local + " row(s) of myvector.index_meta are from standalone "
+                   "mode. Drop those indexes on this server "
+                   "(MYVECTOR_INDEX_DROP, with read_only and super_read_only "
+                   "off for the call) before the primary builds them, or "
+                   "replication stops here on a duplicate key";
+    return true;
 }
 
 /* Delete the versions before `version` of the rows named by ids. */
@@ -1116,64 +1185,12 @@ public:
     bool followerProblem(std::string* problem_out, std::string* warning,
                          std::string* err_out) override {
         std::string problem, err;
-        warning->clear();
         bool ok = run(
             [&](Session& s, std::string* e) {
+                /* Short: this runs on the thread every index's storage uses. */
                 if (!s.exec("SET SESSION lock_wait_timeout = 5", e))
                     return false;
-                long long channels = 0;
-                if (!channel_count(s, &channels, e))
-                    return false;
-                if (channels == 0)
-                    return true;  // not a replica: nothing to follow
-                std::string workers, order;
-                if (!scalar(s, "SELECT @@GLOBAL.replica_parallel_workers", &workers, e) ||
-                    !scalar(s, "SELECT @@GLOBAL.replica_preserve_commit_order", &order, e))
-                    return false;
-                if (!workers.empty() && std::stoll(workers) > 1 && order != "1") {
-                    problem = "replica_preserve_commit_order must be ON while "
-                              "replica_parallel_workers is above 1: otherwise a checkpoint "
-                              "can become visible here before all of its rows";
-                    return true;
-                }
-                /* The filters each channel applies. The global ones are only
-                 * what a new channel starts with, and a channel's own rule of
-                 * a type replaces the global one, so they say nothing here.
-                 * Which channel brings the index rows is not known: every
-                 * one must let them through. */
-                std::map<std::string, std::vector<std::pair<std::string, std::string>>> filters;
-                if (!s.query("SELECT CHANNEL_NAME, FILTER_NAME, FILTER_RULE FROM "
-                             "performance_schema.replication_applier_filters",
-                             [&](const Row& r) {
-                                 filters[r.cols[0]].emplace_back(r.cols[1], r.cols[2]);
-                                 return true;
-                             },
-                             e))
-                    return false;
-                std::string lctn;
-                if (!scalar(s, "SELECT @@GLOBAL.lower_case_table_names", &lctn, e))
-                    return false;
-                for (const auto& ch : filters) {
-                    std::string f = filter_problem(ch.second, lctn != "0");
-                    if (f.empty())
-                        continue;
-                    problem = "a replication filter (" + f + ") of channel '" + ch.first +
-                              "' keeps changes of the myvector schema from this server: "
-                              "the index rows would never arrive";
-                    return true;
-                }
-                std::string local;
-                if (scalar(s,
-                           "SELECT COUNT(*) FROM myvector.index_meta WHERE format_version = " +
-                               std::to_string(kFormatStandalone),
-                           &local, e) &&
-                    !local.empty() && local != "0")
-                    *warning = local + " row(s) of myvector.index_meta are from standalone "
-                               "mode. Drop those indexes on this server "
-                               "(MYVECTOR_INDEX_DROP, with read_only and super_read_only "
-                               "off for the call) before the primary builds them, or "
-                               "replication stops here on a duplicate key";
-                return true;
+                return follower_requirements(s, &problem, warning, e);
             },
             &err);
         *problem_out = problem;
@@ -1787,6 +1804,16 @@ private:
          * Without one of them the previous version of that chunk would be
          * read as this checkpoint. */
         if (g_replicated && meta.cols[15] != "1") {
+            /* And the requirements for following, asked here and now: with
+             * a filter on one of the tables, say, the rows that are here
+             * need not belong together, whatever their number. */
+            std::string unmet, warning;
+            if (!follower_requirements(s, &unmet, &warning, e))
+                return LoadStatus::Unavailable;
+            if (!unmet.empty()) {
+                *e = unmet;
+                return LoadStatus::Refused;
+            }
             unsigned long long have = 0;
             for (const char* t : {"index_vectors", "index_links", "index_upper"}) {
                 std::string c;
