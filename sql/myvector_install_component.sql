@@ -131,10 +131,15 @@ CREATE TABLE IF NOT EXISTS myvector.index_upper (
 
 -- The component reads and writes these tables in its own sessions as this
 -- locked account: nobody can log in as it, and the myvector.cnf credentials
--- gain nothing. SESSION_VARIABLES_ADMIN lets it set sql_log_bin = 0.
+-- gain nothing. SESSION_VARIABLES_ADMIN lets it set sql_log_bin = 0 (and, with
+-- myvector_index_replication = ON, binlog_row_image for its own sessions).
+-- SELECT on performance_schema is for replicated mode (RFC-005 4.10): whether
+-- this server is a replica, and whether its applier keeps the commit order
+-- and filters nothing of the myvector schema.
 DROP USER IF EXISTS 'mysql.myvector'@'localhost';
 CREATE USER 'mysql.myvector'@'localhost' ACCOUNT LOCK;
 GRANT SELECT, INSERT, UPDATE, DELETE ON myvector.* TO 'mysql.myvector'@'localhost';
+GRANT SELECT ON performance_schema.* TO 'mysql.myvector'@'localhost';
 GRANT SESSION_VARIABLES_ADMIN ON *.* TO 'mysql.myvector'@'localhost';
 
 SET SESSION sql_log_bin = @myvector_old_sql_log_bin;

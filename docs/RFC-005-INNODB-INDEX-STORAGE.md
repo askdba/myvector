@@ -849,6 +849,29 @@ index needs a rebuild; the other indexes are unaffected.
   file names as strings, which is meaningless across servers: on a promoted replica
   it would skip every event, and the index would freeze.
 
+**As implemented (Phase 2b, first part).** (1) `index_meta.format_version` says
+which mode wrote a generation: `1` standalone, `2` replicated; the rows are laid
+out the same. A server refuses an index stored in the other mode and writes
+nothing for it. There is no conversion: rows of format 1 were never logged, so a
+logged change to them would fail on the replicas. With the setting on,
+`MYVECTOR_INDEX_BUILD` on the primary replaces such an index (its old rows are
+deleted without logging, the new ones are logged). Each replica must drop its own
+standalone copy first, or the primary's new row stops replication there on a
+duplicate key; a replica reports such rows in its error log. (2) Every transaction
+that writes an index's rows first takes a shared lock on its `index_meta` row with
+`writer_uuid = @@server_uuid`, in standalone mode as well. A shared lock is not
+part of Group Replication's certification; the Group Replication part has to solve
+that. (3) Logged writes need `binlog_format = ROW`. (4) A follower applies a
+checkpoint that fits in `myvector_checkpoint_buffer_bytes` to the graph in memory,
+and reloads the index for a larger one. (5) A checkpoint's own rows are
+transactions too. When nothing else was committed since the last checkpoint, the
+primary records them in `ckpt_gtids` without logging that update, so that an idle
+primary writes nothing to the binlog. A follower's `ckpt_gtids` can therefore lack
+the transactions of the primary's last checkpoint; takeover has to allow for that.
+(6) Takeover, Group Replication, a change of role without a restart, and migration
+in replicated mode follow in later parts; until then `MYVECTOR_INDEX_MIGRATE` is
+refused while the setting is on.
+
 ### 4.11 Migration and drop
 
 A new procedure, `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.t.v', 'innodb' | 'file')`,

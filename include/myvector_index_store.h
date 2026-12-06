@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 class IndexStore {
@@ -38,6 +39,11 @@ public:
         unsigned long long update_ts = 0;  ///< refresh watermark (track= indexes)
         /// transactions the graph includes (online indexes; "" otherwise)
         std::string gtids;
+        /// replicated mode, a checkpoint that changes no chunk: update the
+        /// header row without logging it. Used when the only transactions
+        /// since the last checkpoint were checkpoints themselves: logged, it
+        /// would be a new transaction for the next one to record, without end.
+        bool unlogged = false;
         std::function<std::string(size_t first, size_t count)> vectors;
         std::function<std::string(size_t first, size_t count)> links;
         std::function<std::string(size_t node)> upper;
@@ -72,6 +78,10 @@ public:
         /// nodes per vector chunk and per link chunk of the generation (0 if
         /// not known): what a caller needs to copy chunks for a checkpoint
         size_t vec_chunk_nodes = 0, lnk_chunk_nodes = 0;
+        /// replicated mode (4.10), set by load(): another server writes this
+        /// index's rows, named by writer_uuid; this one only reads them
+        bool follower = false;
+        std::string writer_uuid;
     };
 
     /* What changed since the stored state at a Position: ids of nodes whose
@@ -89,8 +99,9 @@ public:
     /* Ok; NotSaved: no active stored index; Failed: the stored index is
      * invalid (bad CRC, header, links...); Unavailable: it could not be read
      * (no session, an SQL error, a lock timeout), which says nothing about the
-     * stored data. */
-    enum class LoadStatus { Ok, NotSaved, Failed, Unavailable };
+     * stored data; Refused: it is sound, but was stored in the other mode
+     * (standalone or replicated, 4.10) than this server runs in. */
+    enum class LoadStatus { Ok, NotSaved, Failed, Unavailable, Refused };
 
     /* "" if this server can hold storage=innodb indexes, otherwise why not
      * (GTID mode off, read_only or super_read_only on: RFC-005 D11, D13). */
@@ -143,6 +154,65 @@ public:
 
     /* True if an active saved index exists, or if that can't be told. */
     virtual bool exists(const std::string& name) = 0;
+
+    /* ---- replicated mode (RFC-005 4.10) ----
+     * With myvector_index_replication = ON the rows are written to the binlog.
+     * index_meta.writer_uuid names the one server that writes an index's rows;
+     * every other server is a follower of that index: it loads the rows that
+     * replication brings and never writes them. A generation's format_version
+     * says which mode stored it (1 standalone, 2 replicated): rows of the
+     * other mode are never used, and rows stored in standalone mode are never
+     * touched by a logged statement, because no other server has them. */
+    virtual bool replicated() const = 0;
+
+    /* Why this server may not do `what` to the stored rows of `name`, or "":
+     * it follows another server for the index, it is a replica and the index
+     * has no rows yet, the rows were stored in the other mode, the server is
+     * read-only. The write itself checks again, in its own transaction. */
+    enum class Write { Build, Save, Drop };
+    virtual std::string writeProblem(const std::string& name, Write what) = 0;
+
+    /* Every row of index_meta, for a follower's poll. */
+    struct Followed {
+        std::string name;
+        RowState state = RowState::None;
+        int format = 0;
+        unsigned long long generation = 0, ckpt_seq = 0;
+        bool writer = false;  ///< writer_uuid is this server
+        std::string writer_uuid;
+    };
+    virtual bool followState(std::vector<Followed>* out, std::string* err) = 0;
+
+    /* What the checkpoints after `from` changed, read in one consistent
+     * snapshot: the newest version in (from.ckpt_seq, the published ckpt_seq]
+     * of every chunk and upper row that has one. */
+    struct StoredDelta {
+        std::string header;
+        size_t node_count = 0;
+        unsigned long long update_ts = 0;
+        std::vector<std::pair<size_t, std::string>> vectors, links;  ///< by first node
+        std::vector<std::pair<size_t, std::string>> upper;           ///< by node
+        Position at;  ///< the position the delta leads to
+        size_t bytes = 0;
+    };
+    /* Ok; Unchanged: nothing published after `from`; NotReady: replication
+     * has not brought all of the last checkpoint's rows yet (*err says how
+     * many); TooLarge: more than max_bytes, load the index whole; Reload: not
+     * the generation at `from` any more, or not active; Failed: a row fails
+     * its CRC; Unavailable: it could not be read. */
+    enum class DeltaStatus { Ok, Unchanged, NotReady, TooLarge, Reload, Failed, Unavailable };
+    virtual DeltaStatus loadDelta(const std::string& name, const Position& from,
+                                  size_t max_bytes, StoredDelta* out,
+                                  std::string* err) = 0;
+
+    /* *problem: "" if this server can follow indexes another server writes,
+     * otherwise why not (4.10): parallel appliers that don't keep the commit
+     * order, a replication filter on myvector.*. "" too on a server with no
+     * replication channel. *warning: index rows left from standalone mode,
+     * which the primary's rows for the same indexes would collide with, or
+     * "". False if that could not be found out (*err). */
+    virtual bool followerProblem(std::string* problem, std::string* warning,
+                                 std::string* err) = 0;
 };
 
 /* The store, or nullptr (plugin build, or the component isn't initialized). */

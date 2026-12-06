@@ -56,6 +56,10 @@
 #                                       InnoDB (RFC-005 Phase 2): both directions,
 #                                       online and not, kill -9 between the steps,
 #                                       drop during a move, stale files refused
+#   scripts/test-innodb-replicated.py  myvector_index_replication = ON (RFC-005
+#                                       Phase 2b): a primary and a read-only
+#                                       replica; the replica loads and follows
+#                                       the primary's graph and never writes it
 #   scripts/test-knn-online.py          online (binlog) updates follow online=Y for
 #                                       KNN indexes too, and online=y is accepted
 #                                       for HNSW (#287)
@@ -156,7 +160,8 @@ jobs:
                    "test-unloaded-index.py" "test-stale-index-overflow.py" \
                    "test-innodb-storage.py" "test-innodb-online.py" \
                    "test-online-restart-cycles.py" "test-cosine-zero-vector.py" \
-                   "test-knn-online.py" "test-innodb-migrate.py"; do
+                   "test-knn-online.py" "test-innodb-migrate.py" \
+                   "test-innodb-replicated.py"; do
             read -r -a T <<< "$t"
             echo "::group::${t} (${KIND} ${MYSQL_VERSION})"
             if python3 "scripts/${T[0]}" "${ARGS[@]}" "${T[@]:1}"; then

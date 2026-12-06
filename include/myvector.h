@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "myvector_gtid.h"
+#include "myvector_index_store.h"
 
 bool myvector_query_rewrite(const std::string& query,
                             std::string* rewritten_query);
@@ -178,6 +179,18 @@ public:
     /* storageError - the last storage failure's description, or "". */
     virtual std::string storageError() { return ""; }
 
+    /* ---- replicated mode (RFC-005 4.10) ----
+     * writeProblem: why this server may not build, refresh, save or drop the
+     * index (`action`) as far as its stored rows go, or "": another server
+     * writes them, or they were stored in the other mode.
+     * followStored: one poll of a follower. row is the index's index_meta row
+     * as it is now: load the index, apply the checkpoints published since the
+     * one in memory, or unload it. */
+    virtual std::string writeProblem(const char* /* action */) { return ""; }
+    virtual void followStored(const IndexStore::Followed& /* row */,
+                              const std::string& /* path */,
+                              int /* wait_timeout_sec */) {}
+
     virtual bool initIndex() = 0;
 
     /* rebuildIndex - drop the saved files and the graph and start an empty
@@ -251,8 +264,13 @@ public:
 
     /* checkpointGtids - the binlog listener has applied every transaction in
      * `applied` and nothing is in flight: write what changed and record base
-     * set + applied as the new base set. */
-    virtual bool checkpointGtids(const MyVectorGtidSet& /* applied */) { return true; }
+     * set + applied as the new base set. own_only: every transaction since
+     * the last call changed only the stored indexes themselves (replicated
+     * mode, RFC-005 4.10). */
+    virtual bool checkpointGtids(const MyVectorGtidSet& /* applied */,
+                                 bool /* own_only */ = false) {
+        return true;
+    }
 
     /* finishCheckpoint - wait for a checkpoint that is still being written. */
     virtual void finishCheckpoint() {}
@@ -493,7 +511,8 @@ void myvector_gtid_index_stale(const std::string& vecid, const std::string& why,
                                const MyVectorGtidSet& observed);
 /* Checkpoint the index if it follows the binlog by GTID (see
  * AbstractVectorIndex::checkpointGtids). */
-void myvector_checkpoint_index_gtids(const std::string& vecid, const MyVectorGtidSet& applied);
+void myvector_checkpoint_index_gtids(const std::string& vecid, const MyVectorGtidSet& applied,
+                                     bool own_only = false);
 
 /* RFC-005 D12. A checkpoint of an online index stored in InnoDB copies what
  * changed and writes the copy while online updates continue, if the copy fits
@@ -504,6 +523,12 @@ void myvector_set_checkpoint_buffer_bytes(size_t bytes);
 /* Wait for every checkpoint that is being written (component shutdown,
  * before the store goes away). */
 void myvector_finish_checkpoints();
+
+/* One poll of a server in replicated mode (RFC-005 4.10): follow every index
+ * another server writes. For the component's follower thread only.
+ * wait_timeout_sec: myvector_follower_wait_timeout. */
+constexpr int kDefaultFollowerWaitTimeoutSec = 60;
+void myvector_follow_stored_indexes(int wait_timeout_sec);
 
 /* RFC-005 4.11: true if an online index waits to change backend; the listener
  * then calls myvector_serve_migrations() at its next safe point. */

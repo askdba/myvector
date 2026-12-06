@@ -62,6 +62,11 @@ constexpr size_t kMinChunkBytes = 64;
 constexpr size_t kMaxChunkBytes = 256u << 20;
 bool set_chunk_targets(size_t vec_bytes, size_t lnk_bytes);
 
+/* Replicated mode (RFC-005 4.10; myvector_index_replication in myvector.cnf),
+ * set once when the component starts, before any index is opened. */
+void set_replicated(bool on);
+bool replicated();
+
 /* Hex-encode bytes for an X'...' SQL literal. */
 std::string hex(const char* data, size_t len);
 
