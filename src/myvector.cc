@@ -779,7 +779,10 @@ public:
     std::string writeProblem(const char* action) override;
     bool isFollower() override { return m_follower; }
     std::string storedAt() override {
-        std::shared_lock<std::shared_mutex> g(m_graphLock);
+        /* A writer's checkpoint thread sets the position without this lock:
+         * a checkpoint being written ends first. */
+        std::unique_lock<std::shared_mutex> g(m_graphLock);
+        finishCheckpointLocked();
         if (!graphUsable() || !m_innodb || !m_storedOnce)
             return "";
         return "generation " + std::to_string(m_storePos.generation) + ", checkpoint " +
@@ -2122,10 +2125,15 @@ bool HNSWMemoryIndex::followReload(unsigned long long epoch) {
      * the graph being served is still what it was. Only a graph a checkpoint
      * was half applied to has nothing to keep. */
     if (r.status != IndexStore::LoadStatus::Ok && graphUsable()) {
+        /* A graph this server wrote until a moment ago (m_followWhole) is
+         * kept as well: it holds the changes of this server's own table, and
+         * unloading it would turn a read that failed into no index at all. */
         std::string why =
             (r.err.empty() ? std::string("its stored index could not be loaded") : r.err) +
-            "; still serving checkpoint " + std::to_string(m_storePos.ckpt_seq) +
-            " of generation " + std::to_string(m_storePos.generation);
+            (m_followWhole
+                 ? std::string("; still serving the graph this server had as its writer")
+                 : "; still serving checkpoint " + std::to_string(m_storePos.ckpt_seq) +
+                       " of generation " + std::to_string(m_storePos.generation));
         r.discard();
         g.unlock();
         followProblem(why);

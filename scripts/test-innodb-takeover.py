@@ -179,7 +179,9 @@ def main():
             elif time.time() - since > 6 and index_rows(node, t) == table:
                 return m
             time.sleep(0.5)
-        return meta(node, t)
+        raise RuntimeError(f"{node.name}: the checkpoint of {t.idx} did not settle in "
+                           f"{timeout} s (row {meta(node, t)}, index {index_rows(node, t)} "
+                           f"rows, table {table})")
 
     def caught_up(src, dst, timeout=60):
         deadline = time.time() + timeout
@@ -291,7 +293,9 @@ def main():
             follows(prim, repl, t)
             before = meta(repl, t)
             ids = t.batch(ins, upd, dele, then="SET GLOBAL super_read_only = ON;")
-            caught_up(prim, repl)
+            if not caught_up(prim, repl):
+                raise RuntimeError(f"{repl.name} did not receive {prim.name}'s last "
+                                   "transactions: nothing to promote")
             time.sleep(3)  # longer than a checkpoint interval: none may come
             after = meta(repl, t)
             if (after["gen"], after["seq"]) == (before["gen"], before["seq"]):
@@ -441,8 +445,8 @@ def main():
                f"{detail0}; {l_on!r}; {l_off!r} {err[:200]}")
         rc, out, err = B.run(f"SELECT myvector_ann_set('{on.idx}','id',myvector_construct("
                              f"'{rep.vec_text(1, 0)}'),'nn=1');")
-        record("T5 the index that needs a build is not searched", rc != 0 or not out,
-               (out + err)[:200])
+        record("T5 the index that needs a build is not searched",
+               rc != 0 and "not loaded" in err and on.idx in err, (out + err)[:200])
         out = on.build()
         ok, detail = index_matches_table(B, on, ids)
         ids2 = on.batch(30, 10, 5)
@@ -468,7 +472,8 @@ def main():
         out = off.build()
         r_on = role(B, on)
         record("T6 a copy of the primary: its indexes name the server it was copied from",
-               cuuid != buuid and r_on == "follower of " + buuid and "SUCCESS" not in out,
+               cuuid != buuid and r_on == "follower of " + buuid
+               and "this server follows " + buuid in out,
                f"new server_uuid: {cuuid != buuid}; online index: {r_on}; build: {out[:160]}")
         lines, err = takeover(B)
         ids = on.batch(40, 20, 10)
@@ -495,10 +500,15 @@ def main():
         m2 = wait_settled(B, on)
         ok, detail = index_matches_table(B, on, ids)
         ok2, detail2 = follows(B, A, on)
+        # An index that is not online is loaded on request, as after any restart.
+        rc, lout, lerr = B.run(f"CALL mysql.myvector_index_load('{off.idx}');")
+        ok3, detail3 = index_matches_table(B, off)
+        ok3 = ok3 and role(B, off) == "writer"
+        detail3 = f"load: {(lout + lerr)[:40]}; {detail3}"
         record("T7 after a restart the indexes load as the writer's",
-               ok0 and ok and ok2 and m2["seq"] > m["seq"],
+               ok0 and ok and ok2 and ok3 and m2["seq"] > m["seq"],
                f"roles {role(B, on)}, {role(B, off)}; checkpoint {m['seq']} -> {m2['seq']}; "
-               f"{detail} | {detail2}")
+               f"{detail} | {detail2} | the other index: {detail3}")
 
         # ---- soak: failovers back and forth under a write load ----
         if args.soak:
@@ -510,6 +520,24 @@ def main():
             prim, repl = B, A
             end = time.time() + args.soak
             rounds, bad, writes = 0, [], 0
+            # Searches on both servers all the while: through the takeover's
+            # listener restart on one and the change to follower on the other.
+            searched = {"ok": 0, "failed": 0, "last": ""}
+            stop = [False]
+
+            def search():
+                vectors = probe_vectors(23)[:5]
+                while not stop[0]:
+                    for node in (A, B):
+                        try:
+                            r = ann(node, on, vectors)
+                        except Exception as e:  # a docker exec that failed
+                            r, searched["last"] = None, repr(e)[:200]
+                        searched["ok" if r and all(r) else "failed"] += 1
+                    time.sleep(0.2)
+
+            reader = threading.Thread(target=search, daemon=True)
+            reader.start()
             while time.time() < end:
                 load_end = time.time() + random.uniform(8, 25)
                 while time.time() < load_end:
@@ -531,10 +559,16 @@ def main():
                 rounds += 1
                 print(f"  soak: {rounds} failovers, {writes} write batches, "
                       f"{len(on.version)} rows", flush=True)
+            stop[0] = True
+            reader.join()
             record(f"soak {args.soak}s: failovers back and forth under a write load",
                    not bad and rounds >= 2 and writes > 0,
                    f"{rounds} failovers, {writes} write batches, {len(on.version)} rows "
                    f"{bad[:1]}")
+            record("soak: searches on both servers were answered throughout",
+                   searched["ok"] > 0 and searched["failed"] == 0,
+                   f"{searched['ok']} answered, {searched['failed']} failed "
+                   f"{searched['last']}")
         else:
             prim, repl = B, A
 

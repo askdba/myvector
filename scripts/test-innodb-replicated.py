@@ -512,13 +512,22 @@ def main():
               "storage=innodb';")
         wait_replica_caught_up()
         rc2, out2, err2 = R.run(f"CALL mysql.myvector_index_build('{f.idx}','id');")
+        same_graph = probes(R, f) == answers
+        # The file too, not only the graph in memory: with the column a
+        # file-backed one again, the index loads from it.
+        P.sql(f"ALTER TABLE {f.name} MODIFY v VARBINARY({DIM * 4 + 64}) NULL COMMENT "
+              f"'MYVECTOR COLUMN type=hnsw,dim={DIM},size={SIZE},idcol=id,dist=L2';")
+        wait_replica_caught_up()
+        rc3, out3, err3 = R.run(f"CALL mysql.myvector_index_load('{f.idx}');")
+        from_file = probes(R, f) == answers
         record("R6 a build that would move a replica's file-backed index to InnoDB is "
                "refused, and the index stays",
                "SUCCESS" in out and "is a replica" in (out2 + err2) and meta(R, f) is None
-               and probes(R, f) == answers and not answers[0].startswith("error")
-               and replica_ok()[0],
+               and same_graph and not answers[0].startswith("error") and from_file
+               and "ERROR" not in (out3 + err3) and replica_ok()[0],
                f"in its file: {out[:40]}; then: {(out2 + err2)[:200]}; row on the replica: "
-               f"{meta(R, f)}; same answers: {probes(R, f) == answers}")
+               f"{meta(R, f)}; same answers: {same_graph}; loaded from its file again "
+               f"({(out3 + err3)[:60]}): {from_file}")
         R.sql("SET GLOBAL super_read_only = ON;", db=None)
 
         # ---- R7: the requirements ----
@@ -651,9 +660,10 @@ def main():
         R.sql("SET GLOBAL super_read_only = OFF;", db=None)
         R.sql("SET SESSION sql_log_bin = 0; UPDATE myvector.index_meta SET "
               f"generation = generation + 1 WHERE index_name = '{a.idx}';", db=None)
-        time.sleep(25)  # the reload is tried at once, and again every 10 s
-        s = R.status(a.idx)
-        unchanged = following(R, a) == at and probes(R, a) == answers
+        # The reload's own report, not any reason for not following.
+        failed, s = wait_status(R, a, f"still serving checkpoint {at[1]} of generation "
+                                      f"{at[0]}", timeout=60)
+        unchanged = failed and following(R, a) == at and probes(R, a) == answers
         R.sql("SET SESSION sql_log_bin = 0; UPDATE myvector.index_meta SET "
               f"generation = generation - 1 WHERE index_name = '{a.idx}';", db=None)
         R.sql("SET GLOBAL super_read_only = ON; START REPLICA SQL_THREAD;", db=None)
