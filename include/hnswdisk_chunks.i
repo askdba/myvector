@@ -13,7 +13,10 @@
  * importVectorChunk()/importLinkChunk() for every chunk, endLevel0Import(),
  * importUpper() for every upper row, finishImport(). On any exception the
  * caller deletes the object; every step leaves it in a state clear() can free
- * (cur_element_count stays 0 until the per-node arrays exist). */
+ * (cur_element_count stays 0 until the per-node arrays exist).
+ *
+ * applyStoredDelta() changes a loaded graph into a later checkpoint of the
+ * same generation, from the chunks and upper rows that checkpoint replaced. */
 
     size_t m_importCount{0};  ///< nodes declared by the header being imported
     size_t m_nextVector{0};   ///< next node a vector chunk must start at
@@ -183,6 +186,129 @@
                 }
             }
         }
+    }
+
+    /* applyStoredDelta - bring a loaded graph to a later checkpoint of the
+     * same generation (RFC-005 4.10, a follower): `header` and `expected_count`
+     * are that checkpoint's; vectors and links hold whole chunks, by first
+     * node, and upper a node's links of levels 1..L, for everything that
+     * changed since the checkpoint the graph is at. The caller holds the
+     * graph exclusively.
+     *
+     * Throws std::runtime_error (or bad_alloc). *changed says whether the
+     * graph was touched by then: if not, it is still the earlier checkpoint;
+     * if so, it is neither and must be replaced. Everything that can be
+     * checked is checked before the first byte is copied. */
+    typedef std::vector<std::pair<size_t, std::string>> StoredRows;
+    void applyStoredDelta(const std::string &header, size_t expected_count,
+                          const StoredRows &vectors, const StoredRows &links,
+                          const StoredRows &upper, bool *changed) {
+        *changed = false;
+        if (header.size() != kHeaderBytes)
+            throw std::runtime_error("checkpoint header has the wrong size");
+        size_t pos = 0, h_offsetLevel0 = 0, h_max = 0, cur = 0, h_size = 0, h_label = 0,
+               h_offsetData = 0, h_maxM = 0, h_maxM0 = 0, h_M = 0, h_efc = 0;
+        int h_maxlevel = 0;
+        tableint h_enter = 0;
+        double h_mult = 0;
+        getPOD(header, pos, h_offsetLevel0);
+        getPOD(header, pos, h_max);
+        getPOD(header, pos, cur);
+        getPOD(header, pos, h_size);
+        getPOD(header, pos, h_label);
+        getPOD(header, pos, h_offsetData);
+        getPOD(header, pos, h_maxlevel);
+        getPOD(header, pos, h_enter);
+        getPOD(header, pos, h_maxM);
+        getPOD(header, pos, h_maxM0);
+        getPOD(header, pos, h_M);
+        getPOD(header, pos, h_mult);
+        getPOD(header, pos, h_efc);
+        const size_t old = cur_element_count;
+        /* A generation's shape never changes, and it only gains nodes. */
+        if (h_size != size_data_per_element_ || h_maxM != maxM_ || h_maxM0 != maxM0_ ||
+            h_M != M_ || h_mult != mult_)
+            throw std::runtime_error("checkpoint header describes another graph");
+        if (cur != expected_count || cur < old ||
+            cur > std::numeric_limits<tableint>::max())
+            throw std::runtime_error("checkpoint header has an impossible node count");
+        bool empty_sentinel = cur == 0 && h_maxlevel == -1;
+        if ((h_maxlevel < 0 && !empty_sentinel) || h_maxlevel > kMaxSaneLevel ||
+            (cur > 0 && h_enter >= cur))
+            throw std::runtime_error("checkpoint header has an impossible entry point");
+
+        /* Whole records inside the node count, in ascending order; every new
+         * node must come with its vector and its level-0 links. */
+        auto checkRecords = [&](const StoredRows &rows, size_t record, const char *what) {
+            size_t covered = old, last_end = 0;
+            for (const auto &r : rows) {
+                size_t first = r.first, bytes = r.second.size();
+                if (record == 0 || bytes == 0 || bytes % record != 0)
+                    throw std::runtime_error(std::string("checkpoint ") + what +
+                                             " chunk is not a whole number of records");
+                size_t count = bytes / record;
+                if (first < last_end || first > cur || count > cur - first)
+                    throw std::runtime_error(std::string("checkpoint ") + what +
+                                             " chunk is out of place");
+                last_end = first + count;
+                if (first <= covered && last_end > covered)
+                    covered = last_end;
+            }
+            if (covered < cur)
+                throw std::runtime_error(std::string("checkpoint lacks the ") + what +
+                                         " records of new nodes");
+        };
+        checkRecords(vectors, vectorRecordBytes(), "vector");
+        checkRecords(links, linkRecordBytes(), "link");
+        for (const auto &r : upper) {
+            size_t node = r.first, len = r.second.size();
+            if (node >= cur || len == 0 || len % size_links_per_element_ != 0 ||
+                len / size_links_per_element_ > (size_t)kMaxSaneLevel)
+                throw std::runtime_error("checkpoint upper-level links are out of place");
+            /* A node keeps its level for life (a replaced deleted node too). */
+            if (node < old && element_levels_[node] != (int)(len / size_links_per_element_))
+                throw std::runtime_error("checkpoint changes a node's level");
+        }
+
+        if (cur > max_elements_)
+            resizeIndex(std::max(h_max, cur));  // leaves the graph as it was if it throws
+        *changed = true;
+        for (size_t i = old; i < cur; i++) {
+            element_levels_[i] = 0;
+            linkLists_[i] = nullptr;
+        }
+        auto copyRecords = [&](const StoredRows &rows, size_t record, size_t offset) {
+            for (const auto &r : rows) {
+                size_t count = r.second.size() / record;
+                for (size_t k = 0; k < count; k++)
+                    memcpy(data_level0_memory_ + (r.first + k) * size_data_per_element_ + offset,
+                           r.second.data() + k * record, record);
+            }
+        };
+        copyRecords(vectors, vectorRecordBytes(), offsetData_);
+        copyRecords(links, linkRecordBytes(), offsetLevel0_);
+        cur_element_count = cur;
+        for (const auto &r : upper) {
+            if (element_levels_[r.first] == 0)
+                linkLists_[r.first] = nullptr;  // never allocated: nothing to free
+            setUpperLinks(r.first, r.second.data(), r.second.size());
+        }
+        maxlevel_ = h_maxlevel;
+        enterpoint_node_ = h_enter;
+        /* Everything derived from the records, as a load computes it. */
+        {
+            std::unique_lock<std::mutex> lock(label_lookup_lock);
+            label_lookup_.clear();
+            for (size_t i = 0; i < cur; i++)
+                label_lookup_[getExternalLabel(i)] = i;
+        }
+        num_deleted_ = 0;
+        {
+            std::unique_lock<std::mutex> lock(deleted_elements_lock);
+            deleted_elements.clear();
+        }
+        finishLoad();
+        validateAdjacency();
     }
 
 private:

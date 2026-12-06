@@ -271,6 +271,10 @@ static std::atomic<int> g_checkpoint_interval_sec{kDefaultCheckpointIntervalSec}
  * or validate an index), so they are written and read under g_cfg_chunk_mutex. */
 static std::mutex g_cfg_chunk_mutex;
 static std::string g_cfg_vec_chunk, g_cfg_lnk_chunk;
+/* Replicated mode (RFC-005 4.10), likewise applied at component start only:
+ * myvector_index_replication and myvector_follower_wait_timeout as read. */
+static std::string g_cfg_replication, g_cfg_follower_wait;
+static std::atomic<int> g_follower_wait_timeout_sec{kDefaultFollowerWaitTimeoutSec};
 
 /** Compute a deterministic binlog server_id from hostname + PID when not configured. */
 static uint32_t compute_binlog_server_id_fallback() {
@@ -1549,6 +1553,8 @@ void readConfigFile(const char* config_file) {
     std::lock_guard<std::mutex> l(g_cfg_chunk_mutex);
     g_cfg_vec_chunk = vo.getOption("myvector_index_vec_chunk_bytes");
     g_cfg_lnk_chunk = vo.getOption("myvector_index_lnk_chunk_bytes");
+    g_cfg_replication = vo.getOption("myvector_index_replication");
+    g_cfg_follower_wait = vo.getOption("myvector_follower_wait_timeout");
 }
 
 /* applyChunkSettings - set the chunk-size targets from what the config file
@@ -1573,15 +1579,40 @@ static void applyChunkSettings() {
         }
         return (size_t)v;
     };
-    std::string vec, lnk;
+    std::string vec, lnk, replication, wait;
     {
         std::lock_guard<std::mutex> l(g_cfg_chunk_mutex);
         vec = g_cfg_vec_chunk;
         lnk = g_cfg_lnk_chunk;
+        replication = g_cfg_replication;
+        wait = g_cfg_follower_wait;
     }
     myvector_store::set_chunk_targets(
         chunk_bytes("myvector_index_vec_chunk_bytes", vec, def_vec),
         chunk_bytes("myvector_index_lnk_chunk_bytes", lnk, def_lnk));
+
+    /* Replicated mode (RFC-005 4.10). Anything but ON or OFF leaves it off:
+     * a server that logs index rows by mistake is the worse error. */
+    std::string mode = replication;
+    std::transform(mode.begin(), mode.end(), mode.begin(),
+                   [](unsigned char c) { return static_cast<char>(toupper(c)); });
+    if (!mode.empty() && mode != "ON" && mode != "OFF")
+        fprintf(stderr, "MyVector: myvector_index_replication must be ON or OFF; using OFF.\n");
+    myvector_store::set_replicated(mode == "ON");
+    int wait_sec = kDefaultFollowerWaitTimeoutSec;
+    if (!wait.empty()) {
+        bool ok = false;
+        MyVectorOptions one(std::string("v=") + wait);
+        long long v = one.getIntOption("v", 0, &ok);
+        if (!ok || v < 1 || v > 86400)
+            fprintf(stderr,
+                    "MyVector: myvector_follower_wait_timeout must be a number of seconds "
+                    "from 1 to 86400; using %d.\n",
+                    kDefaultFollowerWaitTimeoutSec);
+        else
+            wait_sec = (int)v;
+    }
+    g_follower_wait_timeout_sec = wait_sec;
 }
 
 /* GetBaseTableColumnPositions() - Get the column ordinal positions of the
@@ -2312,6 +2343,13 @@ public:
         // myvector_config_file and other configs should come from component services/configs.
         readConfigFile(myvector_config_file);
         applyChunkSettings();
+        /* Replicated mode: indexes other servers write are followed whether
+         * or not this server has online indexes or a listener (4.10). */
+        if (myvector_store::replicated() && follower_thread_ == nullptr) {
+            stop_follower_.store(false);
+            follower_thread_ =
+                new std::thread(&MyVectorBinlogServiceImpl::follower_loop_fn, this);
+        }
 
         if (myvector_feature_level & 1) {
             // info_print("Binlog event thread is disabled!");
@@ -2367,7 +2405,27 @@ private:
     // once, and component init/deinit run in yet another.
     std::mutex lifecycle_mutex_;
 
+    /* The follower's poll (RFC-005 4.10): once a second, look at index_meta
+     * and load what other servers stored. Its work runs on the storage
+     * thread; this thread only decides and waits. */
+    std::thread* follower_thread_ = nullptr;
+    std::atomic<bool> stop_follower_{false};
+    void follower_loop_fn() {
+        while (!stop_follower_.load()) {
+            myvector_follow_stored_indexes(g_follower_wait_timeout_sec.load());
+            for (int i = 0; i < 10 && !stop_follower_.load(); i++)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        mysql_thread_end();  // opening an index reads its column comment over a connection
+    }
+
     int stop_locked() {
+        if (follower_thread_) {
+            stop_follower_.store(true);
+            follower_thread_->join();
+            delete follower_thread_;
+            follower_thread_ = nullptr;
+        }
         if (!binlog_thread_) {
             return 0;
         }
@@ -2495,6 +2553,7 @@ private:
                     "rebuild the indexes.\n");
             compressed_warned_ = true;
         }
+        user_change_since_ckpt_ = true;  // unread: it may change anything
         std::lock_guard<std::mutex> l(gtid_mutex_);
         in_trx_ = false;
         open_gtid_ = MyVectorGtid();
@@ -2670,11 +2729,20 @@ private:
             std::lock_guard<std::mutex> l(gtid_mutex_);
             applied = applied_;
         }
+        /* Whether anything but the stored indexes changed since the last
+         * round (RFC-005 4.10): see GraphSource::unlogged. */
+        const bool own_only = !user_change_since_ckpt_;
+        user_change_since_ckpt_ = false;
         for (auto const& [key, cols] : snapshot)
             for (auto const& ci : cols)
-                myvector_checkpoint_index_gtids(key + "." + ci.vectorColumn, applied);
+                myvector_checkpoint_index_gtids(key + "." + ci.vectorColumn, applied,
+                                                own_only);
         last_gtid_checkpoint_ = std::chrono::steady_clock::now();
     }
+    /* A transaction that changes something other than the myvector schema
+     * has been read since the last checkpoint round (listener thread only).
+     * True at first: what came before the listener started is not known. */
+    bool user_change_since_ckpt_ = true;
 
     /* Online indexes that are to change backend (RFC-005 4.11) do it here:
      * between two transactions and with the queue empty, each graph holds
@@ -2951,6 +3019,11 @@ private:
             binlog_mysql_conn_ = &mysql;
             unsigned int read_timeout_sec = 1;
             mysql_options(&mysql, MYSQL_OPT_READ_TIMEOUT, &read_timeout_sec);
+            /* In replicated mode the binlog holds the stored indexes' chunk
+             * rows (RFC-005 4.10), one event each: up to the chunk size
+             * settings allow, far above the client's default packet limit. */
+            unsigned long max_packet = 1UL << 30;
+            mysql_options(&mysql, MYSQL_OPT_MAX_ALLOWED_PACKET, &max_packet);
 
             std::string conn_host = g_conn_config.host;
             std::string conn_user = g_conn_config.user_id;
@@ -3229,11 +3302,16 @@ private:
             if (static_cast<int>(type) == 2) {  // QUERY_EVENT
                 std::string qdb, qtext;
                 std::vector<std::pair<std::string, std::string>> drops;
-                if (parse_query_event(event_buf, event_len,
-                                      eventsHaveChecksum &&
-                                          hasCrc32Trailer(event_buf, event_len),
-                                      qdb, qtext) &&
-                    parse_drop_statement(qdb, qtext, drops)) {
+                const bool parsed = parse_query_event(event_buf, event_len,
+                                                      eventsHaveChecksum &&
+                                                          hasCrc32Trailer(event_buf, event_len),
+                                                      qdb, qtext);
+                /* A statement, as opposed to the BEGIN or COMMIT around row
+                 * events: DDL, or a change logged in statement format. */
+                if (!parsed || (strcasecmp(qtext.c_str(), "BEGIN") != 0 &&
+                                strcasecmp(qtext.c_str(), "COMMIT") != 0))
+                    user_change_since_ckpt_ = true;
+                if (parsed && parse_drop_statement(qdb, qtext, drops)) {
                     std::string file;
                     size_t pos = 0;
                     {
@@ -3312,7 +3390,17 @@ private:
             // register any online MYVECTOR columns found.
             if (type == kTableMapEvent) {
                 std::string peekDb, peekTbl;
-                if (peek_table_name(event_buf, event_len, peekDb, peekTbl)) {
+                /* The myvector schema holds the stored indexes themselves: in
+                 * replicated mode their rows pass here, on the writer and on
+                 * every server that logs what it replicates (RFC-005 4.10).
+                 * Never a table with a vector column to follow. */
+                const bool peeked = peek_table_name(event_buf, event_len, peekDb, peekTbl);
+                const bool stored = peeked && peekDb == "myvector" &&
+                                    (peekTbl == "index_meta" || peekTbl == "index_vectors" ||
+                                     peekTbl == "index_links" || peekTbl == "index_upper");
+                if (!stored)
+                    user_change_since_ckpt_ = true;
+                if (peeked && !stored) {
                     std::string peekKey = peekDb + "." + peekTbl;
                     bool known = false;
                     {
