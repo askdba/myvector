@@ -5082,6 +5082,15 @@ void myvector_open_index_impl(char* vecid,
      * parameters (#283). Drop it and open a new one from the current options. */
     if (vi && !strcmp(action, "build") &&
         vi->getOptions() != effective_details) {
+        /* Replicated mode: a build this server may not do (RFC-005 4.10) is
+         * refused before the index it serves is given up. Checked again
+         * below for the index as opened from the new options. */
+        string refused = vi->writeProblem(action);
+        if (!refused.empty()) {
+            vi->unlockShared();
+            snprintf(result, 255, "ERROR: index %.60s: %.180s", vecid, refused.c_str());
+            return;
+        }
         MYVEC_LOG_INFO("Index %s: the column options changed since the index was "
                        "opened (%s -> %s); rebuilding it from the new options.",
                        vecid, vi->getOptions().c_str(), effective_details);

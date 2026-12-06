@@ -143,13 +143,14 @@ class Table:
         self.version = {}
         node.sql(f"CREATE TABLE {name} (id INT PRIMARY KEY, v VARBINARY({DIM * 4 + 64}) "
                  f"NULL COMMENT 'MYVECTOR COLUMN type=hnsw,dim={DIM},size={SIZE},"
-                 f"idcol=id,dist=L2{opts}');")
+                 f"idcol=id,dist=L2{opts}', ts TIMESTAMP NOT NULL DEFAULT "
+                 "CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP);")
 
     def insert(self, n, check=True):
         ids = list(range(self.next_id, self.next_id + n))
         self.next_id += n
         vals = ", ".join(f"({i}, myvector_construct('{vec_text(i, 0)}'))" for i in ids)
-        self.node.sql(f"INSERT INTO {self.name} VALUES {vals};", check=check)
+        self.node.sql(f"INSERT INTO {self.name} (id, v) VALUES {vals};", check=check)
         for i in ids:
             self.version[i] = 0
 
@@ -366,7 +367,9 @@ def main():
         # ---- R1: build, load on the replica ----
         a = Table(P, "t_a", ",online=Y,storage=innodb")
         a.insert(ROWS)
-        b = Table(P, "t_b", ",storage=innodb")  # not online: built, never checkpointed
+        # Not online: built, never checkpointed. With a tracking column, so
+        # that a refresh gets as far as the index (R5).
+        b = Table(P, "t_b", ",track=ts,storage=innodb")
         b.insert(500)
         outa, outb = a.build(), b.build()
         ok, detail = same(a, "online index")
@@ -451,24 +454,19 @@ def main():
         def refused():
             outs = []
             for call in (f"CALL mysql.myvector_index_build('{a.idx}','id');",
-                         f"CALL mysql.myvector_index_refresh('{a.idx}','id');",
+                         f"CALL mysql.myvector_index_refresh('{b.idx}','id');",
                          f"CALL mysql.myvector_index_migrate('{a.idx}','file');",
                          f"CALL mysql.myvector_index_drop('{a.idx}');"):
                 rc, out, err = R.run(call)
                 outs.append((out + err).replace("\n", " ")[:150])
             return outs
 
-        def refresh_refused(o):
-            # An online index has no tracking column: the procedure refuses a
-            # refresh of one on any server, before the index is looked at.
-            return "follows" in o or "tracking timestamp column" in o
-
         outs = refused()
-        ok_a = (all("follows" in o for o in (outs[0], outs[3])) and refresh_refused(outs[1])
+        ok_a = (all("follows" in o for o in (outs[0], outs[1], outs[3]))
                 and "not available" in outs[2])
         R.sql("STOP REPLICA SQL_THREAD;", db=None)
         outs2 = refused()
-        ok_b = (all("follows" in o for o in (outs2[0], outs2[3])) and refresh_refused(outs2[1])
+        ok_b = (all("follows" in o for o in (outs2[0], outs2[1], outs2[3]))
                 and "not available" in outs2[2])
         still = following(R, a)
         R.sql("START REPLICA SQL_THREAD;", db=None)
@@ -545,6 +543,8 @@ def main():
         R.sql("STOP REPLICA SQL_THREAD;", db=None)
         at = following(R, a)
         answers = probes(R, a)
+        chunks = R.sql("SELECT ckpt_chunks FROM myvector.index_meta WHERE index_name = "
+                       f"'{a.idx}';", db=None)[0][0]
         # What a replica would see if the header row's change were committed
         # before the chunk rows': a checkpoint that claims rows not here yet.
         R.sql("SET GLOBAL super_read_only = OFF;", db=None)
@@ -554,7 +554,8 @@ def main():
         ok, s = wait_status(R, a, "have arrived", timeout=30)
         unchanged = following(R, a) == at and probes(R, a) == answers
         R.sql("SET SESSION sql_log_bin = 0; UPDATE myvector.index_meta SET "
-              f"ckpt_seq = ckpt_seq - 1 WHERE index_name = '{a.idx}';", db=None)
+              f"ckpt_seq = ckpt_seq - 1, ckpt_chunks = {chunks} WHERE index_name = "
+              f"'{a.idx}';", db=None)
         R.sql("SET GLOBAL super_read_only = ON; START REPLICA SQL_THREAD;", db=None)
         before = meta(P, a)
         a.insert(100)
@@ -636,18 +637,24 @@ def main():
         # ---- soak ----
         if args.soak:
             stop = [False]
+            wrote = {"ok": 0, "failed": 0}
+            seq0 = meta(P, a)["seq"]
 
             def load():
+                # The primary is never restarted: its writes must succeed.
                 while not stop[0]:
-                    try:
-                        # Every node ever inserted counts towards the
-                        # index's size= limit, deleted or not: stay below it.
-                        if a.next_id < SIZE - 2000:
-                            a.insert(random.randint(5, 40), check=False)
-                        a.update(random.randint(5, 60), check=False)
-                        a.delete(random.randint(5, 40), check=False)
-                    except Exception:
-                        pass
+                    for op in (
+                            # Every node ever inserted counts towards the
+                            # index's size= limit, deleted or not: stay below.
+                            (lambda: a.insert(random.randint(5, 40))
+                             if a.next_id < SIZE - 2000 else None),
+                            lambda: a.update(random.randint(5, 60)),
+                            lambda: a.delete(random.randint(5, 40))):
+                        try:
+                            op()
+                            wrote["ok"] += 1
+                        except Exception:
+                            wrote["failed"] += 1
                     time.sleep(random.uniform(0.05, 0.5))
 
             th = threading.Thread(target=load, daemon=True)
@@ -675,8 +682,11 @@ def main():
             log = R.log()
             record("soak: the replica equals the primary after a write load with "
                    "restarts and a stopped applier",
-                   ok and replica_ok()[0] and "could not be applied" not in log,
-                   f"{args.soak} s, {events}; {detail}; "
+                   ok and replica_ok()[0] and "could not be applied" not in log
+                   and wrote["ok"] > 0 and wrote["failed"] == 0
+                   and meta(P, a)["seq"] > seq0,
+                   f"{args.soak} s, {events}; statements {wrote}; checkpoint {seq0} -> "
+                   f"{meta(P, a)['seq']}; {detail}; "
                    f"{log.count('applied checkpoint')} checkpoints applied in all; "
                    f"replication {replica_ok()[1]}")
 

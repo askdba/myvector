@@ -18,6 +18,7 @@
 #include <deque>
 #include <future>
 #include <mutex>
+#include <map>
 #include <set>
 #include <system_error>
 #include <thread>
@@ -970,6 +971,15 @@ public:
                  * a new header row that every server gets. */
                 if (g_replicated && m.format == kFormatStandalone)
                     return purge_local(s, id, e);
+                /* A logged drop: checked here as well, since a table dropped
+                 * under the index gets here without the procedure's check. */
+                if (g_replicated) {
+                    problem = server_problem(s, true);
+                    if (!problem.empty()) {
+                        *e = problem;
+                        return false;
+                    }
+                }
                 /* Standalone mode: this server is the writer of what it
                  * drops, whatever a copied datadir says. */
                 if (!g_replicated &&
@@ -1098,22 +1108,27 @@ public:
                               "can become visible here before all of its rows";
                     return true;
                 }
-                std::vector<std::pair<std::string, std::string>> filters;
-                for (const char* t : {"replication_applier_filters",
-                                      "replication_applier_global_filters"})
-                    if (!s.query(std::string("SELECT FILTER_NAME, FILTER_RULE FROM "
-                                             "performance_schema.") + t,
-                                 [&](const Row& r) {
-                                     filters.emplace_back(r.cols[0], r.cols[1]);
-                                     return true;
-                                 },
-                                 e))
-                        return false;
-                std::string f = filter_problem(filters);
-                if (!f.empty()) {
-                    problem = "a replication filter (" + f + ") keeps changes of the "
-                              "myvector schema from this server: the index rows would "
-                              "never arrive";
+                /* The filters each channel applies. The global ones are only
+                 * what a new channel starts with, and a channel's own rule of
+                 * a type replaces the global one, so they say nothing here.
+                 * Which channel brings the index rows is not known: every
+                 * one must let them through. */
+                std::map<std::string, std::vector<std::pair<std::string, std::string>>> filters;
+                if (!s.query("SELECT CHANNEL_NAME, FILTER_NAME, FILTER_RULE FROM "
+                             "performance_schema.replication_applier_filters",
+                             [&](const Row& r) {
+                                 filters[r.cols[0]].emplace_back(r.cols[1], r.cols[2]);
+                                 return true;
+                             },
+                             e))
+                    return false;
+                for (const auto& ch : filters) {
+                    std::string f = filter_problem(ch.second);
+                    if (f.empty())
+                        continue;
+                    problem = "a replication filter (" + f + ") of channel '" + ch.first +
+                              "' keeps changes of the myvector schema from this server: "
+                              "the index rows would never arrive";
                     return true;
                 }
                 std::string local;
@@ -1124,7 +1139,8 @@ public:
                     !local.empty() && local != "0")
                     *warning = local + " row(s) of myvector.index_meta are from standalone "
                                "mode. Drop those indexes on this server "
-                               "(MYVECTOR_INDEX_DROP) before the primary builds them, or "
+                               "(MYVECTOR_INDEX_DROP, with read_only and super_read_only "
+                               "off for the call) before the primary builds them, or "
                                "replication stops here on a duplicate key";
                 return true;
             },
