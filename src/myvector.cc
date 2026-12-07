@@ -6015,7 +6015,7 @@ std::string myvector_takeover_claim(unsigned long long* claimed, bool* replays_l
 /* MYVECTOR_INDEX_TAKEOVER, last step: see myvector.h. The binlog listener
  * has been started again and has loaded the online indexes as their writer;
  * the others, and any the listener does not serve, are loaded here. */
-void myvector_takeover_report(bool replays_logged, bool listening,
+void myvector_takeover_report(bool replays_logged, TakeoverListener listener,
                               std::vector<std::string>* lines) {
     lines->clear();
     IndexStore* st = myvector_index_store();
@@ -6058,6 +6058,16 @@ void myvector_takeover_report(bool replays_logged, bool listening,
             continue;
         }
         SharedLockGuard l(vi);
+        if (vi->usesGtids() && listener == TakeoverListener::kStarting) {
+            /* The listener thread is alive and has not reached this index or
+             * its stream yet (large indexes take longer than the wait): it
+             * loads the index itself. Loading it here as well, or calling it
+             * lost, would both be wrong. */
+            lines->push_back(row.name + ": not resumed yet: the binlog listener is still "
+                             "starting (loading the online indexes, or waiting for the "
+                             "server). See MYVECTOR_INDEX_STATUS and the error log");
+            continue;
+        }
         if (vi->isFollower())
             vi->loadIndex(myvector_index_dir, true);  // the row names this server now
         const std::string at = vi->storedAt();
@@ -6066,7 +6076,7 @@ void myvector_takeover_report(bool replays_logged, bool listening,
             lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: " +
                              (why.empty() ? std::string("it could not be loaded") : why) +
                              (vi->usesGtids() ? rebuild_hint : ""));
-        } else if (vi->usesGtids() && !listening) {
+        } else if (vi->usesGtids() && listener != TakeoverListener::kStreaming) {
             /* Loaded, but nothing brings it up to date. */
             lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: online index updates "
                              "are off on this server (see the error log, and "

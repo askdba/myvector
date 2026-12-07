@@ -26,9 +26,11 @@ public:
     // a component start does: the online indexes are loaded anew and the binlog
     // stream's start is chosen from what they hold (MYVECTOR_INDEX_TAKEOVER,
     // RFC-005 4.10). A saved stream position that belongs to another server
-    // (this one is a copy of it) is dropped, and *copied says so. Returns
-    // whether the listener is streaming afterwards.
-    virtual bool restart_binlog_monitoring(bool* copied) = 0;
+    // (this one is a copy of it) is dropped, and *copied says so. Waits up to
+    // a minute for the new listener to reach its stream and returns what it
+    // was doing then: 0 streaming, 1 still starting (loading large indexes, or
+    // waiting for the server), 2 not running.
+    virtual int restart_binlog_monitoring(bool* copied) = 0;
 
 protected:
     // Destructor is protected to ensure proper memory management through factory methods

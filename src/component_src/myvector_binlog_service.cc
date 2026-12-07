@@ -2333,11 +2333,11 @@ public:
 
     int start_binlog_monitoring() override {
         std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
-        adopt_foreign_state_ = false;
+        adopt_foreign_state_.store(false);
         return start_locked();
     }
 
-    bool restart_binlog_monitoring(bool* copied) override {
+    int restart_binlog_monitoring(bool* copied) override {
         std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
         stop_locked();  // joins the threads: nothing below races with them
         {
@@ -2362,7 +2362,7 @@ public:
          * position, and its listener does not start (preflight). The caller
          * has just made this server the writer: the position is dropped, and
          * the start is chosen from what the indexes hold. */
-        adopt_foreign_state_ = true;
+        adopt_foreign_state_.store(true);
         adopted_foreign_state_.store(false);
         start_locked();
         /* Until the new thread has loaded the online indexes and chosen its
@@ -2382,7 +2382,12 @@ public:
         }
         if (copied)
             *copied = adopted_foreign_state_.load();
-        return streaming;
+        if (streaming)
+            return 0;
+        /* Not there after a minute is not the same as not running: a thread
+         * that is still loading indexes will get there, and its indexes must
+         * not be reported as lost. */
+        return binlog_thread_ && !listener_exited_.load() ? 1 : 2;
     }
 
     int start_locked() {
@@ -2551,7 +2556,7 @@ private:
     /// preflight knows them (saved state, or the server's current position)
     bool start_gtids_valid_ = false;
     /// set by restart_binlog_monitoring(), read by the listener thread it starts
-    bool adopt_foreign_state_ = false;
+    std::atomic<bool> adopt_foreign_state_{false};
     std::atomic<bool> adopted_foreign_state_{false};
     /// the listener thread has ended (by itself or asked to)
     std::atomic<bool> listener_exited_{false};
@@ -2892,7 +2897,7 @@ private:
 
         BinlogState state;
         bool has_state = load_binlog_state(&state);
-        if (has_state && state.server_uuid != server_uuid_ && adopt_foreign_state_) {
+        if (has_state && state.server_uuid != server_uuid_ && adopt_foreign_state_.load()) {
             /* MYVECTOR_INDEX_TAKEOVER on a copy of another server. Removed,
              * not kept until the next save: a restart before that would find
              * it again and leave the listener off. */
