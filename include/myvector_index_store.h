@@ -213,6 +213,16 @@ public:
      * "". False if that could not be found out (*err). */
     virtual bool followerProblem(std::string* problem, std::string* warning,
                                  std::string* err) = 0;
+
+    /* MYVECTOR_INDEX_TAKEOVER (4.10): make this server the writer of every
+     * index stored in replicated mode, with one logged statement. *problem:
+     * why it was refused (not in replicated mode, a read-only server, a
+     * replication channel still configured), or "". *claimed: the rows that
+     * named another server. *replays_logged: log_replica_updates is on, so
+     * what replication brought is in this server's binary logs. False if it
+     * could not be done (*err). */
+    virtual bool takeover(std::string* problem, unsigned long long* claimed,
+                          bool* replays_logged, std::string* err) = 0;
 };
 
 /* The store, or nullptr (plugin build, or the component isn't initialized). */

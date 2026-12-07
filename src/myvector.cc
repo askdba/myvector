@@ -777,6 +777,17 @@ public:
 
     std::string storageProblem() override;
     std::string writeProblem(const char* action) override;
+    bool isFollower() override { return m_follower; }
+    std::string storedAt() override {
+        /* A writer's checkpoint thread sets the position without this lock:
+         * a checkpoint being written ends first. */
+        std::unique_lock<std::shared_mutex> g(m_graphLock);
+        finishCheckpointLocked();
+        if (!graphUsable() || !m_innodb || !m_storedOnce)
+            return "";
+        return "generation " + std::to_string(m_storePos.generation) + ", checkpoint " +
+               std::to_string(m_storePos.ckpt_seq);
+    }
     void followStored(const IndexStore::Followed& row, const std::string& path,
                       int wait_timeout_sec) override;
     std::string storageError() override {
@@ -939,6 +950,10 @@ private:
     /* Writer: a transaction that changed something other than the stored
      * indexes was read since the last checkpoint taken (checkpointGtids()). */
     std::atomic<bool> m_userChangePending{true};
+    /* Follower: the graph is not a checkpoint of its writer (it was this
+     * server's own until the role changed), so the next thing to do is a
+     * load of the whole index, never an apply. Under m_graphLock. */
+    bool m_followWhole{false};
     std::string m_writerUuid;
     unsigned long long m_graphEpoch{0};
     /// the follower thread's own state; m_followMutex for what getStatus() reads
@@ -2024,6 +2039,7 @@ bool HNSWMemoryIndex::installFromStore(StoreRead* r, bool requireSaved) {
         m_storeCleanup = true;  // an earlier process may have died mid-checkpoint
         m_needFullSave = false;
         m_follower = pos.follower;
+        m_followWhole = false;
         m_writerUuid = pos.writer_uuid;
         m_graphEpoch++;
         {
@@ -2109,10 +2125,15 @@ bool HNSWMemoryIndex::followReload(unsigned long long epoch) {
      * the graph being served is still what it was. Only a graph a checkpoint
      * was half applied to has nothing to keep. */
     if (r.status != IndexStore::LoadStatus::Ok && graphUsable()) {
+        /* A graph this server wrote until a moment ago (m_followWhole) is
+         * kept as well: it holds the changes of this server's own table, and
+         * unloading it would turn a read that failed into no index at all. */
         std::string why =
             (r.err.empty() ? std::string("its stored index could not be loaded") : r.err) +
-            "; still serving checkpoint " + std::to_string(m_storePos.ckpt_seq) +
-            " of generation " + std::to_string(m_storePos.generation);
+            (m_followWhole
+                 ? std::string("; still serving the graph this server had as its writer")
+                 : "; still serving checkpoint " + std::to_string(m_storePos.ckpt_seq) +
+                       " of generation " + std::to_string(m_storePos.generation));
         r.discard();
         g.unlock();
         followProblem(why);
@@ -2144,36 +2165,78 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
     using RS = IndexStore::RowState;
     using DS = IndexStore::DeltaStatus;
     const auto now = std::chrono::steady_clock::now();
-    enum { kNothing, kUnload, kFirstLoad, kReload, kDelta } todo = kNothing;
+    enum { kNothing, kUnload, kFirstLoad, kReload, kDelta, kDemote } todo = kNothing;
     IndexStore::Position from;
     unsigned long long epoch = 0;
+    bool renamed = false;
     {
         std::shared_lock<std::shared_mutex> g(m_graphLock);
         epoch = m_graphEpoch;
         from = m_storePos;
         const bool following = graphUsable() && m_innodb && m_follower;
-        if (graphUsable() && m_innodb && m_storedOnce && !m_follower) {
-            /* This server stored the graph it has, and another one writes the
-             * rows now: a change of role, which needs a restart for now. */
-            g.unlock();
-            followProblem("its writer changed to " + row.writer_uuid +
-                          " while this server had it loaded as the writer; restart "
-                          "the server to follow it");
-            return;
-        }
-        if (row.state == RS::Dropped)
+        /* This server stored the graph it has, and another one writes the
+         * rows now (it took over, 4.10): from writer to follower. */
+        const bool was_writer = graphUsable() && m_innodb && m_storedOnce && !m_follower;
+        if (was_writer && row.format == 2 &&
+            (row.state == RS::Active || row.state == RS::Dropped))
+            todo = kDemote;
+        else if (was_writer)
+            todo = kNothing;
+        else if (row.state == RS::Dropped)
             todo = following ? kUnload : kNothing;
         else if (row.state != RS::Active || row.format != 2)
             todo = kNothing;  // nothing a follower can use
         else if (!following)
             todo = kFirstLoad;
-        else if (row.generation != from.generation || row.ckpt_seq < from.ckpt_seq)
+        else if (m_followWhole || row.generation != from.generation ||
+                 row.ckpt_seq < from.ckpt_seq)
             todo = kReload;
         else if (row.ckpt_seq > from.ckpt_seq)
             todo = kDelta;
+        renamed = following && row.format == 2 && row.state == RS::Active &&
+                  row.writer_uuid != m_writerUuid;
+    }
+    if (renamed) {
+        /* Another server took the index over from the one this server
+         * followed. The graph is the same; who writes it is not. */
+        std::unique_lock<std::shared_mutex> g(m_graphLock);
+        if (m_graphEpoch == epoch && m_follower) {
+            MYVEC_LOG_INFO("Index %s: %s writes it now (it was %s); this server follows on.",
+                           m_name.c_str(), row.writer_uuid.c_str(), m_writerUuid.c_str());
+            m_writerUuid = row.writer_uuid;
+        }
     }
     if (todo == kNothing)
         return;
+    if (todo == kDemote) {
+        /* What was applied here since the last checkpoint is given up: the
+         * new writer's graph is the index now. A checkpoint being written
+         * ends first (it fails at the writer check, or was published before
+         * the role changed and is part of what the new writer has). */
+        std::unique_lock<std::shared_mutex> g(m_graphLock);
+        if (m_graphEpoch != epoch)
+            return;
+        finishCheckpointLocked();
+        m_follower = true;
+        m_writerUuid = row.writer_uuid;
+        {
+            std::lock_guard<std::mutex> l(m_gtidMutex);
+            m_baseKnown = false;  // the binlog workers skip it from here on
+        }
+        m_isDirty = false;
+        m_followWhole = true;  // the graph holds changes no checkpoint has
+        m_graphEpoch++;
+        epoch = m_graphEpoch;
+        g.unlock();
+        MYVEC_LOG_INFO("Index %s: %s writes it now; this server follows, and gives up "
+                       "what it applied since its last checkpoint.",
+                       m_name.c_str(), row.writer_uuid.c_str());
+        if (row.state == RS::Dropped)
+            todo = kUnload;
+        else
+            todo = kReload;
+        m_followRetryAt = std::chrono::steady_clock::time_point();
+    }
     if (todo == kUnload) {
         std::unique_lock<std::shared_mutex> g(m_graphLock);
         if (m_graphEpoch != epoch)
@@ -5930,6 +5993,93 @@ void myvector_checkpoint_index_gtids(const string& vecid, const MyVectorGtidSet&
 }
 
 void myvector_finish_checkpoints() { g_indexes.finishCheckpoints(); }
+
+/* MYVECTOR_INDEX_TAKEOVER, first step: see myvector.h. */
+std::string myvector_takeover_claim(unsigned long long* claimed, bool* replays_logged) {
+    *claimed = 0;
+    *replays_logged = false;
+    IndexStore* st = myvector_index_store();
+    if (st == nullptr)
+        return "storage=innodb needs the MyVector component";
+    std::string problem, err;
+    if (!st->takeover(&problem, claimed, replays_logged, &err))
+        return "the index rows could not be taken over: " + err;
+    if (problem.empty())
+        MYVEC_LOG_INFO("MyVector: MYVECTOR_INDEX_TAKEOVER: this server is now the writer "
+                       "of every index stored in replicated mode (%llu row(s) named "
+                       "another server).",
+                       *claimed);
+    return problem;
+}
+
+/* MYVECTOR_INDEX_TAKEOVER, last step: see myvector.h. The binlog listener
+ * has been started again and has loaded the online indexes as their writer;
+ * the others, and any the listener does not serve, are loaded here. */
+void myvector_takeover_report(bool replays_logged, bool listening,
+                              std::vector<std::string>* lines) {
+    lines->clear();
+    IndexStore* st = myvector_index_store();
+    if (st == nullptr)
+        return;
+    std::vector<IndexStore::Followed> rows;
+    std::string err;
+    if (!st->followState(&rows, &err)) {
+        lines->push_back("the indexes could not be listed (" + err +
+                         "); see MYVECTOR_INDEX_STATUS for each");
+        return;
+    }
+    const char* rebuild_hint =
+        replays_logged ? ""
+                       : " (log_replica_updates is OFF here: what replication brought is "
+                         "not in this server's binary logs)";
+    for (const IndexStore::Followed& row : rows) {
+        if (row.format != 2 || row.state == IndexStore::RowState::Dropped)
+            continue;
+        if (row.state != IndexStore::RowState::Active) {
+            lines->push_back(row.name + ": a migration is under way; left as it is");
+            continue;
+        }
+        if (!g_indexes.has(row.name)) {
+            /* Never opened on this server: as MYVECTOR_INDEX_LOAD does. */
+            std::vector<char> vecid(row.name.begin(), row.name.end());
+            vecid.push_back('\0');
+            char empty[8] = "", action[8] = "load";
+            char result[MYVECTOR_BUFF_SIZE] = "";
+            myvector_open_index_impl(vecid.data(), empty, empty, action, empty, result, true);
+            if (result[0] != '\0') {
+                lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: " + result +
+                                 rebuild_hint);
+                continue;
+            }
+        }
+        AbstractVectorIndex* vi = g_indexes.has(row.name) ? g_indexes.get(row.name) : nullptr;
+        if (!vi) {
+            lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: it is not open here");
+            continue;
+        }
+        SharedLockGuard l(vi);
+        if (vi->isFollower())
+            vi->loadIndex(myvector_index_dir, true);  // the row names this server now
+        const std::string at = vi->storedAt();
+        if (vi->isFollower() || at.empty()) {
+            std::string why = vi->storageError();
+            lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: " +
+                             (why.empty() ? std::string("it could not be loaded") : why) +
+                             (vi->usesGtids() ? rebuild_hint : ""));
+        } else if (vi->usesGtids() && !listening) {
+            /* Loaded, but nothing brings it up to date. */
+            lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: online index updates "
+                             "are off on this server (see the error log, and "
+                             "MYVECTOR_BINLOG_STATUS)");
+        } else if (vi->usesGtids()) {
+            lines->push_back(row.name + ": resumed from " + at);
+        } else {
+            lines->push_back(row.name + ": writer, not online (" + at + ")");
+        }
+    }
+    if (lines->empty())
+        lines->push_back("no index is stored in replicated mode");
+}
 
 /* myvector_follow_stored_indexes - one poll of a server in replicated mode
  * (RFC-005 4.10): load, bring up to date or unload every index another server

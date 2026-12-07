@@ -185,6 +185,8 @@ DROP PROCEDURE IF EXISTS MYVECTOR_ANN_FILTERED;
 
 DROP PROCEDURE IF EXISTS MYVECTOR_BINLOG_STOP;
 
+DROP PROCEDURE IF EXISTS MYVECTOR_INDEX_TAKEOVER;
+
 DROP PROCEDURE IF EXISTS MYVECTOR_UNINSTALL_CHECK;
 
 DROP PROCEDURE IF EXISTS MYVECTOR_PREPARE_UNINSTALL;
@@ -641,6 +643,35 @@ BEGIN
 		SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = msg;
 	END IF;
 	SELECT 'SUCCESS: binlog listener stopped' AS Status;
+END
+//
+
+
+-- MYVECTOR_INDEX_TAKEOVER() - replicated mode (myvector_index_replication = ON):
+-- make this server the writer of every storage=innodb index. Run it on the new
+-- primary after a failover (after STOP REPLICA; RESET REPLICA ALL; and with
+-- read_only off), or on a server restored or cloned from the primary. STOP THE OLD
+-- PRIMARY OR MAKE IT READ-ONLY FIRST: two servers that both write the index rows
+-- cannot be told apart from inside the database. Lists every index: resumed from
+-- its last checkpoint, or in need of MYVECTOR_INDEX_BUILD. Needs
+-- REPLICATION_SLAVE_ADMIN.
+--
+-- SQL SECURITY INVOKER: the privilege check is of the caller, not of the
+-- account that installed MyVector.
+CREATE PROCEDURE MYVECTOR_INDEX_TAKEOVER()
+SQL SECURITY INVOKER
+BEGIN
+	DECLARE res LONGTEXT;
+	DECLARE msg VARCHAR(128);
+	SET res = CONVERT(myvector_index_takeover() USING utf8mb4);
+	IF res IS NULL OR NOT JSON_VALID(res) THEN
+		SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'MYVECTOR_INDEX_TAKEOVER: no result (see the server log)';
+	END IF;
+	IF JSON_LENGTH(res) = 1 AND JSON_UNQUOTE(JSON_EXTRACT(res, '$[0]')) LIKE 'ERROR: %' THEN
+		SET msg = LEFT(CONCAT('MYVECTOR_INDEX_TAKEOVER: ', SUBSTRING(JSON_UNQUOTE(JSON_EXTRACT(res, '$[0]')), 8)), 128);
+		SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = msg;
+	END IF;
+	SELECT t.line AS Status FROM JSON_TABLE(res, '$[*]' COLUMNS (line TEXT PATH '$')) AS t;
 END
 //
 

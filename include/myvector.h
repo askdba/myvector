@@ -187,6 +187,10 @@ public:
      * as it is now: load the index, apply the checkpoints published since the
      * one in memory, or unload it. */
     virtual std::string writeProblem(const char* /* action */) { return ""; }
+    /* Replicated mode: another server writes this index's rows. */
+    virtual bool isFollower() { return false; }
+    /* "generation G, checkpoint S" of the stored index in memory, or "". */
+    virtual std::string storedAt() { return ""; }
     virtual void followStored(const IndexStore::Followed& /* row */,
                               const std::string& /* path */,
                               int /* wait_timeout_sec */) {}
@@ -529,6 +533,16 @@ void myvector_finish_checkpoints();
  * wait_timeout_sec: myvector_follower_wait_timeout. */
 constexpr int kDefaultFollowerWaitTimeoutSec = 60;
 void myvector_follow_stored_indexes(int wait_timeout_sec);
+
+/* MYVECTOR_INDEX_TAKEOVER (RFC-005 4.10), in the two steps the component runs
+ * around a restart of its binlog listener.
+ * claim: make this server the writer of every index stored in replicated
+ * mode. Returns why it was refused, or "".
+ * report: load as writer what the listener's start did not, and say for
+ * each index whether it resumed (one line each). */
+std::string myvector_takeover_claim(unsigned long long* claimed, bool* replays_logged);
+void myvector_takeover_report(bool replays_logged, bool listening,
+                              std::vector<std::string>* lines);
 
 /* RFC-005 4.11: true if an online index waits to change backend; the listener
  * then calls myvector_serve_migrations() at its next safe point. */

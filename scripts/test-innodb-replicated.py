@@ -36,6 +36,10 @@ it has the primary's graph, not one of its own.
       to the bytes of the rows it wrote.
   R10. A replica left at OFF refuses the primary's index, changes nothing, and
       replication keeps running.
+  R11. A server at OFF does not build over a row that replicated mode dropped.
+Also: a build that would move a replica's file-backed index to InnoDB (R6),
+filters whose names only look like the schema's (R7), and a reload that fails
+(R8).
 Plugin build: nothing to test (storage=innodb needs the component).
 
 Usage:
@@ -494,6 +498,36 @@ def main():
         rc, out, err = R.run(f"CALL mysql.myvector_index_build('{c.idx}','id');")
         record("R6 an index is not built on a replica",
                "is a replica" in (out + err) and meta(R, c) is None, (out + err)[:200])
+        # An index this replica keeps in a file of its own, whose column then
+        # asks for InnoDB: building it here would create the rows, so it is
+        # refused before anything changes, and the file-backed index stays.
+        f = Table(P, "t_f", "")
+        f.insert(300)
+        f.build()
+        wait_replica_caught_up()
+        rc, out, err = R.run(f"CALL mysql.myvector_index_build('{f.idx}','id');")
+        answers = probes(R, f)
+        P.sql(f"ALTER TABLE {f.name} MODIFY v VARBINARY({DIM * 4 + 64}) NULL COMMENT "
+              f"'MYVECTOR COLUMN type=hnsw,dim={DIM},size={SIZE},idcol=id,dist=L2,"
+              "storage=innodb';")
+        wait_replica_caught_up()
+        rc2, out2, err2 = R.run(f"CALL mysql.myvector_index_build('{f.idx}','id');")
+        same_graph = probes(R, f) == answers
+        # The file too, not only the graph in memory: with the column a
+        # file-backed one again, the index loads from it.
+        P.sql(f"ALTER TABLE {f.name} MODIFY v VARBINARY({DIM * 4 + 64}) NULL COMMENT "
+              f"'MYVECTOR COLUMN type=hnsw,dim={DIM},size={SIZE},idcol=id,dist=L2';")
+        wait_replica_caught_up()
+        rc3, out3, err3 = R.run(f"CALL mysql.myvector_index_load('{f.idx}');")
+        from_file = probes(R, f) == answers
+        record("R6 a build that would move a replica's file-backed index to InnoDB is "
+               "refused, and the index stays",
+               "SUCCESS" in out and "is a replica" in (out2 + err2) and meta(R, f) is None
+               and same_graph and not answers[0].startswith("error") and from_file
+               and "ERROR" not in (out3 + err3) and replica_ok()[0],
+               f"in its file: {out[:40]}; then: {(out2 + err2)[:200]}; row on the replica: "
+               f"{meta(R, f)}; same answers: {same_graph}; loaded from its file again "
+               f"({(out3 + err3)[:60]}): {from_file}")
         R.sql("SET GLOBAL super_read_only = ON;", db=None)
 
         # ---- R7: the requirements ----
@@ -550,6 +584,32 @@ def main():
         record("R7 a replication filter on myvector.*: the replica says so",
                ok and ok2, f"{filters}; {re.findall(r'Not following : .*', s)}")
 
+        # Names that only look like the schema's: another case (the server
+        # compares names exactly, lower_case_table_names = 0) and a rewrite
+        # rule for a database whose name contains it.
+        lctn = R.sql("SELECT @@lower_case_table_names;", db=None)[0][0]
+        R.sql("STOP REPLICA SQL_THREAD; CHANGE REPLICATION FILTER "
+              "REPLICATE_WILD_IGNORE_TABLE = ('MyVector.%'), "
+              "REPLICATE_REWRITE_DB = ((archive_myvector, archive_other)); "
+              "START REPLICA SQL_THREAD;", db=None)
+        filters = R.sql("SELECT FILTER_NAME, FILTER_RULE FROM "
+                        "performance_schema.replication_applier_filters;", db=None)
+        time.sleep(35)  # the requirements are asked again every half minute
+        s = R.status(a.idx)
+        before = meta(P, a)
+        a.insert(100)
+        wait_checkpoint(a, before)
+        wait_settled(a)
+        ok, detail = same(a, "under those filters")
+        R.sql("STOP REPLICA SQL_THREAD; CHANGE REPLICATION FILTER "
+              "REPLICATE_WILD_IGNORE_TABLE = (), REPLICATE_REWRITE_DB = (); "
+              "START REPLICA SQL_THREAD;", db=None)
+        record("R7 a filter on MyVector.* and a rewrite of archive_myvector are not "
+               "filters on the schema",
+               lctn == "0" and "Not following" not in s and ok and len(filters) >= 2,
+               f"lower_case_table_names {lctn}; {filters}; "
+               f"{re.findall(r'Not following : .*', s)}; {detail}")
+
         # ---- R8: a checkpoint whose rows have not all arrived ----
         wait_settled(a)
         ok0, _ = same(a, "before")
@@ -586,6 +646,35 @@ def main():
         record("R8 an incomplete checkpoint is not loaded, and is reported after the "
                "timeout",
                ok0 and ok and unchanged and ok2,
+               f"{re.findall(r'Not following : .*', s)}; still at {at} with the same "
+               f"answers: {unchanged}; {detail}")
+
+        # A generation whose rows are not here (as far as this replica can
+        # tell, a rebuild whose rows never arrive): the reload fails, and the
+        # graph being served stays.
+        wait_settled(a)
+        ok0, _ = same(a, "before")
+        R.sql("STOP REPLICA SQL_THREAD;", db=None)
+        at = following(R, a)
+        answers = probes(R, a)
+        R.sql("SET GLOBAL super_read_only = OFF;", db=None)
+        R.sql("SET SESSION sql_log_bin = 0; UPDATE myvector.index_meta SET "
+              f"generation = generation + 1 WHERE index_name = '{a.idx}';", db=None)
+        # The reload's own report, not any reason for not following.
+        failed, s = wait_status(R, a, f"still serving checkpoint {at[1]} of generation "
+                                      f"{at[0]}", timeout=60)
+        unchanged = failed and following(R, a) == at and probes(R, a) == answers
+        R.sql("SET SESSION sql_log_bin = 0; UPDATE myvector.index_meta SET "
+              f"generation = generation - 1 WHERE index_name = '{a.idx}';", db=None)
+        R.sql("SET GLOBAL super_read_only = ON; START REPLICA SQL_THREAD;", db=None)
+        before = meta(P, a)
+        a.insert(100)
+        wait_checkpoint(a, before)
+        wait_settled(a)
+        ok2, detail = same(a, "afterwards")
+        ok3, _ = wait_status(R, a, "Not following", present=False)
+        record("R8 a reload that fails leaves the graph being served, and says why",
+               ok0 and unchanged and "Not following" in s and ok2 and ok3,
                f"{re.findall(r'Not following : .*', s)}; still at {at} with the same "
                f"answers: {unchanged}; {detail}")
 
@@ -732,6 +821,20 @@ def main():
                and row_after["seq"] == meta(P, a)["seq"] and row_before["format"] == 2,
                f"load: {(out + err)[:150]}; build: {(out2 + err2)[:150]}; own events "
                f"{events}; replication {replica_ok()[1]}")
+
+        # ---- R11: a dropped index of replicated mode, on a standalone server ----
+        P.run(f"CALL mysql.myvector_index_drop('{a.idx}');")
+        wait_replica_caught_up()
+        tomb = meta(R, a)
+        rc, out, err = R.run(f"CALL mysql.myvector_index_build('{a.idx}','id');")
+        after = meta(R, a)
+        record("R11 a server at OFF does not build over a row that replicated mode "
+               "dropped",
+               tomb and tomb["state"] == "dropped" and tomb["format"] == 2
+               and "replicated mode" in (out + err) and after == tomb
+               and own_myvector_events(R, 2) == 0 and replica_ok()[0],
+               f"row {tomb['state']}, format {tomb['format']}; build: {(out + err)[:200]}; "
+               f"row unchanged: {after == tomb}; replication {replica_ok()[1]}")
 
         for n, who in ((P, "primary"), (R, "replica")):
             log = n.log()
