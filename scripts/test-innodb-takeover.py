@@ -460,7 +460,7 @@ def main():
         record("T5 A follows the rebuilt index", ok, detail)
 
         # ---- T6: a copy of the primary ----
-        on.batch(40, 20, 10)
+        ids0 = on.batch(40, 20, 10)
         m_before = wait_settled(B, on)
         idle.sh(["docker", "stop", B.name])
         idle.sh(["docker", "run", "--rm", "--volumes-from", B.name, "--entrypoint", "rm",
@@ -476,9 +476,11 @@ def main():
                and "this server follows " + buuid in out,
                f"new server_uuid: {cuuid != buuid}; online index: {r_on}; build: {out[:160]}")
         lines, err = takeover(B)
+        ok0, detail0 = index_matches_table(B, on, ids0)  # what it had when copied
         ids = on.batch(40, 20, 10)
         m = wait_settled(B, on)
         ok, detail = index_matches_table(B, on, ids)
+        ok, detail = ok and ok0, f"{detail0} | {detail}"
         out = off.build()
         record("T6 after the takeover the copy writes them",
                "resumed from" in line_for(lines, on) and ok and m["writer"] == cuuid
