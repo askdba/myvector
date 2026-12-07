@@ -27,6 +27,9 @@ against an exact search.
       that is gone and builds are refused; after the takeover it writes them.
   T7. A restart after the takeover: the indexes load as the writer's.
   T8. With the setting OFF the call is refused.
+  T9. A listener that has not reached its stream when the takeover stops
+      waiting (as with large indexes): the online index is reported as not
+      resumed yet, not as one to rebuild; it resumes once the listener starts.
 Plugin build: nothing to test (storage=innodb needs the component).
 
 Usage:
@@ -511,6 +514,36 @@ def main():
                ok0 and ok and ok2 and ok3 and m2["seq"] > m["seq"],
                f"roles {role(B, on)}, {role(B, off)}; checkpoint {m['seq']} -> {m2['seq']}; "
                f"{detail} | {detail2} | the other index: {detail3}")
+
+        # ---- T9: a listener that is not at its stream when the wait ends ----
+        # (as with online indexes too large to load within the wait). Made
+        # here with a port the listener cannot connect to: it keeps trying.
+        B.set_config(myvector_port=1)
+        t0 = time.monotonic()
+        lines, err = takeover(B)
+        waited = time.monotonic() - t0
+        l_on, l_off = line_for(lines, on), line_for(lines, off)
+        ids = on.batch(30, 15, 10)  # nothing reads the binlog meanwhile
+        # (MYVECTOR_INDEX_STATUS uses the same connection settings, so it is
+        # of no use here; searches do not.)
+        answered = ann(B, on, probe_vectors()) is not None
+        record("T9 a listener still starting is not reported as an index to rebuild",
+               "not resumed yet" in l_on and "needs MYVECTOR_INDEX_BUILD" not in l_on
+               and "writer, not online" in l_off and not err and answered,
+               f"after {waited:.0f} s: {l_on!r}; {l_off!r} {err[:150]}; searches answered: "
+               f"{answered}")
+        B.set_config(myvector_port=3306)
+        before = meta(B, on)
+        lines, err = takeover(B)
+        m3 = wait_settled(B, on)
+        ok, detail = index_matches_table(B, on, ids)
+        ok2, detail2 = follows(B, A, on)
+        record("T9 once the listener starts, the index resumes with what was written "
+               "meanwhile",
+               "resumed from" in line_for(lines, on) and ok and ok2
+               and m3["seq"] > before["seq"],
+               f"{line_for(lines, on)!r} {err[:150]}; checkpoint {before['seq']} -> "
+               f"{m3['seq']}; {detail} | {detail2}")
 
         # ---- soak: failovers back and forth under a write load ----
         if args.soak:

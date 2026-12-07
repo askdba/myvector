@@ -6015,7 +6015,7 @@ std::string myvector_takeover_claim(unsigned long long* claimed, bool* replays_l
 /* MYVECTOR_INDEX_TAKEOVER, last step: see myvector.h. The binlog listener
  * has been started again and has loaded the online indexes as their writer;
  * the others, and any the listener does not serve, are loaded here. */
-void myvector_takeover_report(bool replays_logged, bool listening,
+void myvector_takeover_report(bool replays_logged, TakeoverListener listener,
                               std::vector<std::string>* lines) {
     lines->clear();
     IndexStore* st = myvector_index_store();
@@ -6047,9 +6047,24 @@ void myvector_takeover_report(bool replays_logged, bool listening,
             char result[MYVECTOR_BUFF_SIZE] = "";
             myvector_open_index_impl(vecid.data(), empty, empty, action, empty, result, true);
             if (result[0] != '\0') {
-                lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: " + result +
-                                 rebuild_hint);
-                continue;
+                /* An online index the starting listener has not reached is
+                 * refused here ("load the index again in a moment") and is
+                 * the listener's to load: reported below as not resumed yet. */
+                /* Only that refusal: any other error (options the store
+                 * rejects, say) is one the listener would get as well. */
+                bool listeners = false;
+                if (listener == TakeoverListener::kStarting &&
+                    strstr(result, "again in a moment") != nullptr &&
+                    g_indexes.has(row.name)) {
+                    AbstractVectorIndex* opened = g_indexes.get(row.name);
+                    SharedLockGuard lo(opened);
+                    listeners = opened && opened->usesGtids();
+                }
+                if (!listeners) {
+                    lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: " + result +
+                                     rebuild_hint);
+                    continue;
+                }
             }
         }
         AbstractVectorIndex* vi = g_indexes.has(row.name) ? g_indexes.get(row.name) : nullptr;
@@ -6058,6 +6073,23 @@ void myvector_takeover_report(bool replays_logged, bool listening,
             continue;
         }
         SharedLockGuard l(vi);
+        if (vi->usesGtids() && listener == TakeoverListener::kStarting) {
+            /* The listener thread is alive and has not reached this index or
+             * its stream yet (large indexes take longer than the wait): it
+             * loads the index itself. Loading it here as well, or calling it
+             * lost, would both be wrong. */
+            /* A load that already failed is said too: the listener may have
+             * been at this index and gone on, and waiting does not mend it. */
+            std::string failed = vi->storageError();
+            if (failed.find("again in a moment") != std::string::npos)
+                failed.clear();  // the refusal of the open above, not a failure
+            lines->push_back(row.name + ": not resumed yet: the binlog listener is still "
+                             "starting (loading the online indexes, or waiting for the "
+                             "server). See MYVECTOR_INDEX_STATUS and the error log" +
+                             (failed.empty() ? std::string()
+                                             : ". Its last load failed: " + failed));
+            continue;
+        }
         if (vi->isFollower())
             vi->loadIndex(myvector_index_dir, true);  // the row names this server now
         const std::string at = vi->storedAt();
@@ -6066,7 +6098,7 @@ void myvector_takeover_report(bool replays_logged, bool listening,
             lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: " +
                              (why.empty() ? std::string("it could not be loaded") : why) +
                              (vi->usesGtids() ? rebuild_hint : ""));
-        } else if (vi->usesGtids() && !listening) {
+        } else if (vi->usesGtids() && listener != TakeoverListener::kStreaming) {
             /* Loaded, but nothing brings it up to date. */
             lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: online index updates "
                              "are off on this server (see the error log, and "

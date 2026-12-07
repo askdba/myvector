@@ -541,7 +541,13 @@ void myvector_follow_stored_indexes(int wait_timeout_sec);
  * report: load as writer what the listener's start did not, and say for
  * each index whether it resumed (one line each). */
 std::string myvector_takeover_claim(unsigned long long* claimed, bool* replays_logged);
-void myvector_takeover_report(bool replays_logged, bool listening,
+/* What the binlog listener was doing when the wait for its restart ended. */
+enum class TakeoverListener {
+    kStreaming,  // the online indexes are loaded and the stream's start is chosen
+    kStarting,   // alive, not there yet: loading large indexes, or waiting for the server
+    kOff         // not running: not configured, or it gave up (see the error log)
+};
+void myvector_takeover_report(bool replays_logged, TakeoverListener listener,
                               std::vector<std::string>* lines);
 
 /* RFC-005 4.11: true if an online index waits to change backend; the listener

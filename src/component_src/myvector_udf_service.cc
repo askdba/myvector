@@ -922,8 +922,11 @@ char* myvector_index_takeover(UDF_INIT* initid,
         lines.push_back("ERROR: " + problem);
     } else {
         bool copied = false;
-        const bool listening = get_binlog_service().restart_binlog_monitoring(&copied);
-        myvector_takeover_report(replays_logged, listening, &lines);
+        const int state = get_binlog_service().restart_binlog_monitoring(&copied);
+        const TakeoverListener listener = state == 0   ? TakeoverListener::kStreaming
+                                          : state == 1 ? TakeoverListener::kStarting
+                                                       : TakeoverListener::kOff;
+        myvector_takeover_report(replays_logged, listener, &lines);
         if (copied)
             lines.push_back("This server was copied from another one: online indexes "
                             "stored in files (storage=file) must be built again here.");
