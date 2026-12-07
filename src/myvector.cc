@@ -6074,9 +6074,16 @@ void myvector_takeover_report(bool replays_logged, TakeoverListener listener,
              * its stream yet (large indexes take longer than the wait): it
              * loads the index itself. Loading it here as well, or calling it
              * lost, would both be wrong. */
+            /* A load that already failed is said too: the listener may have
+             * been at this index and gone on, and waiting does not mend it. */
+            std::string failed = vi->storageError();
+            if (failed.find("again in a moment") != std::string::npos)
+                failed.clear();  // the refusal of the open above, not a failure
             lines->push_back(row.name + ": not resumed yet: the binlog listener is still "
                              "starting (loading the online indexes, or waiting for the "
-                             "server). See MYVECTOR_INDEX_STATUS and the error log");
+                             "server). See MYVECTOR_INDEX_STATUS and the error log" +
+                             (failed.empty() ? std::string()
+                                             : ". Its last load failed: " + failed));
             continue;
         }
         if (vi->isFollower())
