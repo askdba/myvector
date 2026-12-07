@@ -6047,9 +6047,20 @@ void myvector_takeover_report(bool replays_logged, TakeoverListener listener,
             char result[MYVECTOR_BUFF_SIZE] = "";
             myvector_open_index_impl(vecid.data(), empty, empty, action, empty, result, true);
             if (result[0] != '\0') {
-                lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: " + result +
-                                 rebuild_hint);
-                continue;
+                /* An online index the starting listener has not reached is
+                 * refused here ("load the index again in a moment") and is
+                 * the listener's to load: reported below as not resumed yet. */
+                bool listeners = false;
+                if (listener == TakeoverListener::kStarting && g_indexes.has(row.name)) {
+                    AbstractVectorIndex* opened = g_indexes.get(row.name);
+                    SharedLockGuard lo(opened);
+                    listeners = opened && opened->usesGtids();
+                }
+                if (!listeners) {
+                    lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: " + result +
+                                     rebuild_hint);
+                    continue;
+                }
             }
         }
         AbstractVectorIndex* vi = g_indexes.has(row.name) ? g_indexes.get(row.name) : nullptr;
