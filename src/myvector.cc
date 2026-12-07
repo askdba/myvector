@@ -6050,8 +6050,12 @@ void myvector_takeover_report(bool replays_logged, TakeoverListener listener,
                 /* An online index the starting listener has not reached is
                  * refused here ("load the index again in a moment") and is
                  * the listener's to load: reported below as not resumed yet. */
+                /* Only that refusal: any other error (options the store
+                 * rejects, say) is one the listener would get as well. */
                 bool listeners = false;
-                if (listener == TakeoverListener::kStarting && g_indexes.has(row.name)) {
+                if (listener == TakeoverListener::kStarting &&
+                    strstr(result, "again in a moment") != nullptr &&
+                    g_indexes.has(row.name)) {
                     AbstractVectorIndex* opened = g_indexes.get(row.name);
                     SharedLockGuard lo(opened);
                     listeners = opened && opened->usesGtids();
