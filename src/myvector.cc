@@ -2084,6 +2084,15 @@ bool HNSWMemoryIndex::installFromStore(StoreRead* r, bool requireSaved) {
                   "changes can't be applied to it";
         }
     }
+    /* What was read is another server's copy, and a build of this index is
+     * adding rows to the graph here: it is not put in the build's place,
+     * whatever the row looked like when the load began. Both under the
+     * exclusive graph lock, as is the count. */
+    if (status == IndexStore::LoadStatus::Ok && pos.follower && m_buildsRunning > 0) {
+        refused = true;
+        err = "a build of this index is running on this server; its writer's copy is "
+              "loaded when the build has ended";
+    }
     if (refused) {
         /* Nothing is wrong with the stored rows or with the graph in memory
          * (which, if there is one, is newer than they are): keep both. */
