@@ -953,8 +953,9 @@ private:
      * what replication brings (followStored(), once a second) and applies no
      * row change of its own: its base set stays unknown, so the binlog
      * workers skip it. Set with the graph, under m_graphLock held exclusively.
-     * m_graphEpoch counts the graphs put in place or freed, so that work
-     * prepared without the lock is dropped if the graph changed meanwhile. */
+     * m_graphEpoch changes with every graph put in place or freed, so that
+     * work prepared without the lock is dropped if the graph changed
+     * meanwhile. */
     std::atomic<bool> m_follower{false};
     /* Writer: a transaction that changed something other than the stored
      * indexes was read since the last checkpoint taken (checkpointGtids()). */
@@ -964,7 +965,14 @@ private:
      * load of the whole index, never an apply. Under m_graphLock. */
     bool m_followWhole{false};
     std::string m_writerUuid;
-    unsigned long long m_graphEpoch{0};
+    unsigned long long m_graphEpoch{nextGraphEpoch()};
+    /* One counter for every index object: an epoch read from one object is
+     * never the epoch of the object that replaced it under the same name
+     * (a build with changed options does that). */
+    static unsigned long long nextGraphEpoch() {
+        static std::atomic<unsigned long long> next{0};
+        return ++next;
+    }
     /// the follower thread's own state; m_followMutex for what getStatus() reads
     std::mutex m_followMutex;
     std::string m_followError;
@@ -1207,7 +1215,7 @@ bool HNSWMemoryIndex::initGraph() {
     m_storePos = IndexStore::Position();
     m_needFullSave = false;
     m_follower = false;
-    m_graphEpoch++;
+    m_graphEpoch = nextGraphEpoch();
 
     return true;
 }
@@ -1640,7 +1648,7 @@ bool HNSWMemoryIndex::loadFromFiles(const string& path, bool requireSaved) {
     m_space = nullptr;
     m_fileGap = false;
     m_follower = false;
-    m_graphEpoch++;
+    m_graphEpoch = nextGraphEpoch();
 
     if (access_errno == ENOENT) {  // initGraph() allocates its own space
         MYVEC_LOG_INFO("No saved HNSW index for %s (%s); starting empty.",
@@ -1804,7 +1812,7 @@ void HNSWMemoryIndex::dropGraph(const string& path) {
     if (m_alg_hnsw)
         delete m_alg_hnsw;
     m_alg_hnsw = nullptr;
-    m_graphEpoch++;
+    m_graphEpoch = nextGraphEpoch();
 
     if (m_space)
         delete m_space;
@@ -2091,7 +2099,7 @@ bool HNSWMemoryIndex::installFromStore(StoreRead* r, bool requireSaved) {
         m_follower = pos.follower;
         m_followWhole = false;
         m_writerUuid = pos.writer_uuid;
-        m_graphEpoch++;
+        m_graphEpoch = nextGraphEpoch();
         {
             std::lock_guard<std::mutex> l(m_gtidMutex);
             m_baseGtids = base;
@@ -2128,7 +2136,7 @@ bool HNSWMemoryIndex::installFromStore(StoreRead* r, bool requireSaved) {
     delete m_space;
     m_alg_hnsw = nullptr;
     m_space = nullptr;
-    m_graphEpoch++;
+    m_graphEpoch = nextGraphEpoch();
     return false;
 }
 
@@ -2345,7 +2353,7 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
         }
         m_isDirty = false;
         m_followWhole = true;  // the graph holds changes no checkpoint has
-        m_graphEpoch++;
+        m_graphEpoch = nextGraphEpoch();
         epoch = m_graphEpoch;
         g.unlock();
         MYVEC_LOG_INFO("Index %s: %s writes it now; this server follows, and gives up "
@@ -2367,7 +2375,7 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
         m_space = nullptr;
         m_storedOnce = false;
         m_storePos = IndexStore::Position();
-        m_graphEpoch++;
+        m_graphEpoch = nextGraphEpoch();
         g.unlock();
         MYVEC_LOG_INFO("Index %s: dropped on its writer %s; unloaded.", m_name.c_str(),
                        row.writer_uuid.c_str());

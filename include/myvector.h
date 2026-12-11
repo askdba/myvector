@@ -196,7 +196,8 @@ public:
                               int /* wait_timeout_sec */,
                               bool /* building */ = false,
                               unsigned long long /* epoch_seen */ = 0) {}
-    /* Counts the graphs put in place or freed. followStored() replaces this
+    /* Changes with every graph put in place or freed, and is never the same
+     * for two index objects. followStored() replaces this
      * server's own file index only if no MYVECTOR_INDEX_BUILD of it is
      * running: the caller reads graphEpoch(), then asks whether a build is
      * marked (`building`), and passes both. A build that starts later
