@@ -789,20 +789,11 @@ public:
                std::to_string(m_storePos.ckpt_seq);
     }
     void followStored(const IndexStore::Followed& row, const std::string& path,
-                      int wait_timeout_sec, bool building = false,
-                      unsigned long long epoch_seen = 0) override;
-    unsigned long long graphEpoch() override {
-        std::shared_lock<std::shared_mutex> g(m_graphLock);
-        return m_graphEpoch;
-    }
-    unsigned long long builtEpoch() override {
-        std::shared_lock<std::shared_mutex> g(m_graphLock);
-        return m_buildEpoch;
-    }
-    void distrustFollowedGraph() override {
+                      int wait_timeout_sec) override;
+    void buildEnded() override {
         std::unique_lock<std::shared_mutex> g(m_graphLock);
-        if (m_follower)
-            m_followWhole = true;
+        if (m_buildsRunning > 0)
+            m_buildsRunning--;
     }
     bool followWantsComment(const IndexStore::Followed& row) override {
         return m_storageValid && !m_declaredInnodb && !row.writer && row.format == 2 &&
@@ -974,7 +965,9 @@ private:
      * load of the whole index, never an apply. Under m_graphLock. */
     bool m_followWhole{false};
     std::string m_writerUuid;
-    unsigned long long m_buildEpoch{0};  ///< see builtEpoch()
+    /* Builds between rebuildIndex() and buildEnded(): the graph is the
+     * build's, and nothing loads another in its place. Under m_graphLock. */
+    int m_buildsRunning{0};
     unsigned long long m_graphEpoch{nextGraphEpoch()};
     /* One counter for every index object: an epoch read from one object is
      * never the epoch of the object that replaced it under the same name
@@ -993,8 +986,6 @@ private:
     void followProblem(const std::string& what);
     bool followReload(unsigned long long epoch, const std::string* adopt_path = nullptr);
     bool loadFromFiles(const string& path, bool requireSaved);
-    bool loadIndexAt(const string& path, bool requireSaved, const unsigned long long* epoch,
-                     bool* stale);
 
     /* ---- moving between files and InnoDB (RFC-005 4.11) ----
      * An online index changes backend only where its graph is known exactly:
@@ -1374,18 +1365,7 @@ static GtidListenerState myvector_gtid_listener_state(MyVectorGtidSet* seen);
  * point for an online one (it follows the binlog as the copy's backend does
  * until then). */
 bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
-    return loadIndexAt(path, requireSaved, nullptr, nullptr);
-}
-
-/* epoch: load only if the graph is still the one the caller looked at
- * (m_graphEpoch); *stale is set if it is not, and nothing is done. */
-bool HNSWMemoryIndex::loadIndexAt(const string& path, bool requireSaved,
-                                  const unsigned long long* epoch, bool* stale) {
     std::unique_lock<std::shared_mutex> g(m_graphLock);  // replaces the graph
-    if (epoch != nullptr && m_graphEpoch != *epoch) {
-        *stale = true;
-        return false;
-    }
     finishCheckpointLocked();  // the load reads what a checkpoint may be publishing
     setStorageError("");
     const bool declared = m_declaredInnodb;
@@ -1412,6 +1392,16 @@ bool HNSWMemoryIndex::loadIndexAt(const string& path, bool requireSaved,
     const bool ownMove = replicated && rowKnown && row.format == 2 && row.writer &&
                          row.state == RS::MigratingFromFile;
     const bool moves = !replicated || ownMove;
+    /* A build of this index is adding rows to the graph here (it began
+     * while the column still named files, or before the writer's rows
+     * arrived): another server's copy is not loaded under it. The follower
+     * thread loads it when the build has ended. */
+    if (m_buildsRunning > 0 && replicated && declared && rowKnown && row.format == 2 &&
+        !row.writer) {
+        setStorageError("a build of this index is running on this server; its writer's "
+                        "copy is loaded when the build has ended");
+        return false;
+    }
 
     /* The graph in memory is on the other backend than the column names (a
      * move that stopped part-way, or a comment that changed): it is at least
@@ -1814,7 +1804,7 @@ bool HNSWMemoryIndex::rebuildIndex(const string& path) {
     m_isDirty = true;
     bool ok = initGraph();
     m_needFullSave = true;  // whatever is stored is the previous graph
-    m_buildEpoch = m_graphEpoch;
+    m_buildsRunning++;  // until buildEnded()
     return ok;
 }
 
@@ -2233,7 +2223,7 @@ bool HNSWMemoryIndex::followReload(unsigned long long epoch, const std::string* 
     auto started = std::chrono::steady_clock::now();
     readFromStore(&r);
     std::unique_lock<std::shared_mutex> g(m_graphLock);
-    if (m_graphEpoch != epoch) {
+    if (m_graphEpoch != epoch || m_buildsRunning > 0) {
         r.discard();  // loaded, built or dropped meanwhile: look again next time
         return false;
     }
@@ -2303,8 +2293,7 @@ bool HNSWMemoryIndex::followReload(unsigned long long epoch, const std::string* 
 /* followStored - one poll of a follower (4.10, steps 1 to 5). row is what
  * index_meta says now; only the follower thread calls this. */
 void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::string& path,
-                                   int wait_timeout_sec, bool building,
-                                   unsigned long long epoch_seen) {
+                                   int wait_timeout_sec) {
     IndexStore* st = myvector_index_store();
     if (st == nullptr || !m_storageValid || !m_declaredInnodb || row.writer)
         return;
@@ -2333,16 +2322,14 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
         else if (row.state != RS::Active || row.format != 2)
             todo = kNothing;  // nothing a follower can use
         else if (!following)
-            /* Never under a build, which would go on adding rows to the
-             * writer's graph: of this server's own file index, or one that
-             * began while the column still named files and found it naming
-             * InnoDB when it made its graph (see graphEpoch()). Otherwise:
-             * a file index of this server's own is served until the
-             * writer's copy has been read (4.11); nothing loaded is loaded
-             * as ever. */
-            todo = (m_isParallelBuild || building || epoch != epoch_seen) ? kNothing
-                   : graphUsable() && !m_innodb                           ? kAdopt
-                                                                          : kFirstLoad;
+            /* Never under a build of this index, which would go on adding
+             * rows to the writer's graph (m_buildsRunning; checked again
+             * where the graph is replaced). Otherwise: a file index of this
+             * server's own is served until the writer's copy has been read
+             * (4.11); nothing loaded is loaded as ever. */
+            todo = (m_isParallelBuild || m_buildsRunning > 0) ? kNothing
+                   : graphUsable() && !m_innodb               ? kAdopt
+                                                              : kFirstLoad;
         else if (m_followWhole || row.generation != from.generation ||
                  row.ckpt_seq < from.ckpt_seq)
             todo = kReload;
@@ -2412,13 +2399,10 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
     if (todo != kDelta && now < m_followRetryAt)
         return;  // a load failed a moment ago
     if (todo == kFirstLoad) {
-        bool stale = false;
-        if (loadIndexAt(path, true, &epoch, &stale)) {
+        if (loadIndex(path, true)) {
             followProblem("");
             return;
         }
-        if (stale)
-            return;  // loaded, built or dropped meanwhile: look again next time
         std::string why = storageError();
         followProblem(why.empty() ? "it could not be loaded (see the server log)" : why);
         m_followRetryAt = now + std::chrono::seconds(10);
@@ -3823,11 +3807,6 @@ bool VectorIndexCollection::closeAndDrop(
 void VectorIndexCollection::beginBuild(const string& name) {
     lock_guard<mutex> l(m_mutex);
     m_building[name]++;
-}
-
-bool VectorIndexCollection::building(const string& name) {
-    lock_guard<mutex> l(m_mutex);
-    return m_building.count(name) != 0;
 }
 
 void VectorIndexCollection::endBuild(const string& name) {
@@ -5481,8 +5460,14 @@ void myvector_open_index_impl(char* vecid,
         nthreads = myvector_index_bg_threads;
     }
 
-    /* The graph a build fills, as rebuildIndex() made it (see below). */
-    unsigned long long buildEpoch = 0;
+    /* From rebuildIndex() to the end of the build, however it ends. */
+    struct BuildEnd {
+        AbstractVectorIndex* index = nullptr;
+        ~BuildEnd() {
+            if (index)
+                index->buildEnded();
+        }
+    } buildEnd;
     if (migrates) {
         /* RFC-005 4.11, steps 1 and 3 of MYVECTOR_INDEX_MIGRATE; the procedure
          * changes the column comment between them. extra: 'innodb' or 'file'. */
@@ -5581,7 +5566,7 @@ void myvector_open_index_impl(char* vecid,
         }
     } else if (!strcmp(action, "build")) {
         vi->rebuildIndex(myvector_index_dir);  // drop and start new, atomically
-        buildEpoch = vi->builtEpoch();
+        buildEnd.index = vi;
 
         if (nthreads >= 2)
             vi->startParallelBuild(nthreads);
@@ -5617,25 +5602,6 @@ void myvector_open_index_impl(char* vecid,
                               vi,
                               errorbuf);
         strcpy(result, errorbuf);
-        /* The rows went into the graph that is there now. In replicated
-         * mode that may be the writer's, which the follower thread loaded
-         * when the writer's copy of the index became active during the build
-         * (4.10, 4.11): the epoch is not the one of the graph this build
-         * made, and the index follows. Nothing is saved, and the follower
-         * thread reads the writer's graph again, without the rows added
-         * here. (Two builds of one index at once also change the epoch; they
-         * are left as they were.) */
-        if (!strcmp(action, "build") && vi->graphEpoch() != buildEpoch && vi->isFollower()) {
-            vi->distrustFollowedGraph();
-            MYVEC_LOG_WARN("Index %s: its writer's copy was loaded while it was being "
-                           "built here; the build is void.",
-                           indexName.c_str());
-            snprintf(result, 255,
-                     "ERROR: index %.80s: this server follows another for it now; its "
-                     "writer's copy was loaded during the build, and nothing was saved",
-                     indexName.c_str());
-            return;
-        }
         if (!strcmp(action, "refresh")) {
             unsigned long lastts = vi->getUpdateTs();
             char timebuf[64];
@@ -6402,19 +6368,13 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
              * writer has an active copy in InnoDB: the column's comment has
              * changed, or is about to (4.11). Read it again, as a load does. */
             bool note = false;
-            unsigned long long epoch_seen = 0;
             {
                 AbstractVectorIndex* vi = g_indexes.get(row.name);
                 if (!vi)
                     continue;
                 SharedLockGuard l(vi);
                 note = vi->followWantsComment(row);
-                epoch_seen = vi->graphEpoch();
             }
-            /* Asked with no index lock held (close() waits for an index's
-             * users while it holds the collection's mutex), and after the
-             * epoch was read: see AbstractVectorIndex::graphEpoch(). */
-            const bool building = g_indexes.building(row.name);
             if (note) {
                 auto due = next_note.find(row.name);
                 if (due == next_note.end() || now >= due->second) {
@@ -6435,8 +6395,7 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
             if (!vi)
                 continue;
             SharedLockGuard l(vi);
-            vi->followStored(row, myvector_index_dir, wait_timeout_sec, building,
-                             epoch_seen);
+            vi->followStored(row, myvector_index_dir, wait_timeout_sec);
             continue;
         }
         /* An index this server has not opened: the writer built it since the
@@ -6444,8 +6403,6 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
          * column's comment with the account in myvector.cnf. */
         if (row.state != IndexStore::RowState::Active || row.format != 2)
             continue;
-        if (g_indexes.building(row.name))
-            continue;  // a build is about to open it: see graphEpoch()
         auto due = next_open.find(row.name);
         if (due != next_open.end() && now < due->second)
             continue;
