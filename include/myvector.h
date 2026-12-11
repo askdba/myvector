@@ -199,6 +199,11 @@ public:
      * other copy of the index is loaded in the graph's place (replicated
      * mode: the writer's, by the follower thread or a load). */
     virtual void buildEnded() {}
+    /* A MYVECTOR_INDEX_REFRESH is about to add rows to the graph that is
+     * there: the same holds for it, until buildEnded(). False if the graph
+     * is another server's copy (this server follows the index): nothing is
+     * added to that. */
+    virtual bool refreshBegan() { return true; }
     /* True if the row could be followed but the column comment, as this
      * index last saw it, names files: the comment may have changed since
      * (a move to InnoDB on the writer, RFC-005 4.11) and is to be read again. */

@@ -790,6 +790,13 @@ public:
     }
     void followStored(const IndexStore::Followed& row, const std::string& path,
                       int wait_timeout_sec) override;
+    bool refreshBegan() override {
+        std::unique_lock<std::shared_mutex> g(m_graphLock);
+        if (m_follower)
+            return false;
+        m_buildsRunning++;
+        return true;
+    }
     void buildEnded() override {
         std::unique_lock<std::shared_mutex> g(m_graphLock);
         if (m_buildsRunning > 0)
@@ -965,8 +972,9 @@ private:
      * load of the whole index, never an apply. Under m_graphLock. */
     bool m_followWhole{false};
     std::string m_writerUuid;
-    /* Builds between rebuildIndex() and buildEnded(): the graph is the
-     * build's, and nothing loads another in its place. Under m_graphLock. */
+    /* Builds between rebuildIndex() and buildEnded(), and refreshes between
+     * refreshBegan() and buildEnded(): the graph is theirs to add rows to,
+     * and nothing loads another in its place. Under m_graphLock. */
     int m_buildsRunning{0};
     unsigned long long m_graphEpoch{nextGraphEpoch()};
     /* One counter for every index object: an epoch read from one object is
@@ -2369,7 +2377,7 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
          * ends first (it fails at the writer check, or was published before
          * the role changed and is part of what the new writer has). */
         std::unique_lock<std::shared_mutex> g(m_graphLock);
-        if (m_graphEpoch != epoch)
+        if (m_graphEpoch != epoch || m_buildsRunning > 0)
             return;
         finishCheckpointLocked();
         m_follower = true;
@@ -2394,7 +2402,7 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
     }
     if (todo == kUnload) {
         std::unique_lock<std::shared_mutex> g(m_graphLock);
-        if (m_graphEpoch != epoch)
+        if (m_graphEpoch != epoch || m_buildsRunning > 0)
             return;
         delete m_alg_hnsw;
         delete m_space;
@@ -5584,6 +5592,18 @@ void myvector_open_index_impl(char* vecid,
         if (nthreads >= 2)
             vi->startParallelBuild(nthreads);
     } else if (!strcmp(action, "refresh")) {
+        /* The checks above saw the index as it was then. In replicated mode
+         * the follower thread may have put its writer's copy in the graph's
+         * place since (4.11): rows are not added to that. From here to the
+         * end of the refresh it does not. */
+        if (!vi->refreshBegan()) {
+            snprintf(result, 255,
+                     "ERROR: index %.80s: this server follows another for it now; "
+                     "refresh it on the server that writes it",
+                     vecid);
+            return;
+        }
+        buildEnd.index = vi;
         if (nthreads >= 2)
             vi->startParallelBuild(nthreads);
     }
