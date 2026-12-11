@@ -1396,8 +1396,8 @@ bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
      * while the column still named files, or before the writer's rows
      * arrived): another server's copy is not loaded under it. The follower
      * thread loads it when the build has ended. */
-    if (m_buildsRunning > 0 && replicated && declared && rowKnown && row.format == 2 &&
-        !row.writer) {
+    if (m_buildsRunning > 0 && replicated && declared &&
+        (!rowKnown || (row.format == 2 && !row.writer))) {  // not read: not loaded either
         setStorageError("a build of this index is running on this server; its writer's "
                         "copy is loaded when the build has ended");
         return false;
@@ -2312,7 +2312,14 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
         /* This server stored the graph it has, and another one writes the
          * rows now (it took over, 4.10): from writer to follower. */
         const bool was_writer = graphUsable() && m_innodb && m_storedOnce && !m_follower;
-        if (was_writer && row.format == 2 &&
+        /* A build of this index is adding rows to the graph here: its role
+         * and its graph stay as they are until the build has ended (the
+         * build's save is refused by the store if another server writes
+         * the rows). m_storedOnce outlives rebuildIndex(), so without this
+         * a build's graph would be demoted under the build. */
+        if (m_buildsRunning > 0 || m_isParallelBuild)
+            todo = kNothing;
+        else if (was_writer && row.format == 2 &&
             (row.state == RS::Active || row.state == RS::Dropped))
             todo = kDemote;
         else if (was_writer)
@@ -2322,14 +2329,11 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
         else if (row.state != RS::Active || row.format != 2)
             todo = kNothing;  // nothing a follower can use
         else if (!following)
-            /* Never under a build of this index, which would go on adding
-             * rows to the writer's graph (m_buildsRunning; checked again
-             * where the graph is replaced). Otherwise: a file index of this
-             * server's own is served until the writer's copy has been read
-             * (4.11); nothing loaded is loaded as ever. */
-            todo = (m_isParallelBuild || m_buildsRunning > 0) ? kNothing
-                   : graphUsable() && !m_innodb               ? kAdopt
-                                                              : kFirstLoad;
+            /* A file index of this server's own is served until the
+             * writer's copy has been read (4.11); nothing loaded is loaded
+             * as ever. (Not under a build: see above, and where the graph
+             * is replaced.) */
+            todo = graphUsable() && !m_innodb ? kAdopt : kFirstLoad;
         else if (m_followWhole || row.generation != from.generation ||
                  row.ckpt_seq < from.ckpt_seq)
             todo = kReload;
