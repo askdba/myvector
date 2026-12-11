@@ -2239,6 +2239,16 @@ bool HNSWMemoryIndex::followReload(unsigned long long epoch, const std::string* 
         m_awaitActive = false;
         cancelMigration();
         removeFiles(*adopt_path);
+        {
+            /* As finishSwitch(): the index is what its comment says now, if
+             * storage= is all that changed. */
+            std::lock_guard<std::mutex> l(m_optionsMutex);
+            bool comment_innodb = false;
+            MyVectorOptions seen(m_comment);
+            if (myvector_parse_storage(seen.getOption("storage"), &comment_innodb) &&
+                comment_innodb && seen.sameExcept(MyVectorOptions(m_options), "storage"))
+                m_options = m_comment;
+        }
         MYVEC_LOG_INFO("Index %s: its writer moved it to InnoDB; this server follows "
                        "that copy now, and its own files are removed.",
                        m_name.c_str());

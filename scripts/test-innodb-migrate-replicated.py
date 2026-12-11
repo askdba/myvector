@@ -22,8 +22,9 @@ myvector_index_replication = ON.
       ALTER TABLE: R1 serves its own files, no replica writes, and both follow
       once the move is complete.
   M6. A takeover in the middle. On R1, which has files: the procedure there
-      finishes the move from them. Then on R2, which has none: the copy the
-      old primary stored is used. The other servers follow the new primary.
+      finishes the move from them, and an index it switched to as a follower
+      is its own to rebuild. Then on R2, which has none: the copy the old
+      primary stored is used. The other servers follow the new primary.
   M7. Without replicated mode: a build or a move to storage=innodb warns
       while replicas are connected, and not otherwise; MyVector's own
       listener is not taken for a replica.
@@ -518,6 +519,14 @@ def main():
                and replica_ok(P)[0] and replica_ok(R2)[0], f"{d1} || {d2}")
         ok1, d1 = both(R1, (R2, P), on)
         record("M6 ... as they do for the indexes moved before the takeover", ok1, d1)
+        g0 = meta(R1, off)
+        out = build(R1, off)
+        ok1, d1 = both(R1, (R2, P), off)
+        record("M6 an index R1 switched to as a follower is its own to rebuild now",
+               "SUCCESS" in out and ok1 and meta(R1, off)["gen"] > g0["gen"]
+               and meta(R1, off)["writer"] == r1uuid
+               and "options changed" not in R1.log(),
+               f"{out.strip()!r}; generation {g0['gen']} -> {meta(R1, off)['gen']}; {d1}")
 
         # ---- M6b: a takeover on R2, which has no files of these indexes ----
         n1, n2 = T["n1"], T["n2"]
