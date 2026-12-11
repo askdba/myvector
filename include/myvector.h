@@ -203,6 +203,14 @@ public:
      * marked (`building`), and passes both. A build that starts later
      * changes the epoch before it touches the graph. */
     virtual unsigned long long graphEpoch() { return 0; }
+    /* The epoch of the graph the last rebuildIndex() made: a build compares
+     * it with graphEpoch() when it has added its rows. */
+    virtual unsigned long long builtEpoch() { return 0; }
+    /* A build found that its graph was replaced while it added rows (the
+     * epoch changed): if this server follows the index, the graph in memory
+     * is its writer's plus those rows. Have the follower thread load the
+     * writer's copy whole again. */
+    virtual void distrustFollowedGraph() {}
     /* True if the row could be followed but the column comment, as this
      * index last saw it, names files: the comment may have changed since
      * (a move to InnoDB on the writer, RFC-005 4.11) and is to be read again. */

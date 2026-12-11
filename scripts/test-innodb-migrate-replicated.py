@@ -25,6 +25,8 @@ myvector_index_replication = ON.
       finishes the move from them, and an index it switched to as a follower
       is its own to rebuild. Then on R2, which has none: the copy the old
       primary stored is used. The other servers follow the new primary.
+  M8. A build of R1's own file index runs while the move arrives: R1 ends up
+      following P's index, with P's answers.
   M7. Without replicated mode: a build or a move to storage=innodb warns
       while replicas are connected, and not otherwise; MyVector's own
       listener is not taken for a replica.
@@ -422,6 +424,29 @@ def main():
                and wrote_nothing(R1),
                f"{ref.name}: row {meta(P, ref)}, storage {storage(P, ref)}; {on.name}: "
                f"{meta(P, on)}")
+
+        # ---- M8: a build of the replica's own file index while the move arrives ----
+        big = rep.Table(P, "t_big", "")
+        for _ in range(4):
+            big.insert(5000)
+        out = build(P, big)
+        caught_up(P, R1), caught_up(P, R2)
+        res = {}
+
+        def build_on_r1():
+            res["out"] = build(R1, big)
+
+        th = threading.Thread(target=build_on_r1, daemon=True)
+        th.start()
+        out_m = migrate(P, big)
+        th.join()
+        ok1, d1 = both(P, (R1, R2), big)
+        okt, dt = matches_table(R1, big)
+        record("M8 a build of R1's file index racing the move: R1 ends up following "
+               "P's index, with P's answers",
+               "SUCCESS" in out and "SUCCESS" in out_m and ok1 and okt
+               and not files(R1, big) and wrote_nothing(R1),
+               f"R1's build: {res.get('out', '').strip()[:140]!r}; {d1}; R1: {dt}")
 
         # ---- M4, M5: stops after the first step ----
         k1 = T["k1"]

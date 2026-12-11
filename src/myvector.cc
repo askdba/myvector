@@ -795,6 +795,15 @@ public:
         std::shared_lock<std::shared_mutex> g(m_graphLock);
         return m_graphEpoch;
     }
+    unsigned long long builtEpoch() override {
+        std::shared_lock<std::shared_mutex> g(m_graphLock);
+        return m_buildEpoch;
+    }
+    void distrustFollowedGraph() override {
+        std::unique_lock<std::shared_mutex> g(m_graphLock);
+        if (m_follower)
+            m_followWhole = true;
+    }
     bool followWantsComment(const IndexStore::Followed& row) override {
         return m_storageValid && !m_declaredInnodb && !row.writer && row.format == 2 &&
                row.state == IndexStore::RowState::Active;
@@ -965,6 +974,7 @@ private:
      * load of the whole index, never an apply. Under m_graphLock. */
     bool m_followWhole{false};
     std::string m_writerUuid;
+    unsigned long long m_buildEpoch{0};  ///< see builtEpoch()
     unsigned long long m_graphEpoch{nextGraphEpoch()};
     /* One counter for every index object: an epoch read from one object is
      * never the epoch of the object that replaced it under the same name
@@ -1804,6 +1814,7 @@ bool HNSWMemoryIndex::rebuildIndex(const string& path) {
     m_isDirty = true;
     bool ok = initGraph();
     m_needFullSave = true;  // whatever is stored is the previous graph
+    m_buildEpoch = m_graphEpoch;
     return ok;
 }
 
@@ -5470,6 +5481,8 @@ void myvector_open_index_impl(char* vecid,
         nthreads = myvector_index_bg_threads;
     }
 
+    /* The graph a build fills, as rebuildIndex() made it (see below). */
+    unsigned long long buildEpoch = 0;
     if (migrates) {
         /* RFC-005 4.11, steps 1 and 3 of MYVECTOR_INDEX_MIGRATE; the procedure
          * changes the column comment between them. extra: 'innodb' or 'file'. */
@@ -5568,6 +5581,7 @@ void myvector_open_index_impl(char* vecid,
         }
     } else if (!strcmp(action, "build")) {
         vi->rebuildIndex(myvector_index_dir);  // drop and start new, atomically
+        buildEpoch = vi->builtEpoch();
 
         if (nthreads >= 2)
             vi->startParallelBuild(nthreads);
@@ -5603,6 +5617,25 @@ void myvector_open_index_impl(char* vecid,
                               vi,
                               errorbuf);
         strcpy(result, errorbuf);
+        /* The rows went into the graph that is there now. In replicated
+         * mode that may be the writer's, which the follower thread loaded
+         * when the writer's copy of the index became active during the build
+         * (4.10, 4.11): the epoch is not the one of the graph this build
+         * made, and the index follows. Nothing is saved, and the follower
+         * thread reads the writer's graph again, without the rows added
+         * here. (Two builds of one index at once also change the epoch; they
+         * are left as they were.) */
+        if (!strcmp(action, "build") && vi->graphEpoch() != buildEpoch && vi->isFollower()) {
+            vi->distrustFollowedGraph();
+            MYVEC_LOG_WARN("Index %s: its writer's copy was loaded while it was being "
+                           "built here; the build is void.",
+                           indexName.c_str());
+            snprintf(result, 255,
+                     "ERROR: index %.80s: this server follows another for it now; its "
+                     "writer's copy was loaded during the build, and nothing was saved",
+                     indexName.c_str());
+            return;
+        }
         if (!strcmp(action, "refresh")) {
             unsigned long lastts = vi->getUpdateTs();
             char timebuf[64];
@@ -6411,6 +6444,8 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
          * column's comment with the account in myvector.cnf. */
         if (row.state != IndexStore::RowState::Active || row.format != 2)
             continue;
+        if (g_indexes.building(row.name))
+            continue;  // a build is about to open it: see graphEpoch()
         auto due = next_open.find(row.name);
         if (due != next_open.end() && now < due->second)
             continue;
