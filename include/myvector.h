@@ -193,7 +193,15 @@ public:
     virtual std::string storedAt() { return ""; }
     virtual void followStored(const IndexStore::Followed& /* row */,
                               const std::string& /* path */,
-                              int /* wait_timeout_sec */) {}
+                              int /* wait_timeout_sec */,
+                              bool /* building */ = false,
+                              unsigned long long /* epoch_seen */ = 0) {}
+    /* Counts the graphs put in place or freed. followStored() replaces this
+     * server's own file index only if no MYVECTOR_INDEX_BUILD of it is
+     * running: the caller reads graphEpoch(), then asks whether a build is
+     * marked (`building`), and passes both. A build that starts later
+     * changes the epoch before it touches the graph. */
+    virtual unsigned long long graphEpoch() { return 0; }
     /* True if the row could be followed but the column comment, as this
      * index last saw it, names files: the comment may have changed since
      * (a move to InnoDB on the writer, RFC-005 4.11) and is to be read again. */
@@ -361,6 +369,7 @@ public:
      * (counted, so concurrent builds nest). Call beginBuild before get(). */
     void beginBuild(const std::string& name);
     void endBuild(const std::string& name);
+    bool building(const std::string& name);
 
     /* names - every open index (db.table.column), a snapshot. */
     std::vector<std::string> names();

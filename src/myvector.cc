@@ -789,7 +789,12 @@ public:
                std::to_string(m_storePos.ckpt_seq);
     }
     void followStored(const IndexStore::Followed& row, const std::string& path,
-                      int wait_timeout_sec) override;
+                      int wait_timeout_sec, bool building = false,
+                      unsigned long long epoch_seen = 0) override;
+    unsigned long long graphEpoch() override {
+        std::shared_lock<std::shared_mutex> g(m_graphLock);
+        return m_graphEpoch;
+    }
     bool followWantsComment(const IndexStore::Followed& row) override {
         return m_storageValid && !m_declaredInnodb && !row.writer && row.format == 2 &&
                row.state == IndexStore::RowState::Active;
@@ -2266,7 +2271,8 @@ bool HNSWMemoryIndex::followReload(unsigned long long epoch, const std::string* 
 /* followStored - one poll of a follower (4.10, steps 1 to 5). row is what
  * index_meta says now; only the follower thread calls this. */
 void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::string& path,
-                                   int wait_timeout_sec) {
+                                   int wait_timeout_sec, bool building,
+                                   unsigned long long epoch_seen) {
     IndexStore* st = myvector_index_store();
     if (st == nullptr || !m_storageValid || !m_declaredInnodb || row.writer)
         return;
@@ -2297,9 +2303,11 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
         else if (!following)
             /* A file index of this server's own is served until the writer's
              * copy has been read (4.11); nothing loaded is loaded as ever. */
+            /* Never under a build of that file index, which would go on
+             * adding rows to the writer's graph (see graphEpoch()). */
             todo = !(graphUsable() && !m_innodb) ? kFirstLoad
-                   : m_isParallelBuild           ? kNothing  // not under a build
-                                                 : kAdopt;
+                   : (m_isParallelBuild || building || epoch != epoch_seen) ? kNothing
+                                                                           : kAdopt;
         else if (m_followWhole || row.generation != from.generation ||
                  row.ckpt_seq < from.ckpt_seq)
             todo = kReload;
@@ -3777,6 +3785,11 @@ bool VectorIndexCollection::closeAndDrop(
 void VectorIndexCollection::beginBuild(const string& name) {
     lock_guard<mutex> l(m_mutex);
     m_building[name]++;
+}
+
+bool VectorIndexCollection::building(const string& name) {
+    lock_guard<mutex> l(m_mutex);
+    return m_building.count(name) != 0;
 }
 
 void VectorIndexCollection::endBuild(const string& name) {
@@ -6329,13 +6342,19 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
              * writer has an active copy in InnoDB: the column's comment has
              * changed, or is about to (4.11). Read it again, as a load does. */
             bool note = false;
+            unsigned long long epoch_seen = 0;
             {
                 AbstractVectorIndex* vi = g_indexes.get(row.name);
                 if (!vi)
                     continue;
                 SharedLockGuard l(vi);
                 note = vi->followWantsComment(row);
+                epoch_seen = vi->graphEpoch();
             }
+            /* Asked with no index lock held (close() waits for an index's
+             * users while it holds the collection's mutex), and after the
+             * epoch was read: see AbstractVectorIndex::graphEpoch(). */
+            const bool building = g_indexes.building(row.name);
             if (note) {
                 auto due = next_note.find(row.name);
                 if (due == next_note.end() || now >= due->second) {
@@ -6356,7 +6375,8 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
             if (!vi)
                 continue;
             SharedLockGuard l(vi);
-            vi->followStored(row, myvector_index_dir, wait_timeout_sec);
+            vi->followStored(row, myvector_index_dir, wait_timeout_sec, building,
+                             epoch_seen);
             continue;
         }
         /* An index this server has not opened: the writer built it since the
