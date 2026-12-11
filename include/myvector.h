@@ -194,6 +194,10 @@ public:
     virtual void followStored(const IndexStore::Followed& /* row */,
                               const std::string& /* path */,
                               int /* wait_timeout_sec */) {}
+    /* True if the row could be followed but the column comment, as this
+     * index last saw it, names files: the comment may have changed since
+     * (a move to InnoDB on the writer, RFC-005 4.11) and is to be read again. */
+    virtual bool followWantsComment(const IndexStore::Followed& /* row */) { return false; }
 
     virtual bool initIndex() = 0;
 
@@ -507,6 +511,15 @@ enum class GtidListenerState {
 };
 typedef GtidListenerState (*GtidListenerFn)(MyVectorGtidSet* seen);
 void myvector_set_gtid_listener(GtidListenerFn fn);
+/* The connection ids of the binlog listener's own sessions on this server
+ * (the current one and earlier ones), so that they are not taken for
+ * replicas (RFC-005 4.8). */
+typedef void (*ListenerConnIdsFn)(std::vector<unsigned long>* ids);
+void myvector_set_listener_conn_ids(ListenerConnIdsFn fn);
+/* RFC-005 4.8: "" or a warning for whoever stored the index `vecid` in
+ * InnoDB in standalone mode while replicas are connected. options: the
+ * column's MYVECTOR options. */
+std::string myvector_replica_warning(const char* vecid, const char* options);
 
 /* The loaded indexes that follow the binlog by GTID, with their base sets. */
 void myvector_gtid_indexes(std::vector<std::pair<std::string, MyVectorGtidSet>>* out);
