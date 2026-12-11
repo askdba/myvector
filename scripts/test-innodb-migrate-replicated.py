@@ -627,9 +627,13 @@ def main():
         record("the test ran to its end", False, f"{type(e).__name__}: {e}")
         for n in nodes:
             try:
-                tail = [l for l in n.log().splitlines() if "MyVector" in l or "Index " in l]
-                print(f"--- {n.name}: last log lines ---\n" + "\n".join(tail[-25:]),
-                      flush=True)
+                lines = n.log().splitlines()
+                tail = [l for l in lines if "MyVector" in l or "Index " in l]
+                # The server's own last words too: one that never came up
+                # (out of async I/O slots on a busy host, for example) has
+                # nothing from MyVector.
+                print(f"--- {n.name}: last log lines ---\n" +
+                      "\n".join(tail[-25:] + ["..."] + lines[-8:]), flush=True)
             except Exception:  # noqa: BLE001
                 pass
     finally:
