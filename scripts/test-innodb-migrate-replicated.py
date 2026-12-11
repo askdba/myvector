@@ -25,8 +25,8 @@ myvector_index_replication = ON.
       finishes the move from them, and an index it switched to as a follower
       is its own to rebuild. Then on R2, which has none: the copy the old
       primary stored is used. The other servers follow the new primary.
-  M8. A build of R1's own file index runs while the move arrives: R1 ends up
-      following P's index, with P's answers.
+  M8. The move starts while a build of R1's own file index is adding rows
+      (checked): R1 ends up following P's index, with P's answers.
   M7. Without replicated mode: a build or a move to storage=innodb warns
       while replicas are connected, and not otherwise; MyVector's own
       listener is not taken for a replica.
@@ -438,15 +438,32 @@ def main():
 
         th = threading.Thread(target=build_on_r1, daemon=True)
         th.start()
+        # The move starts only when R1's build is adding rows: its graph has
+        # some of the table's rows and not all, which is after the build made
+        # the graph and before it ends.
+        total = table_rows(P, big)
+        seen = {}
+
+        def in_flight():
+            seen["rows"] = index_rows(R1, big)
+            return 0 < seen["rows"] < total
+
+        flying = wait_for(in_flight, timeout=60, step=0.05)
         out_m = migrate(P, big)
         th.join()
+        r1_out = res.get("out", "").strip()
         ok1, d1 = both(P, (R1, R2), big)
         okt, dt = matches_table(R1, big)
-        record("M8 a build of R1's file index racing the move: R1 ends up following "
-               "P's index, with P's answers",
-               "SUCCESS" in out and "SUCCESS" in out_m and ok1 and okt
+        # The build ended before the move reached R1 (its files, then given
+        # up for P's index), or its save was refused because P writes the
+        # index by then. Either way R1 has P's index and wrote nothing.
+        ended = "SUCCESS" in r1_out or "this server follows" in r1_out
+        record("M8 the move arrives while a build of R1's file index is adding rows: "
+               "R1 ends up following P's index, with P's answers",
+               "SUCCESS" in out and "SUCCESS" in out_m and flying and ended and ok1 and okt
                and not files(R1, big) and wrote_nothing(R1),
-               f"R1's build: {res.get('out', '').strip()[:140]!r}; {d1}; R1: {dt}")
+               f"R1's index had {seen.get('rows')} of {total} rows when the move began; "
+               f"R1's build: {r1_out[:140]!r}; {d1}; R1: {dt}")
 
         # ---- M4, M5: stops after the first step ----
         k1 = T["k1"]
