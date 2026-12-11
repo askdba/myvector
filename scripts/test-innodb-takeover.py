@@ -158,9 +158,12 @@ def main():
         q = "".join(f"SELECT CONCAT('r=', myvector_ann_set('{t.idx}','id',"
                     f"myvector_construct('{v}'),'nn={nn},ef_search=200'));" for v in vectors)
         rc, out, err = node.run(q)
-        if rc != 0:
+        lines = out.splitlines()
+        # A search that fails at run time gives NULL, not an error.
+        if rc != 0 or len(lines) != len(vectors) or \
+                not all(l.startswith("r=[") and l.endswith("]") for l in lines):
             return None
-        return [[x for x in line[2:].strip("[]").split(",") if x] for line in out.splitlines()]
+        return [[x for x in line[2:].strip("[]").split(",") if x] for line in lines]
 
     def probe_vectors(seed=7):
         rnd = random.Random(seed)

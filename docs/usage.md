@@ -171,6 +171,8 @@ Build, load, status and drop work as for `storage=file`. Requirements (component
 
 Each server keeps its own index rows; they are not written to the binlog. Uninstalling the component keeps them. See [RFC-005](RFC-005-INNODB-INDEX-STORAGE.md) for the design.
 
+Without replicated mode, building or moving an index to `storage=innodb` while replicas are connected gives a warning: each replica would need its own writable copy, and a read-only replica refuses the index. Use replicated mode (below) on such a topology. Replicas that are not connected at that moment are not noticed.
+
 ### Online indexes (online=Y)
 
 `online=Y` works with `storage=innodb`. The binlog listener applies row changes to the index in memory, as for a file-backed index, and saves what changed to InnoDB every `myvector_checkpoint_interval` seconds (default 300, set in `myvector.cnf`; see [Configuration](CONFIGURATION.md)). Only the parts of the index that changed are written, and an index with no changes is not rewritten. A checkpoint pauses online updates only while it copies what changed, then writes the copy while updates continue. If the copy would be larger than `myvector_checkpoint_buffer_bytes` (default 1 GB), the checkpoint is written with updates paused, and the error log says so.
@@ -193,7 +195,7 @@ By default every server keeps its own copy of a `storage=innodb` index and write
 
 Requirements, on top of those above: `binlog_format = ROW`; on replicas `replica_preserve_commit_order = ON` if `replica_parallel_workers` is above 1, and no replication filter on the `myvector` schema. `MYVECTOR_INDEX_STATUS` shows `Replication : writer` or `follower of <server_uuid>`, and why a replica is not following if it is not.
 
-Turning it on for existing indexes: an index stored before the setting was turned on is not converted. Drop it on each replica (with `read_only` off for the call), then build it again on the primary.
+Turning it on for existing indexes: an index stored in InnoDB before the setting was turned on is not converted. Drop it on each replica (with `read_only` off for the call), then build it again on the primary. A file-backed index needs no rebuild: on the primary, `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'innodb')`. Replicas keep using their own files until the move is complete, then load the primary's index and delete their files, without a restart.
 
 **After a failover**, or on a server restored or cloned from the primary, no server writes the index rows until one takes over:
 
@@ -206,7 +208,7 @@ The caller needs `REPLICATION_SLAVE_ADMIN`.
 
 **Stop the old primary or make it read-only first.** Two servers that both write the index rows cannot be told apart from inside the database. The call lists every index: online ones that resumed, those that are not online (`writer, not online`: this server builds and refreshes them from now on), and those that need `MYVECTOR_INDEX_BUILD` because the changes since their last checkpoint are no longer in this server's binary logs. To be able to resume, a replica that may be promoted needs `log_replica_updates = ON` and binary logs kept for longer than the checkpoint interval plus its replication delay. An old primary that rejoins as a replica follows the new one by itself. On a server copied from another one, online indexes stored in files (`storage=file`) have to be built again as well: their saved binlog position is the other server's.
 
-Not available in this mode yet: `MYVECTOR_INDEX_MIGRATE` and Group Replication.
+Not available in this mode yet: moving an index back to files (`MYVECTOR_INDEX_MIGRATE` with `'file'`) and Group Replication.
 
 ### Moving an index between files and InnoDB
 

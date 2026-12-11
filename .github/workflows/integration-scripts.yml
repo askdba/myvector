@@ -64,6 +64,11 @@
 #                                       2b): failover with rows after the last
 #                                       checkpoint, the old primary follows
 #                                       without a restart, a copy of the primary
+#   scripts/test-innodb-migrate-replicated.py  MYVECTOR_INDEX_MIGRATE to InnoDB
+#                                       in replicated mode (RFC-005 Phase 2b):
+#                                       replicas switch from their own files,
+#                                       kill -9 and a takeover between the steps,
+#                                       the "replicas are connected" warning
 #   scripts/test-knn-online.py          online (binlog) updates follow online=Y for
 #                                       KNN indexes too, and online=y is accepted
 #                                       for HNSW (#287)
@@ -165,7 +170,8 @@ jobs:
                    "test-innodb-storage.py" "test-innodb-online.py" \
                    "test-online-restart-cycles.py" "test-cosine-zero-vector.py" \
                    "test-knn-online.py" "test-innodb-migrate.py" \
-                   "test-innodb-replicated.py" "test-innodb-takeover.py"; do
+                   "test-innodb-replicated.py" "test-innodb-takeover.py" \
+                   "test-innodb-migrate-replicated.py"; do
             read -r -a T <<< "$t"
             echo "::group::${t} (${KIND} ${MYSQL_VERSION})"
             if python3 "scripts/${T[0]}" "${ARGS[@]}" "${T[@]:1}"; then

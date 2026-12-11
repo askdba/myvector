@@ -119,6 +119,8 @@ public:
     struct Info {
         RowState state = RowState::None;
         unsigned long long generation = 0;
+        int format = 0;       ///< format_version: 1 standalone, 2 replicated
+        bool writer = false;  ///< writer_uuid is this server
     };
     /* False if the row could not be read (*err says why); a missing row, or a
      * missing myvector schema, is RowState::None. */
@@ -223,6 +225,12 @@ public:
      * could not be done (*err). */
     virtual bool takeover(std::string* problem, unsigned long long* claimed,
                           bool* replays_logged, std::string* err) = 0;
+
+    /* RFC-005 4.8: how many other servers read this server's binary log now
+     * (Binlog Dump sessions), leaving out the sessions in `own`, which are
+     * MyVector's listener. False if that could not be found out (*err). */
+    virtual bool replicasConnected(const std::vector<unsigned long>& own, long long* n,
+                                   std::string* err) = 0;
 };
 
 /* The store, or nullptr (plugin build, or the component isn't initialized). */
