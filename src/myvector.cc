@@ -983,6 +983,8 @@ private:
     void followProblem(const std::string& what);
     bool followReload(unsigned long long epoch, const std::string* adopt_path = nullptr);
     bool loadFromFiles(const string& path, bool requireSaved);
+    bool loadIndexAt(const string& path, bool requireSaved, const unsigned long long* epoch,
+                     bool* stale);
 
     /* ---- moving between files and InnoDB (RFC-005 4.11) ----
      * An online index changes backend only where its graph is known exactly:
@@ -1362,7 +1364,18 @@ static GtidListenerState myvector_gtid_listener_state(MyVectorGtidSet* seen);
  * point for an online one (it follows the binlog as the copy's backend does
  * until then). */
 bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
+    return loadIndexAt(path, requireSaved, nullptr, nullptr);
+}
+
+/* epoch: load only if the graph is still the one the caller looked at
+ * (m_graphEpoch); *stale is set if it is not, and nothing is done. */
+bool HNSWMemoryIndex::loadIndexAt(const string& path, bool requireSaved,
+                                  const unsigned long long* epoch, bool* stale) {
     std::unique_lock<std::shared_mutex> g(m_graphLock);  // replaces the graph
+    if (epoch != nullptr && m_graphEpoch != *epoch) {
+        *stale = true;
+        return false;
+    }
     finishCheckpointLocked();  // the load reads what a checkpoint may be publishing
     setStorageError("");
     const bool declared = m_declaredInnodb;
@@ -2309,13 +2322,16 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
         else if (row.state != RS::Active || row.format != 2)
             todo = kNothing;  // nothing a follower can use
         else if (!following)
-            /* A file index of this server's own is served until the writer's
-             * copy has been read (4.11); nothing loaded is loaded as ever. */
-            /* Never under a build of that file index, which would go on
-             * adding rows to the writer's graph (see graphEpoch()). */
-            todo = !(graphUsable() && !m_innodb) ? kFirstLoad
-                   : (m_isParallelBuild || building || epoch != epoch_seen) ? kNothing
-                                                                           : kAdopt;
+            /* Never under a build, which would go on adding rows to the
+             * writer's graph: of this server's own file index, or one that
+             * began while the column still named files and found it naming
+             * InnoDB when it made its graph (see graphEpoch()). Otherwise:
+             * a file index of this server's own is served until the
+             * writer's copy has been read (4.11); nothing loaded is loaded
+             * as ever. */
+            todo = (m_isParallelBuild || building || epoch != epoch_seen) ? kNothing
+                   : graphUsable() && !m_innodb                           ? kAdopt
+                                                                          : kFirstLoad;
         else if (m_followWhole || row.generation != from.generation ||
                  row.ckpt_seq < from.ckpt_seq)
             todo = kReload;
@@ -2385,10 +2401,13 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
     if (todo != kDelta && now < m_followRetryAt)
         return;  // a load failed a moment ago
     if (todo == kFirstLoad) {
-        if (loadIndex(path, true)) {
+        bool stale = false;
+        if (loadIndexAt(path, true, &epoch, &stale)) {
             followProblem("");
             return;
         }
+        if (stale)
+            return;  // loaded, built or dropped meanwhile: look again next time
         std::string why = storageError();
         followProblem(why.empty() ? "it could not be loaded (see the server log)" : why);
         m_followRetryAt = now + std::chrono::seconds(10);
