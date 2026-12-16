@@ -171,7 +171,9 @@ Build, load, status and drop work as for `storage=file`. Requirements (component
 
 Each server keeps its own index rows; they are not written to the binlog. Uninstalling the component keeps them. See [RFC-005](RFC-005-INNODB-INDEX-STORAGE.md) for the design.
 
-Without replicated mode, building or moving an index to `storage=innodb` while replicas are connected gives a warning: each replica would need its own writable copy, and a read-only replica refuses the index. Use replicated mode (below) on such a topology. Replicas that are not connected at that moment are not noticed.
+Without replicated mode, building or moving an index to `storage=innodb` while replicas are connected gives a warning: each replica would need its own writable copy, and a read-only replica refuses the index. Use replicated mode (below) on such a topology.
+
+The warning is a hint, not a check of the topology. It counts the sessions that read this server's binary log at that moment, other than MyVector's own. A replica that is not connected is not noticed. A replica that was stopped a moment ago, or another program that reads the binary log (`mysqlbinlog`, a change-data-capture tool), can still be counted. If the sessions cannot be counted, there is no warning and the error log says why.
 
 ### Online indexes (online=Y)
 
