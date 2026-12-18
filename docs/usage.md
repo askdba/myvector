@@ -173,7 +173,7 @@ Each server keeps its own index rows; they are not written to the binlog. Uninst
 
 Without replicated mode, building or moving an index to `storage=innodb` while replicas are connected gives a warning: each replica would need its own writable copy, and a read-only replica refuses the index. Use replicated mode (below) on such a topology.
 
-The warning is a hint, not a check of the topology. It counts the sessions that read this server's binary log at that moment, other than MyVector's own. A replica that is not connected is not noticed. A replica that was stopped a moment ago, or another program that reads the binary log (`mysqlbinlog`, a change-data-capture tool), can still be counted. If the sessions cannot be counted, there is no warning and the error log says why.
+The warning is a hint, not a check of the topology. It counts the sessions that read this server's binary log at that moment, other than MyVector's own. A replica that is not connected is not noticed. A replica that was stopped, or another program that reads the binary log (`mysqlbinlog`, a change-data-capture tool), can still be counted until its session ends. With `performance_schema` off there is no warning at all. If the count fails, there is no warning and the error log says why.
 
 ### Online indexes (online=Y)
 
