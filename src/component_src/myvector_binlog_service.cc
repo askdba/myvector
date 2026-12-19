@@ -276,7 +276,7 @@ static std::string g_cfg_vec_chunk, g_cfg_lnk_chunk;
 /* myvector_migration_retain_seconds: one day; at most ten years. */
 static const long long kDefaultMigrationRetainSeconds = 86400;
 static const long long kMaxMigrationRetainSeconds = 315360000;
-static std::string g_cfg_replication, g_cfg_follower_wait;
+static std::string g_cfg_replication, g_cfg_follower_wait, g_cfg_migration_retain;
 static std::atomic<int> g_follower_wait_timeout_sec{kDefaultFollowerWaitTimeoutSec};
 
 /** Compute a deterministic binlog server_id from hostname + PID when not configured. */
@@ -1551,28 +1551,6 @@ void readConfigFile(const char* config_file) {
         myvector_set_checkpoint_buffer_bytes(bytes);
     }
 
-    /* RFC-005 4.11: how long the copy in InnoDB is kept after a move to
-     * files in replicated mode, for the replicas to write their own from. */
-    {
-        std::string text = vo.getOption("myvector_migration_retain_seconds");
-        long long seconds = kDefaultMigrationRetainSeconds;
-        if (!text.empty()) {
-            char* end = nullptr;
-            errno = 0;
-            unsigned long long v = strtoull(text.c_str(), &end, 10);
-            bool digits = text.find_first_not_of("0123456789") == std::string::npos;
-            if (!digits || errno != 0 || *end != '\0' ||
-                v > (unsigned long long)kMaxMigrationRetainSeconds)
-                fprintf(stderr,
-                        "MyVector: myvector_migration_retain_seconds must be a number of "
-                        "seconds from 0 to %lld; using %lld.\n",
-                        kMaxMigrationRetainSeconds, kDefaultMigrationRetainSeconds);
-            else
-                seconds = (long long)v;
-        }
-        myvector_set_migration_retain_seconds(seconds);
-    }
-
     /* Chunk sizes of indexes stored in InnoDB (RFC-005 D5): kept as read;
      * applyChunkSettings() applies them, at component start only. */
     std::lock_guard<std::mutex> l(g_cfg_chunk_mutex);
@@ -1580,6 +1558,7 @@ void readConfigFile(const char* config_file) {
     g_cfg_lnk_chunk = vo.getOption("myvector_index_lnk_chunk_bytes");
     g_cfg_replication = vo.getOption("myvector_index_replication");
     g_cfg_follower_wait = vo.getOption("myvector_follower_wait_timeout");
+    g_cfg_migration_retain = vo.getOption("myvector_migration_retain_seconds");
 }
 
 /* applyChunkSettings - set the chunk-size targets from what the config file
@@ -1604,13 +1583,14 @@ static void applyChunkSettings() {
         }
         return (size_t)v;
     };
-    std::string vec, lnk, replication, wait;
+    std::string vec, lnk, replication, wait, retain;
     {
         std::lock_guard<std::mutex> l(g_cfg_chunk_mutex);
         vec = g_cfg_vec_chunk;
         lnk = g_cfg_lnk_chunk;
         replication = g_cfg_replication;
         wait = g_cfg_follower_wait;
+        retain = g_cfg_migration_retain;
     }
     myvector_store::set_chunk_targets(
         chunk_bytes("myvector_index_vec_chunk_bytes", vec, def_vec),
@@ -1638,6 +1618,27 @@ static void applyChunkSettings() {
             wait_sec = (int)v;
     }
     g_follower_wait_timeout_sec = wait_sec;
+
+    /* RFC-005 4.11: how long the copy in InnoDB is kept after a move to
+     * files in replicated mode, for the replicas to write their own from.
+     * At component start only: a value read later must not end a period
+     * that replicas were told of. */
+    long long seconds = kDefaultMigrationRetainSeconds;
+    if (!retain.empty()) {
+        char* end = nullptr;
+        errno = 0;
+        unsigned long long v = strtoull(retain.c_str(), &end, 10);
+        bool digits = retain.find_first_not_of("0123456789") == std::string::npos;
+        if (!digits || errno != 0 || *end != '\0' ||
+            v > (unsigned long long)kMaxMigrationRetainSeconds)
+            fprintf(stderr,
+                    "MyVector: myvector_migration_retain_seconds must be a number of "
+                    "seconds from 0 to %lld; using %lld.\n",
+                    kMaxMigrationRetainSeconds, kDefaultMigrationRetainSeconds);
+        else
+            seconds = (long long)v;
+    }
+    myvector_set_migration_retain_seconds(seconds);
 }
 
 /* GetBaseTableColumnPositions() - Get the column ordinal positions of the

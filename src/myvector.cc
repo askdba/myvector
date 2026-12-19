@@ -1390,6 +1390,10 @@ bool HNSWMemoryIndex::saveIndexIncr(const string& path, const string& option) {
 }
 
 static GtidListenerState myvector_gtid_listener_state(MyVectorGtidSet* seen);
+static bool myvector_has_export(const std::string& path, const std::string& name,
+                                unsigned long long generation);
+static std::string myvector_sync_index_dir(const std::string& path, const std::string& name);
+static long long myvector_migration_retain();
 
 /* loadIndex - RFC-005 4.11: the column comment says which backend the index
  * should be on (m_declaredInnodb), the index_meta row and the files say where
@@ -1496,6 +1500,10 @@ bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
     bool retireRow = false;   // an active row next to its own complete export
     bool adopted = false;     // replicated mode: a taken-over move's stored copy
     bool toFileRow = false;   // replicated mode: its own export next to an active row
+    /* Replicated mode: a copy another state of the row says is there. If it
+     * is not after all (the row changed since it was read), nothing is
+     * loaded: an online index does not start empty in its place. */
+    bool keptCopy = false;
     if (rowKnown) {
         if (declared) {
             if (row.state == RS::MigratingFromFile || row.state == RS::None)
@@ -1516,22 +1524,21 @@ bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
             }
             /* innodb -> file (4.11). This server uses files only if it wrote
              * them for the row's generation. */
-            std::string marker;
-            const bool ownFiles =
-                files && row.format == 2 &&
-                hnswlib::HierarchicalDiskNSW<FP32>::readExportGen(indexfile, &marker) &&
-                marker == std::to_string(row.generation);
-            if (row.format == 2 && row.state == RS::Active && !row.writer && !files) {
-                /* Its writer's copy is the only one there is for this
-                 * server: the comment of a move to files came before the
-                 * row's change, or that of a move to InnoDB has not come
-                 * yet. Read and followed. */
+            const bool ownFiles = files && row.format == 2 &&
+                                  myvector_has_export(path, m_name, row.generation);
+            if (row.format == 2 && row.state == RS::Active && !row.writer && !ownFiles) {
+                /* Its writer's copy is the index (the column says files only
+                 * since a moment: the comment of a move to files comes
+                 * before the row's change). Files that are here were not
+                 * written for this generation. Read and followed. */
                 fromStore = true;
+                keptCopy = true;
             } else if (row.format == 2 && row.state == RS::MigratingToFile) {
                 /* The stored copy is complete and kept for this: without
                  * files of its own a server reads it, and then writes its
                  * files (the writer below, a follower in followStored()). */
                 fromStore = !ownFiles;
+                keptCopy = fromStore;
             } else if (row.format == 2 && row.state == RS::Dropped && !row.never_active) {
                 /* The stored copy was the index, and is gone: only files this
                  * server wrote for that generation stand in for it (an
@@ -1582,7 +1589,7 @@ bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
 
     m_innodb = fromStore;
     if (fromStore) {
-        if (!loadFromStore(requireSaved))
+        if (!loadFromStore(requireSaved || keptCopy))
             return failed();
         m_fileGap = false;
         /* Files next to an active row the column names are what an
@@ -1643,11 +1650,17 @@ bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
             }
         }
         if (toFileRow && graphUsable()) {
-            std::string berr;
-            if (!st->beginToFile(m_name, row.generation, &berr))
-                MYVEC_LOG_WARN("Index %s: loaded from its files; the copy in InnoDB is "
-                               "not marked as kept for the replicas yet (%s). "
-                               "MYVECTOR_INDEX_MIGRATE tries again.",
+            /* What finishSwitch() does, which this move did not get to. */
+            std::string berr = myvector_sync_index_dir(path, m_name);
+            if (berr.empty()) {
+                if (myvector_migration_retain() > 0)
+                    st->beginToFile(m_name, row.generation, &berr);
+                else
+                    st->drop(m_name, &berr);
+            }
+            if (!berr.empty())
+                MYVEC_LOG_WARN("Index %s: loaded from its files; its move to files is "
+                               "not finished (%s). MYVECTOR_INDEX_MIGRATE tries again.",
                                m_name.c_str(), berr.c_str());
         }
         /* Also for a row already dropped: deleting its chunks may have failed
@@ -1856,7 +1869,7 @@ bool HNSWMemoryIndex::dropIndex(const string& path) {
     if (m_follower)
         return true;
     bool stored = isInnoDB() || m_declaredInnodb;
-    if (!stored && st != nullptr && !st->replicated()) {
+    if (st != nullptr && (!stored || st->replicated())) {
         IndexStore::Info row;
         std::string ierr;
         if (!st->info(m_name, &row, &ierr)) {
@@ -1865,8 +1878,20 @@ bool HNSWMemoryIndex::dropIndex(const string& path) {
             MYVEC_LOG_ERROR("Index %s: %s", m_name.c_str(), storageError().c_str());
             return false;
         }
-        /* A dropped row too: its chunks may still be waiting to be deleted. */
-        stored = row.state != IndexStore::RowState::None;
+        if (!st->replicated()) {
+            /* A dropped row too: its chunks may still be waiting to be deleted. */
+            stored = row.state != IndexStore::RowState::None;
+        } else if (row.format == 2 && !row.writer) {
+            /* Another server's rows (this server built its own file index
+             * next to them, or has not loaded them): that server's to drop. */
+            return true;
+        } else if (!stored) {
+            /* A file index of this server's whose stored copy it still
+             * keeps for the replicas (4.11): a drop ends that too, or a
+             * later load would bring the index back from the copy. */
+            stored = row.format == 2 && row.state != IndexStore::RowState::None &&
+                     row.state != IndexStore::RowState::Dropped;
+        }
     }
     if (stored) {
         std::string err;
@@ -1968,6 +1993,36 @@ static std::atomic<long long> g_migration_retain_seconds{86400};
 void myvector_set_migration_retain_seconds(long long seconds) {
     g_migration_retain_seconds = seconds < 0 ? 0 : seconds;
 }
+static long long myvector_migration_retain() { return g_migration_retain_seconds.load(); }
+/* This server has files of the index that it wrote for that generation of
+ * its stored row (RFC-005 4.11). */
+static bool myvector_has_export(const std::string& path, const std::string& name,
+                                unsigned long long generation) {
+    std::string marker;
+    return hnswlib::HierarchicalDiskNSW<FP32>::readExportGen(
+               MyVectorIndexBase(path, name) + ".hnsw.index", &marker) &&
+           marker == std::to_string(generation);
+}
+
+/* A new file's name is durable only once its directory is. "" or why not. */
+static std::string myvector_sync_index_dir(const std::string& path, const std::string& name) {
+#ifndef _WIN32
+    const std::string file = MyVectorIndexBase(path, name) + ".hnsw.index";
+    const size_t slash = file.rfind('/');
+    const std::string dir = slash == std::string::npos ? "." : file.substr(0, slash + 1);
+    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dfd < 0 || fsync(dfd) != 0) {
+        const std::string err =
+            "could not sync the index directory (" + std::string(strerror(errno)) + ")";
+        if (dfd >= 0)
+            close(dfd);
+        return err;
+    }
+    close(dfd);
+#endif
+    return "";
+}
+
 /* Until when a copy that is kept since `since` (seconds since 1970) stays. */
 static std::string myvector_kept_until(long long since) {
     time_t until = (time_t)(since + g_migration_retain_seconds.load());
@@ -2458,30 +2513,23 @@ bool HNSWMemoryIndex::followExport(const IndexStore::Followed& row, const std::s
             MYVEC_LOG_ERROR("Index %s: %s", m_name.c_str(), why->c_str());
             return false;
         }
-#ifndef _WIN32
-        /* As finishSwitch(): a new file's name is durable only once its
-         * directory is. */
-        const size_t slash = filename.rfind('/');
-        const std::string dir =
-            slash == std::string::npos ? "." : filename.substr(0, slash + 1);
-        int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-        if (dfd < 0 || fsync(dfd) != 0) {
-            *why = "could not sync the index directory (" + std::string(strerror(errno)) +
-                   ")";
-            if (dfd >= 0)
-                close(dfd);
+        /* As finishSwitch(). */
+        *why = myvector_sync_index_dir(path, m_name);
+        if (!why->empty()) {
             disk->setExportGen(before);
             return false;
         }
-        close(dfd);
-#endif
     }
     std::unique_lock<std::shared_mutex> g(m_graphLock);
-    if (m_graphEpoch != epoch || m_buildsRunning > 0 || !m_follower) {
-        /* Replaced while the lock was let go: what was written is not the
-         * graph that is here. Without the files a later load reads the
-         * stored copy, or this server's build writes its own. */
-        removeFiles(path);
+    if (m_graphEpoch != epoch || m_buildsRunning > 0 || !m_follower || m_declaredInnodb) {
+        /* The graph was replaced while the lock was let go, or the column
+         * names InnoDB again. If the index is still on InnoDB, what was
+         * written is not the graph that is here: without the files a later
+         * load reads the stored copy. If it is on files now, they are the
+         * files it was loaded from a moment ago (a load found the export),
+         * or the ones a build of this server's has written since: kept. */
+        if (m_innodb && m_buildsRunning == 0)
+            removeFiles(path);
         return false;
     }
     m_innodb = false;
@@ -2563,11 +2611,18 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
             todo = following ? kUnload : kNothing;
         else if (!(row.state == RS::Active || toFile) || row.format != 2)
             todo = kNothing;  // nothing a follower can use
-        else if (!following && toFile && !declared)
-            /* The column says files. A graph that is here is this server's
-             * own (its export, or a build of its own): that is the index.
-             * None: the load reads its own files, or the stored copy. */
-            todo = graphUsable() ? kNothing : kFirstLoad;
+        else if (!following && toFile && !declared) {
+            /* The column says files. A graph that is here and was written
+             * to this server's files for the row's generation (its export,
+             * or a build of its own since) is the index. Any other one is
+             * older than the copy that is kept (this server was not there
+             * when the index was stored): the load reads that copy, or this
+             * server's files if there is no graph. */
+            auto* disk = dynamic_cast<hnswlib::HierarchicalDiskNSW<FP32>*>(m_alg_hnsw);
+            const bool own = graphUsable() && !m_innodb && disk != nullptr &&
+                             disk->getExportGen() == std::to_string(row.generation);
+            todo = own ? kNothing : kFirstLoad;
+        }
         else if (!following)
             /* A file index of this server's own is served until the
              * writer's copy has been read (4.11); nothing loaded is loaded
@@ -3344,20 +3399,9 @@ std::string HNSWMemoryIndex::finishSwitch(bool to_innodb, const std::string& pat
         /* The files are written and synced, but a new file's name is durable
          * only once its directory is: without this a power failure after the
          * rows are dropped could leave neither copy. */
-#ifndef _WIN32
-        const std::string file = MyVectorIndexBase(path, m_name) + ".hnsw.index";
-        const size_t slash = file.rfind('/');
-        const std::string dir = slash == std::string::npos ? "." : file.substr(0, slash + 1);
-        int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-        if (dfd < 0 || fsync(dfd) != 0) {
-            err = "could not sync the index directory (" + std::string(strerror(errno)) +
-                  "); the copy in InnoDB is kept";
-            if (dfd >= 0)
-                close(dfd);
+        err = myvector_sync_index_dir(path, m_name);
+        if (!err.empty())
             return err;
-        }
-        close(dfd);
-#endif
         /* Replicated mode (4.11, step 3): the rows stay, readable, for the
          * followers to export; expireToFile() removes them. Rows from
          * standalone mode, which no other server has, go at once. */
@@ -5639,15 +5683,26 @@ void myvector_open_index_impl(char* vecid,
          * refused before the index it serves is given up. Checked again
          * below for the index as opened from the new options. */
         string refused = vi->writeProblem(action);
-        /* The new options may name InnoDB for an index that is on files. */
-        if (refused.empty() && myvector_index_store() != nullptr &&
-            myvector_index_store()->replicated()) {
+        if (myvector_index_store() != nullptr && myvector_index_store()->replicated()) {
             string wanted = MyVectorOptions(effective_details).getOption("storage");
             transform(wanted.begin(), wanted.end(), wanted.begin(),
                       [](unsigned char c) { return static_cast<char>(tolower(c)); });
-            if (wanted == "innodb")
-                refused = myvector_index_store()->writeProblem(vecid,
-                                                               IndexStore::Write::Build);
+            if (wanted == "innodb") {
+                /* The new options may name InnoDB for an index that is on files. */
+                if (refused.empty())
+                    refused = myvector_index_store()->writeProblem(vecid,
+                                                                   IndexStore::Write::Build);
+            } else if (!refused.empty()) {
+                /* The column names files now, and the object was opened when
+                 * it named InnoDB (this server did not see the move to
+                 * files, only its end). A build writes this server's own
+                 * files then, and no row of another server's (4.11). */
+                IndexStore::Info row;
+                std::string ierr;
+                if (myvector_index_store()->info(vecid, &row, &ierr) && row.format == 2 &&
+                    !row.writer)
+                    refused.clear();
+            }
         }
         if (!refused.empty()) {
             vi->unlockShared();
@@ -6682,12 +6737,20 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
          * clock decide, so a restart or a takeover changes nothing. */
         static Clock::time_point next_expiry;
         static std::string logged_expiry;
+        static std::set<std::string> logged_held;
         static int failed_expiry = 0;
         if (now >= next_expiry) {
             next_expiry = now + std::chrono::seconds(10);
-            std::vector<std::string> gone;
+            std::vector<std::string> gone, held;
             std::string eerr;
-            if (!st->expireToFile(g_migration_retain_seconds.load(), &gone, &eerr)) {
+            /* Not while this server has no files of the index: the copy is
+             * then the only one it has (it took the index over before it
+             * had written them, and the poll below is still doing that). */
+            auto exported = [](const std::string& name, unsigned long long generation) {
+                return myvector_has_export(myvector_index_dir, name, generation);
+            };
+            if (!st->expireToFile(g_migration_retain_seconds.load(), exported, &gone, &held,
+                                  &eerr)) {
                 /* Once is nothing (a server that is still starting). */
                 if (++failed_expiry > 1 && eerr != logged_expiry) {
                     MYVEC_LOG_WARN("MyVector: the stored copies of indexes moved to files "
@@ -6699,10 +6762,25 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
                 failed_expiry = 0;
                 logged_expiry.clear();
             }
-            for (const std::string& name : gone)
+            for (const std::string& name : gone) {
                 MYVEC_LOG_INFO("Index %s: the copy kept in InnoDB after its move to files "
                                "is removed (myvector_migration_retain_seconds = %lld).",
                                name.c_str(), g_migration_retain_seconds.load());
+                logged_held.erase(name);
+                /* Said here too: the poll below may not get to it. */
+                AbstractVectorIndex* vi = g_indexes.has(name) ? g_indexes.get(name) : nullptr;
+                if (vi) {
+                    SharedLockGuard l(vi);
+                    vi->noteStoredCopyKept(0);
+                }
+            }
+            for (const std::string& name : held)
+                if (logged_held.insert(name).second)
+                    MYVEC_LOG_WARN("Index %s: its copy in InnoDB is kept longer than "
+                                   "myvector_migration_retain_seconds, for at most twice "
+                                   "that time: this server has no files of the index "
+                                   "yet. MYVECTOR_INDEX_LOAD writes them.",
+                                   name.c_str());
         }
     }
     if (!myvector_follow_problem().empty())
@@ -6740,9 +6818,42 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
              * (4.11): said in MYVECTOR_INDEX_STATUS. If the index here is
              * still on InnoDB (this server took it over before it had
              * exported), a load moves it to this server's files. */
-            if (row.format != 2 || !g_indexes.has(row.name))
+            if (row.format != 2)
                 continue;
             const bool kept = row.state == IndexStore::RowState::MigratingToFile;
+            if (!g_indexes.has(row.name)) {
+                /* Not open here, and no files of this server's for it: the
+                 * copy is all it has (it took the index over before it had
+                 * written them, and was restarted). Opened as
+                 * MYVECTOR_INDEX_LOAD does, which moves it to files. With
+                 * files it is loaded when it is asked for, as ever. */
+                if (!kept ||
+                    myvector_has_export(myvector_index_dir, row.name, row.generation))
+                    continue;
+                auto due = next_open.find(row.name);
+                if (due != next_open.end() && now < due->second)
+                    continue;
+                std::vector<char> vecid(row.name.begin(), row.name.end());
+                vecid.push_back('\0');
+                char empty[8] = "", action[8] = "load";
+                char result[MYVECTOR_BUFF_SIZE] = "";
+                myvector_open_index_impl(vecid.data(), empty, empty, action, empty, result,
+                                         true);
+                if (result[0] == '\0') {
+                    next_open.erase(row.name);
+                    logged_open.erase(row.name);
+                    continue;
+                }
+                next_open[row.name] = now + std::chrono::seconds(30);
+                if (logged_open[row.name] != result) {
+                    MYVEC_LOG_WARN("Index %s: its copy in InnoDB is kept after a move to "
+                                   "files, and this server has no files of it; it could "
+                                   "not be opened to write them: %s",
+                                   row.name.c_str(), result);
+                    logged_open[row.name] = result;
+                }
+                continue;
+            }
             bool note = false;
             {
                 AbstractVectorIndex* vi = g_indexes.get(row.name);

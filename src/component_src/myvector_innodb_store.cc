@@ -941,7 +941,8 @@ public:
                 bool never = false;
                 if (!s.query("SELECT state, generation, HEX(index_name), format_version, "
                              "writer_uuid = @@server_uuid, "
-                             "FLOOR(UNIX_TIMESTAMP(ckpt_time)), ckpt_seq = 0 "
+                             "TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', ckpt_time), "
+                             "ckpt_seq = 0 "
                              "FROM myvector.index_meta WHERE " +
                                  by_name(name),
                              [&](const Row& r) {
@@ -1125,8 +1126,10 @@ public:
                     return false;
                 const std::string where = " WHERE " + by_name(name) + " AND generation = " +
                                           std::to_string(generation);
+                /* UTC: the server that ends the period may be another one,
+                 * in another time zone. */
                 if (!s.exec("UPDATE myvector.index_meta SET state = 'migrating_to_file', "
-                            "ckpt_time = NOW(6)" + where +
+                            "ckpt_time = UTC_TIMESTAMP(6)" + where +
                                 " AND state = 'active' AND writer_uuid = @@server_uuid AND "
                                 "format_version = " + std::to_string(kFormatReplicated),
                             e))
@@ -1144,30 +1147,44 @@ public:
             err);
     }
 
-    bool expireToFile(long long retain_seconds, std::vector<std::string>* names,
-                      std::string* err) override {
+    bool expireToFile(
+        long long retain_seconds,
+        const std::function<bool(const std::string&, unsigned long long)>& exported,
+        std::vector<std::string>* names, std::vector<std::string>* held,
+        std::string* err) override {
         names->clear();
+        held->clear();
         if (retain_seconds < 0)
             retain_seconds = 0;
         return run(
             [&](Session& s, std::string* e) {
                 /* Short waits: this runs on the thread every index's storage
                  * uses, every few seconds. */
-                if (!s.exec("SET SESSION lock_wait_timeout = 5", e))
+                const char* brief = "SET SESSION lock_wait_timeout = 5, "
+                                    "innodb_lock_wait_timeout = 5";
+                if (!s.exec(brief, e))
                     return false;
                 struct Due {
                     std::string id, name;
+                    unsigned long long generation = 0;
+                    bool twice = false;
                 };
                 std::vector<Due> due;
-                if (!s.query("SELECT index_id, HEX(index_name) FROM myvector.index_meta "
+                const std::string R = std::to_string(retain_seconds);
+                /* ckpt_time is UTC here (beginToFile()), whatever the time
+                 * zone of this server or of the one that wrote it. */
+                if (!s.query("SELECT index_id, HEX(index_name), generation, ckpt_time <= "
+                             "UTC_TIMESTAMP(6) - INTERVAL 2 * " + R + " SECOND "
+                             "FROM myvector.index_meta "
                              "WHERE state = 'migrating_to_file' AND format_version = " +
                                  std::to_string(kFormatReplicated) +
                                  " AND writer_uuid = @@server_uuid AND ckpt_time <= "
-                                 "NOW(6) - INTERVAL " + std::to_string(retain_seconds) +
-                                 " SECOND",
+                                 "UTC_TIMESTAMP(6) - INTERVAL " + R + " SECOND",
                              [&](const Row& r) {
                                  Due d;
                                  d.id = r.cols[0];
+                                 d.generation = std::stoull(r.cols[2]);
+                                 d.twice = r.cols[3] == "1";
                                  if (unhex(r.cols[1], &d.name))
                                      due.push_back(d);
                                  return true;
@@ -1176,12 +1193,17 @@ public:
                     return false;
                 if (due.empty())
                     return true;
-                if (!session_setup(s, e))
+                /* (session_setup() sets the long waits of a save.) */
+                if (!session_setup(s, e) || !s.exec(brief, e))
                     return false;
                 /* Not writable now (read_only, say): the rows wait. */
                 if (!server_problem(s, true).empty())
                     return true;
                 for (const Due& d : due) {
+                    if (!d.twice && !exported(d.name, d.generation)) {
+                        held->push_back(d.name);
+                        continue;
+                    }
                     // Tombstone first, as drop(): the copy is gone at once.
                     if (!s.exec("UPDATE myvector.index_meta SET state = 'dropped' WHERE "
                                 "index_id = " + d.id + " AND state = 'migrating_to_file' "
@@ -1190,10 +1212,16 @@ public:
                         return false;
                     if (s.affected_rows() != 1)
                         continue;  // taken over, dropped or moved back meanwhile
-                    for (const char* t : {"index_vectors", "index_links", "index_upper"})
-                        if (!delete_batched(s, d.id, t, "index_id = " + d.id, e))
-                            return false;
                     names->push_back(d.name);
+                    for (const char* t : {"index_vectors", "index_links", "index_upper"})
+                        if (!delete_batched(s, d.id, t, "index_id = " + d.id, e)) {
+                            /* The row is a tombstone; a load of the index on
+                             * this server deletes what is left. */
+                            *e = "index " + d.name + ": its row is dropped, but not all "
+                                 "of its chunks were deleted (" + *e + "); "
+                                 "MYVECTOR_INDEX_LOAD of it on this server deletes them";
+                            return false;
+                        }
                 }
                 return true;
             },
@@ -1256,7 +1284,8 @@ public:
                 return s.query(
                     "SELECT HEX(index_name), state, format_version, generation, ckpt_seq, "
                     "writer_uuid = @@server_uuid, writer_uuid, "
-                    "FLOOR(UNIX_TIMESTAMP(ckpt_time)) FROM myvector.index_meta",
+                    "TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', ckpt_time) "
+                    "FROM myvector.index_meta",
                     [&](const Row& r) {
                         Followed f;
                         if (!unhex(r.cols[0], &f.name))

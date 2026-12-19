@@ -913,8 +913,19 @@
     }
 
     void saveIndex(const std::string &hnswFileName) {
+        /* Closed on every way out: a failed write throws, and a caller that
+         * tries again (a checkpoint, a follower's export) would leave more
+         * descriptors open each time. */
+        struct FdGuard {
+            int fd = -1;
+            ~FdGuard() {
+                if (fd >= 0)
+                    close(fd);
+            }
+        } hnswGuard, linksGuard, linksDataGuard;
         WriteCheckPointStatus(hnswFileName, CKPT_BEGIN_FULL_WRITE);
         int hnswFile = Open(hnswFileName.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        hnswGuard.fd = hnswFile;
 
         saveIndexHeader(hnswFile, hnswFileName);
 
@@ -941,6 +952,7 @@
             // it would otherwise leak on every failed write (e.g. every checkpoint
             // retry while the disk stays full). Ignore close()'s own result so a
             // second failure here does not mask the original write error.
+            hnswGuard.fd = -1;
             close(hnswFile);
             throw std::runtime_error(ss.str());
           }
@@ -950,12 +962,15 @@
         }
 
         Fsync(hnswFile, hnswFileName);
+        hnswGuard.fd = -1;  // Close() closes it, also when it throws
         Close(hnswFile, hnswFileName);
 
         std::string linksLocation = hnswFileName + ".links";
         int gt0LinksF = Open(linksLocation.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        linksGuard.fd = gt0LinksF;
         std::string linksDataLocation = hnswFileName + ".links.data";
         int gt0LinksDataF = Open(linksDataLocation.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        linksDataGuard.fd = gt0LinksDataF;
 
         /* The files now hold exactly these nodes, at these offsets: later
          * checkpoints rewrite them in place. (The map used to be filled only
@@ -979,9 +994,11 @@
             }
         }
         Fsync(gt0LinksF, linksLocation);
+        linksGuard.fd = -1;
         Close(gt0LinksF, linksLocation);
 
         Fsync(gt0LinksDataF, linksDataLocation);
+        linksDataGuard.fd = -1;
         Close(gt0LinksDataF, linksDataLocation);
         
         WriteCheckPointStatus(hnswFileName, CKPT_END_FULL_WRITE);

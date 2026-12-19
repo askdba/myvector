@@ -121,8 +121,8 @@ public:
         unsigned long long generation = 0;
         int format = 0;       ///< format_version: 1 standalone, 2 replicated
         bool writer = false;  ///< writer_uuid is this server
-        /* ckpt_time as seconds since 1970 (UTC): for a row that is
-         * 'migrating_to_file', when the move was made (beginToFile()). */
+        /* For a row that is 'migrating_to_file': when the move was made
+         * (beginToFile() writes UTC to ckpt_time), in seconds since 1970. */
         long long time_epoch = 0;
         /* A 'dropped' row that was never 'active': a move to InnoDB that was
          * taken back, or dropped before it ended. Its generation never was
@@ -170,11 +170,16 @@ public:
 
     /* Step 4: tombstone and delete the rows of every index this server
      * writes that has been 'migrating_to_file' for retain_seconds or longer.
-     * names: the indexes it did that for. False if one could not be done
-     * (*err); nothing is wrong if the server is not writable now, it is
-     * tried again. */
-    virtual bool expireToFile(long long retain_seconds, std::vector<std::string>* names,
-                              std::string* err) = 0;
+     * exported(name, generation): this server has its own files of that
+     * generation; without them the copy is the only one it has, and is kept
+     * (held) for up to twice the time. names: the indexes whose copy was
+     * removed. False if one could not be done (*err); nothing is wrong if
+     * the server is not writable now, it is tried again. */
+    virtual bool expireToFile(
+        long long retain_seconds,
+        const std::function<bool(const std::string&, unsigned long long)>& exported,
+        std::vector<std::string>* names, std::vector<std::string>* held,
+        std::string* err) = 0;
 
     /* True if an active saved index exists, or if that can't be told. */
     virtual bool exists(const std::string& name) = 0;

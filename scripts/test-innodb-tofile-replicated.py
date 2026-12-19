@@ -20,7 +20,9 @@ stored in InnoDB in replicated mode at the start.
       the replicas keep answering from the stored copy and say why; a build
       on R1 gives it an online index on its own files, and leaves the row.
   T6. A round trip: back to InnoDB during the period. The replicas follow
-      the new generation and their files are gone.
+      the new generation and their files are gone. A replica that did not
+      replicate during a round trip replaces its older files and graph. A
+      drop on the primary during the period removes the copy at once.
   T7. A build on a replica in flight while the move arrives.
   T8. Expiry: the row is 'dropped' and its chunks are gone on every server;
       the replicas' files load after a restart; the online index is unloaded
@@ -28,8 +30,9 @@ stored in InnoDB in replicated mode at the start.
       was stopped for the whole period has no index until it is built there.
       With myvector_migration_retain_seconds = 0 the copy is removed at once.
   T9. A takeover on R1 during the period, for an index it has exported and
-      an online one it has not: it has its own files of both, and removes
-      the copies when their time has come.
+      an online one it has not: it has its own files of both, writes them
+      again after losing them, and removes the copies when their time has
+      come.
 
 Usage:
   python3 scripts/test-innodb-tofile-replicated.py \\
@@ -56,7 +59,7 @@ rep, idle = mg.rep, mg.idle
 DIM = rep.DIM
 ROWS = 1200
 LONG = 3600   # a retention period that does not end during the test
-SHORT = 45    # R1's: the takeover test waits for it
+SHORT = 70    # R1's: the takeover test waits for it
 EXPIRE = 5    # P's, once the expiry test starts
 meta, status, storage, role = mg.meta, mg.status, mg.storage, mg.role
 ann, files, comment, call, build = mg.ann, mg.files, mg.comment, mg.call, mg.build
@@ -208,18 +211,24 @@ def main():
 
         def searcher():
             while not stop.is_set():
-                if ann(R1, a, probe_vectors()[:5]) is None:
-                    fails.append(time.time())
+                try:
+                    if ann(R1, a, probe_vectors()[:5]) is None:
+                        fails.append("a search failed")
+                except Exception as e:  # noqa: BLE001
+                    fails.append(f"{type(e).__name__}: {e}")
+                    return
                 done[0] += 1
 
-        th = threading.Thread(target=searcher)
+        th = threading.Thread(target=searcher, daemon=True)
         th.start()
-        time.sleep(2)
-        out = migrate(P, a)
-        ok_r, d_r = exported(P, (R1, R2), a, gen)
-        time.sleep(2)
-        stop.set()
-        th.join()
+        try:
+            time.sleep(2)
+            out = migrate(P, a)
+            ok_r, d_r = exported(P, (R1, R2), a, gen)
+            time.sleep(2)
+        finally:
+            stop.set()
+            th.join(120)
         st_p = status(P, a)
         record("T1 the primary moved the index to its files and keeps the stored copy",
                "SUCCESS" in out and storage(P, a) == "file" and marker(P, a) == str(gen)
@@ -232,7 +241,7 @@ def main():
         record("T1 each replica wrote the index to its own files and answers as P",
                ok_r, d_r)
         record("T1 no search on R1 failed during the move", not fails and done[0] > 5,
-               f"{done[0]} rounds of searches, {len(fails)} failed")
+               f"{done[0]} rounds of searches, {len(fails)} failed {fails[:1]}")
         record("T1 the row is 'migrating_to_file' on every server; the replicas wrote "
                "nothing",
                states(a) == ["migrating_to_file"] * 3 and wrote_nothing(R1)
@@ -370,6 +379,46 @@ def main():
         ok_f, d_f = follow_all(P, (R1,), rt)
         record("T6 after a restart R1 follows the new generation", ok_f, d_f)
 
+        # ---- T6, continued: a replica that was not replicating while the
+        # index went back to InnoDB, changed, and was moved to files again ----
+        out_f = migrate(P, rt)
+        g2 = meta(P, rt)["gen"]
+        ok_e, d_e = exported(P, (R1, R2), rt, g2)
+        R2.sql("STOP REPLICA;", db=None)
+        out_i = migrate(P, rt, "innodb")
+        rt.insert(300)
+        out_b = build(P, rt)
+        out_f2 = migrate(P, rt)
+        g3 = meta(P, rt)["gen"]
+        stale = marker(R2, rt)
+        R2.sql("START REPLICA;", db=None)
+        ok_3, d_3 = exported(P, (R2, R1), rt, g3)
+        record("T6 a replica that still has the files and the graph of an earlier "
+               "generation in memory replaces them with the copy that is kept",
+               "SUCCESS" in out_f and ok_e and "SUCCESS" in out_i and "SUCCESS" in out_b
+               and "SUCCESS" in out_f2 and g3 > g2 and stale == str(g2) and ok_3
+               and wrote_nothing(R2),
+               f"generation {g2} -> {g3}; R2 had files for generation {stale!r} while it "
+               f"did not replicate; then: {d_3}")
+
+        # ---- T6, continued: a drop on the primary during the period ----
+        before = meta(P, c2)["state"]
+        out_d = call(P, f"CALL mysql.myvector_index_drop('{c2.idx}');")
+        after = meta(P, c2)["state"]
+        back = load(P, c2)[0]
+        caught_up(P, R1)
+        ok1, d1 = (storage(R1, c2) == "file" and bool(files(R1, c2))
+                   and ann(R1, c2, probe_vectors()[:2]) is not None), storage(R1, c2)
+        record("T6 MYVECTOR_INDEX_DROP on the primary during the period removes the copy "
+               "at once, and a load does not bring the index back; a replica keeps the "
+               "files it wrote",
+               before == "migrating_to_file" and after == "dropped" and chunks(P, c2) == 0
+               and "ERROR" in back and not files(P, c2)
+               and ann(P, c2, probe_vectors()[:2]) is None and ok1,
+               f"drop: {out_d.strip()!r}; row {before} -> {after}; a load on P says "
+               f"{back.strip()[:120]!r}; R1: storage {d1}, searches "
+               f"{'answer' if ok1 else 'fail'}")
+
         # ---- T7: a build on a replica that races the replica's own export ----
         bf = T["bf"]
         bf.insert(6000)
@@ -391,11 +440,11 @@ def main():
                 res["refused"] += 1
 
         writable(R1, True)
-        th = threading.Thread(target=builder)
+        th = threading.Thread(target=builder, daemon=True)
         th.start()
         time.sleep(1)
         out = migrate(P, bf)
-        th.join()
+        th.join(180)
         writable(R1, False)
         wait_for(lambda: storage(R1, bf) == "file" and marker(R1, bf) == str(gb), 90)
         ok1, d1 = own_file_index(R1, P, bf, gb)
@@ -515,14 +564,18 @@ def main():
         caught_up(P, R2)
         wait_for(lambda: ann(R2, ref, probe_vectors()[:2]) is None, 60)
         okp, dp = mg.matches_table(P, ref)
+        lost = ann(R2, ref, probe_vectors()[:2]) is None and not files(R2, ref)
+        writable(R2, True)
+        out_b = build(R2, ref)   # with no load before it
+        writable(R2, False)
+        okb, db = mg.matches_table(R2, ref)
         record("T8 with myvector_migration_retain_seconds = 0 the copy is removed at "
-               "once, and a replica that followed it has no index",
+               "once; a replica that followed it has no index until it is built there",
                ok_f and "SUCCESS" in out and at_once == "dropped" and chunks(P, ref) == 0
-               and storage(P, ref) == "file" and okp
-               and ann(R2, ref, probe_vectors()[:2]) is None and not files(R2, ref)
-               and wrote_nothing(R2),
+               and storage(P, ref) == "file" and okp and lost and "SUCCESS" in out_b
+               and okb and storage(R2, ref) == "file" and wrote_nothing(R2),
                f"{out.strip()!r}; row {at_once!r} when the call returned; P: {dp}; R2: "
-               f"searches {'fail' if ann(R2, ref, probe_vectors()[:2]) is None else 'answer'}")
+               f"no index: {lost}; build there: {out_b.strip()!r}; {db}")
 
         # ---- T9: a takeover during the period ----
         k, kon = T["k"], T["kon"]
@@ -539,7 +592,7 @@ def main():
             raise RuntimeError("the replicas did not catch up")
         # Late enough that the time counted from the takeover would end
         # clearly after the time counted from the move.
-        time.sleep(max(0, moved + 20 - time.time()))
+        time.sleep(max(0, moved + 30 - time.time()))
         writable(P, False)
         R1.sql("STOP REPLICA; RESET REPLICA ALL;", db=None)
         writable(R1, True)
@@ -564,6 +617,18 @@ def main():
                f"{mk}; {dk}; online: storage {storage(R1, kon)}, files for generation "
                f"{marker(R1, kon)!r} (row {gkon}), {dkon}")
         early = meta(R1, k)["state"]
+        # The new writer loses its files of one index and is restarted: it
+        # writes them again from the copy, by itself.
+        idle.sh(["docker", "exec", R1.name, "bash", "-c",
+                 f"rm -f {mg.DATADIR}/{k.idx}.hnsw.index*"])
+        R1.restart()
+        again = wait_for(lambda: marker(R1, k) == str(gk) and storage(R1, k) == "file", 40)
+        state_then = meta(R1, k)["state"]
+        okk, dk = mg.matches_table(R1, k)
+        record("T9 the new writer, restarted without its files of an index, writes "
+               "them again from the copy while it is kept",
+               again and okk and state_then == "migrating_to_file",
+               f"files for generation {marker(R1, k)!r} (row {gk}); row {state_then}; {dk}")
         wait_for(lambda: meta(R1, k)["state"] == "dropped"
                  and meta(R1, kon)["state"] == "dropped", SHORT + 60)
         dropped = time.time()
@@ -573,7 +638,7 @@ def main():
         record("T9 R1 removes the copies when their time is up, counted from the move",
                early == "migrating_to_file" and meta(R1, k)["state"] == "dropped"
                and chunks(R1, k) == 0 and chunks(R1, kon) == 0
-               and SHORT - 2 <= dropped - moved <= SHORT + 40
+               and SHORT - 2 <= dropped - moved <= SHORT + 25
                and dropped - took < SHORT and okk and ok2 and chunks(R2, k) == 0,
                f"dropped {dropped - moved:.0f} s after the move and {dropped - took:.0f} "
                f"s after the takeover (period {SHORT} s); R1: {dk}; {d2}")
