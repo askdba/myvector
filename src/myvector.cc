@@ -1594,9 +1594,22 @@ bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
         }
     }
 
+    /* As above, for a column that says files: a build here is filling the
+     * graph, and the copy another state of the row says is there (a kept
+     * one, a writer's) must not replace it under the build. */
+    if (fromStore && m_buildsRunning > 0 && replicated && !declared) {
+        setStorageError("a build of this index is running on this server; the copy in "
+                        "InnoDB is loaded when the build has ended");
+        return failed();
+    }
+
     m_innodb = fromStore;
     if (fromStore) {
-        if (!loadFromStore(requireSaved || keptCopy))
+        /* An active row was stored: if its copy is gone by now (dropped
+         * since the row was read), that is an error, not an index that
+         * starts empty; and the files below stay. */
+        if (!loadFromStore(requireSaved || keptCopy ||
+                           (rowKnown && row.state == RS::Active)))
             return failed();
         m_fileGap = false;
         /* Files next to an active row the column names are what an

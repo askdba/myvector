@@ -91,6 +91,13 @@ def load(node, *tables):
     return [call(node, f"CALL mysql.myvector_index_load('{t.idx}');") for t in tables]
 
 
+def answers(node, t, vectors):
+    """A search on `node` works and finds rows: ann() gives [] for an index
+    that is loaded and empty, and None only for one that is not loaded."""
+    r = ann(node, t, vectors)
+    return r is not None and all(r)
+
+
 def marker(node, t):
     """The generation the files on `node` were written for ('' if none)."""
     r = idle.sh(["docker", "exec", node.name, "bash", "-c",
@@ -213,8 +220,8 @@ def main():
         def searcher():
             while not stop.is_set():
                 try:
-                    if ann(R1, a, probe_vectors()[:5]) is None:
-                        fails.append("a search failed")
+                    if not answers(R1, a, probe_vectors()[:5]):
+                        fails.append("a search failed or found nothing")
                 except Exception as e:  # noqa: BLE001
                     fails.append(f"{type(e).__name__}: {e}")
                     return
@@ -413,16 +420,16 @@ def main():
         caught_up(P, R2)
         time.sleep(3)   # a poll of R2
         okp, dp = mg.matches_table(P, on)
-        b2 = ann(R2, on, probe_vectors())
+        b2 = answers(R2, on, probe_vectors())
         record("T5 a build from other options on the primary during the period leaves "
                "the copy the replicas answer from",
                "ef=" not in opts and "SUCCESS" in out_o and okp and storage(P, on) == "file"
                and meta(P, on)["state"] == "migrating_to_file" and chunks(P, on) > 0
-               and marker(P, on) == str(gon) and b2 is not None
+               and marker(P, on) == str(gon) and b2
                and storage(R2, on) == "innodb",
                f"build: {out_o.strip()!r}; P: {dp}, row {meta(P, on)['state']}, "
                f"{chunks(P, on)} chunk rows; R2: storage {storage(R2, on)}, searches "
-               f"{'answer' if b2 is not None else 'fail'}")
+               f"{'answer' if b2 else 'fail'}")
 
         # ---- T6, continued: a drop on the primary during the period ----
         before = meta(P, c2)["state"]
@@ -431,7 +438,7 @@ def main():
         back = load(P, c2)[0]
         caught_up(P, R1)
         ok1, d1 = (storage(R1, c2) == "file" and bool(files(R1, c2))
-                   and ann(R1, c2, probe_vectors()[:2]) is not None), storage(R1, c2)
+                   and answers(R1, c2, probe_vectors()[:2])), storage(R1, c2)
         record("T6 MYVECTOR_INDEX_DROP on the primary during the period removes the copy "
                "at once, and a load does not bring the index back; a replica keeps the "
                "files it wrote",
@@ -615,7 +622,7 @@ def main():
         # ---- T8, continued: with no period, a replica that did not replicate
         # while the index went back to InnoDB and to files again ----
         load(R1, rt)
-        served = ann(R1, rt, probe_vectors()[:2]) is not None
+        served = answers(R1, rt, probe_vectors()[:2])
         g_old = marker(R1, rt)
         R1.sql("STOP REPLICA;", db=None)
         o_i = migrate(P, rt, "innodb")
