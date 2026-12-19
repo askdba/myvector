@@ -967,6 +967,16 @@ point. (2) After file → innodb the index's files are deleted. (3)
 `migrating_to_file` and `myvector_migration_retain_seconds` are not used in
 standalone mode, where step 4 runs at once; they arrive with replicated mode.
 
+**As implemented (Phase 2b, third part).** file → innodb in replicated mode:
+the steps are those above, run by the writer, and logged. A follower never
+writes during a migration: it keeps its own file index while the row is
+`migrating_from_file`, and when the row is `active` and its column says
+`innodb` it loads the writer's graph and deletes its files. After a takeover
+the new writer finishes the migration from its own files if it has them,
+from the stored copy otherwise. The warning of 4.8 is given in standalone
+mode for a build or a migration to `innodb`. innodb → file in replicated
+mode follows.
+
 ### 4.12 Checkpoint timer
 
 ```text

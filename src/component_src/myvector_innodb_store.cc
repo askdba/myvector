@@ -930,12 +930,16 @@ public:
                 if (!s.exec("SET SESSION lock_wait_timeout = 120", e) ||
                     !s.exec("SET SESSION innodb_lock_wait_timeout = 120", e))
                     return false;
-                if (!s.query("SELECT state, generation, HEX(index_name) FROM "
-                             "myvector.index_meta WHERE " + by_name(name),
+                std::string format, writer;
+                if (!s.query("SELECT state, generation, HEX(index_name), format_version, "
+                             "writer_uuid = @@server_uuid FROM myvector.index_meta WHERE " +
+                                 by_name(name),
                              [&](const Row& r) {
                                  state = r.cols[0];
                                  gen = r.cols[1];
                                  stored_name = r.cols[2];
+                                 format = r.cols[3];
+                                 writer = r.cols[4];
                                  return false;
                              },
                              e)) {
@@ -948,6 +952,8 @@ public:
                 if (state.empty() || stored_name != hex(name.data(), name.size()))
                     return true;
                 out->generation = std::stoull(gen);
+                out->format = format.empty() ? 0 : std::stoi(format);
+                out->writer = writer == "1";
                 out->state = state == "active"                ? RowState::Active
                              : state == "dropped"             ? RowState::Dropped
                              : state == "migrating_from_file" ? RowState::MigratingFromFile
@@ -1225,6 +1231,30 @@ public:
                             e))
                     return false;
                 *claimed = s.affected_rows();
+                return true;
+            },
+            err);
+    }
+
+    bool replicasConnected(const std::vector<unsigned long>& own, long long* n,
+                           std::string* err) override {
+        *n = 0;
+        return run(
+            [&](Session& s, std::string* e) {
+                /* threads, not processlist: it shows other accounts' sessions
+                 * without the PROCESS privilege. */
+                std::string sql = "SELECT COUNT(*) FROM performance_schema.threads WHERE "
+                                  "PROCESSLIST_COMMAND LIKE 'Binlog Dump%'";
+                if (!own.empty()) {
+                    sql += " AND PROCESSLIST_ID NOT IN (";
+                    for (size_t i = 0; i < own.size(); i++)
+                        sql += (i ? "," : "") + std::to_string(own[i]);
+                    sql += ")";
+                }
+                std::string v;
+                if (!scalar(s, sql, &v, e))
+                    return false;
+                *n = v.empty() ? 0 : std::stoll(v);
                 return true;
             },
             err);

@@ -2305,6 +2305,7 @@ void FlushOnlineVectorIndexes() {
 namespace myvector_component {
 
 static GtidListenerState listener_gtid_state(MyVectorGtidSet* seen);
+static void listener_conn_ids(std::vector<unsigned long>* ids);
 
 class MyVectorBinlogServiceImpl : public MyVectorBinlogService {
 public:
@@ -2436,8 +2437,15 @@ public:
         listener_exited_.store(false);
         gqueue_.clear_shutdown();  // reset for restart (stop sets it, never clears)
         myvector_set_gtid_listener(&listener_gtid_state);
+        myvector_set_listener_conn_ids(&listener_conn_ids);
         binlog_thread_ = new std::thread(&MyVectorBinlogServiceImpl::binlog_loop_fn, this, myvector_index_bg_threads);
         return 0;
+    }
+
+    /* The listener's sessions on this server, current and earlier. */
+    void conn_ids(std::vector<unsigned long>* ids) {
+        std::lock_guard<std::mutex> lock(conn_ids_mutex_);
+        *ids = conn_ids_;
     }
 
     std::string stop_and_list_connections() override {
@@ -3603,6 +3611,10 @@ MyVectorBinlogService& get_binlog_service() { return binlog_service_impl(); }
 
 static GtidListenerState listener_gtid_state(MyVectorGtidSet* seen) {
   return binlog_service_impl().gtid_state(seen);
+}
+
+static void listener_conn_ids(std::vector<unsigned long>* ids) {
+  binlog_service_impl().conn_ids(ids);
 }
 
 SERVICE_REGISTRATION(myvector_binlog_service, &get_binlog_service());

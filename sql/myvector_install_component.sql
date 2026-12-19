@@ -297,6 +297,16 @@ BEGIN
         -- below output goes to the terminal as a single status from this procedure
         SELECT status As Status;
 
+        -- RFC-005 4.8: an index stored in InnoDB without replicated mode while
+        -- replicas are connected. A warning on the CALL (SHOW WARNINGS), last,
+        -- so that no later statement clears it; Status stays as it is.
+        IF action = 'build' AND LEFT(status, 7) = 'SUCCESS' THEN
+          SET extra = IFNULL(MYVECTOR_SEARCH_OPEN_UDF(myvectorcolumn, colinfo, '', 'replica_warning', ''), '');
+          IF extra <> '' THEN
+            SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = extra, MYSQL_ERRNO = 1642;
+          END IF;
+        END IF;
+
 END
 //
 
@@ -308,6 +318,11 @@ END
 --   1. the component saves the index to the target storage and uses it;
 --   2. ALTER TABLE changes storage= in the column comment;
 --   3. the component removes the copy on the old storage.
+--
+-- With myvector_index_replication = ON only 'innodb' is available, and only
+-- on the server that writes the index rows (the primary): the rows and the
+-- ALTER TABLE replicate, and each replica switches from its own files to the
+-- primary's index when the move is complete.
 --
 -- SQL SECURITY INVOKER: the ALTER TABLE runs with the caller's privileges and
 -- metadata locks. It restates the column from INFORMATION_SCHEMA (type,
@@ -448,6 +463,14 @@ BEGIN
 	END IF;
 
 	SELECT status AS Status;
+
+	-- RFC-005 4.8, as after a build (see MYVECTOR_INDEX_INTERNAL).
+	IF status = 'SUCCESS' AND target = 'innodb' THEN
+	  SET status = IFNULL(MYVECTOR_SEARCH_OPEN_UDF(myvectorcolumn, colinfo, '', 'replica_warning', ''), '');
+	  IF status <> '' THEN
+	    SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = status, MYSQL_ERRNO = 1642;
+	  END IF;
+	END IF;
 END
 //
 
