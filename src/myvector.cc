@@ -6731,10 +6731,12 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
             logged_warning = warning;
         }
     }
-    {
-        /* innodb -> file, step 4 (4.11): the copies this server kept for the
-         * replicas long enough are removed. The rows and the database's
-         * clock decide, so a restart or a takeover changes nothing. */
+    /* innodb -> file, step 4 (4.11): the copies this server kept for the
+     * replicas long enough are removed. The rows and the database's clock
+     * decide, so a restart or a takeover changes nothing. Called after the
+     * rows below were looked at, so that an index this server has no files
+     * of yet is opened (and written to its files) first. */
+    auto expire = [&]() {
         static Clock::time_point next_expiry;
         static std::string logged_expiry;
         static std::set<std::string> logged_held;
@@ -6745,11 +6747,15 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
             std::string eerr;
             /* Not while this server has no files of the index: the copy is
              * then the only one it has (it took the index over before it
-             * had written them, and the poll below is still doing that). */
-            auto exported = [](const std::string& name, unsigned long long generation) {
-                return myvector_has_export(myvector_index_dir, name, generation);
+             * had written them, and the poll is doing that). Unless twice
+             * the time has passed and the index is not open here, which is
+             * an index that can't be opened (its table is gone, say). */
+            auto removable = [](const std::string& name, unsigned long long generation,
+                                bool overdue) {
+                return myvector_has_export(myvector_index_dir, name, generation) ||
+                       (overdue && !g_indexes.has(name));
             };
-            if (!st->expireToFile(g_migration_retain_seconds.load(), exported, &gone, &held,
+            if (!st->expireToFile(g_migration_retain_seconds.load(), removable, &gone, &held,
                                   &eerr)) {
                 /* Once is nothing (a server that is still starting). */
                 if (++failed_expiry > 1 && eerr != logged_expiry) {
@@ -6777,14 +6783,16 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
             for (const std::string& name : held)
                 if (logged_held.insert(name).second)
                     MYVEC_LOG_WARN("Index %s: its copy in InnoDB is kept longer than "
-                                   "myvector_migration_retain_seconds, for at most twice "
-                                   "that time: this server has no files of the index "
-                                   "yet. MYVECTOR_INDEX_LOAD writes them.",
+                                   "myvector_migration_retain_seconds: this server has no "
+                                   "files of the index yet, and writes them first "
+                                   "(MYVECTOR_INDEX_STATUS says why if it can't).",
                                    name.c_str());
         }
-    }
-    if (!myvector_follow_problem().empty())
+        };
+    if (!myvector_follow_problem().empty()) {
+        expire();
         return;  // what is loaded keeps serving the checkpoint it is at
+    }
 
     std::vector<IndexStore::Followed> rows;
     std::string err;
@@ -6939,6 +6947,7 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
             logged_open[row.name] = result;
         }
     }
+    expire();
 }
 
 bool myvector_migrations_wanted() {

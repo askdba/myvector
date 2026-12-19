@@ -1149,7 +1149,7 @@ public:
 
     bool expireToFile(
         long long retain_seconds,
-        const std::function<bool(const std::string&, unsigned long long)>& exported,
+        const std::function<bool(const std::string&, unsigned long long, bool)>& removable,
         std::vector<std::string>* names, std::vector<std::string>* held,
         std::string* err) override {
         names->clear();
@@ -1200,7 +1200,7 @@ public:
                 if (!server_problem(s, true).empty())
                     return true;
                 for (const Due& d : due) {
-                    if (!d.twice && !exported(d.name, d.generation)) {
+                    if (!removable(d.name, d.generation, d.twice)) {
                         held->push_back(d.name);
                         continue;
                     }

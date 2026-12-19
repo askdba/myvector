@@ -643,6 +643,32 @@ def main():
                f"dropped {dropped - moved:.0f} s after the move and {dropped - took:.0f} "
                f"s after the takeover (period {SHORT} s); R1: {dk}; {d2}")
 
+        # ---- T9, continued: the new writer has no files of an index, and
+        # its first look at the row comes after twice the period ----
+        out_i = migrate(R1, x, "innodb")
+        out_f = migrate(R1, x)
+        gx2 = meta(R1, x)["gen"]
+        had = marker(R1, x) == str(gx2) and meta(R1, x)["state"] == "migrating_to_file"
+        idle.sh(["docker", "exec", R1.name, "bash", "-c",
+                 f"rm -f {mg.DATADIR}/{x.idx}.hnsw.index*"])
+        R1.set_config(myvector_migration_retain_seconds=1)
+        idle.sh(["docker", "stop", R1.name])
+        time.sleep(3)   # more than twice the period, with no server to look
+        idle.sh(["docker", "start", R1.name])
+        R1.srv.wait_ready()
+        again = wait_for(lambda: marker(R1, x) == str(gx2) and storage(R1, x) == "file", 60)
+        gone_then = wait_for(lambda: meta(R1, x)["state"] == "dropped", 60)
+        okx, dx = mg.matches_table(R1, x)
+        R1.restart()
+        load(R1, x)
+        okx2, dx2 = mg.matches_table(R1, x)
+        record("T9 a new writer without files of an index, whose first look comes after "
+               "twice the period, writes them before the copy is removed",
+               "SUCCESS" in out_i and "SUCCESS" in out_f and had and again and gone_then
+               and okx and okx2 and chunks(R1, x) == 0 and marker(R1, x) == str(gx2),
+               f"generation {gx2}; files written again: {again}; then row "
+               f"{meta(R1, x)['state']}; {dx}; after a restart: {dx2}")
+
         for n in nodes:
             okr, dr = (True, "") if n is R1 else mg.replica_ok(n)
             log = n.log()

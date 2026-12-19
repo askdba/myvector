@@ -170,14 +170,15 @@ public:
 
     /* Step 4: tombstone and delete the rows of every index this server
      * writes that has been 'migrating_to_file' for retain_seconds or longer.
-     * exported(name, generation): this server has its own files of that
-     * generation; without them the copy is the only one it has, and is kept
-     * (held) for up to twice the time. names: the indexes whose copy was
-     * removed. False if one could not be done (*err); nothing is wrong if
-     * the server is not writable now, it is tried again. */
+     * removable(name, generation, overdue): the caller's word that the
+     * copy may go (this server has its own files of that generation, or
+     * never will); overdue: twice the time has passed. A copy it says no to
+     * is kept (held). names: the indexes whose copy was removed. False if
+     * one could not be done (*err); nothing is wrong if the server is not
+     * writable now, it is tried again. */
     virtual bool expireToFile(
         long long retain_seconds,
-        const std::function<bool(const std::string&, unsigned long long)>& exported,
+        const std::function<bool(const std::string&, unsigned long long, bool)>& removable,
         std::vector<std::string>* names, std::vector<std::string>* held,
         std::string* err) = 0;
 
