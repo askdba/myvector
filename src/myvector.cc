@@ -1628,7 +1628,7 @@ bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
          * from are still the index. So is the copy that is kept after a
          * move to files (4.11), which this server then writes out again. */
         const bool kept = replicated && rowKnown && !declared && row.format == 2 &&
-                          row.state == RS::MigratingToFile;
+                          row.state == RS::MigratingToFile && m_buildsRunning == 0;
         if (!retireRow && !kept)
             return failed();
         MYVEC_LOG_WARN("Index %s: its files could not be loaded; loading the copy in "
@@ -3360,6 +3360,11 @@ HNSWMemoryIndex::Switch HNSWMemoryIndex::switchBackend(bool to_innodb,
         return fail("the index is not loaded; load or build it first");
     if (m_isParallelBuild)
         return fail("the index is being built");
+    /* A serial build too: the graph is not whole until it has ended, and a
+     * move would save it as the index. */
+    if (m_buildsRunning > 0)
+        return fail("a build of this index is running on this server; try again when "
+                    "it has ended");
     if (m_incrUpdates && at == nullptr)
         return fail("an online index changes storage only through the binlog listener");
     if (m_incrUpdates && !at->gtids_known)
