@@ -1882,7 +1882,16 @@ bool HNSWMemoryIndex::dropIndex(const string& path, bool replaced) {
          * and its listener has not started again yet. */
         IndexStore::Info own;
         std::string oerr;
-        if (st == nullptr || !st->info(m_name, &own, &oerr) || own.format != 2 || !own.writer)
+        if (st == nullptr)
+            return true;
+        if (!st->info(m_name, &own, &oerr)) {
+            setStorageError("its graph was removed here, but myvector.index_meta could "
+                            "not be read to see which server writes its stored copy (" +
+                            oerr + ")");
+            MYVEC_LOG_ERROR("Index %s: %s", m_name.c_str(), storageError().c_str());
+            return false;
+        }
+        if (own.format != 2 || !own.writer)
             return true;
     }
     bool stored = isInnoDB() || m_declaredInnodb;
@@ -6735,6 +6744,9 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
     static std::string logged_problem, logged_warning, logged_read;
     static std::map<string, Clock::time_point> next_open;
     static std::map<string, string> logged_open;
+    /* The generation of a kept row this server writes that the poll tried
+     * and failed to open (expiry below). */
+    static std::map<string, unsigned long long> failed_kept;
     const Clock::time_point now = Clock::now();
 
     /* The requirements can change while the server runs (a filter added, the
@@ -6794,12 +6806,13 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
              * then the only one it has (it took the index over before it
              * had written them, and the poll is doing that). Unless twice
              * the time has passed and the poll could not open the index
-             * (its table is gone, say): next_open has what it tried and
-             * failed to open. */
+             * (its table is gone, say): failed_kept has the generation it
+             * tried and failed to open. */
             auto removable = [](const std::string& name, unsigned long long generation,
                                 bool overdue) {
                 return myvector_has_export(myvector_index_dir, name, generation) ||
-                       (overdue && !g_indexes.has(name) && next_open.count(name) != 0);
+                       (overdue && !g_indexes.has(name) && failed_kept.count(name) != 0 &&
+                        failed_kept[name] == generation);
             };
             if (!st->expireToFile(g_migration_retain_seconds.load(), removable, &gone, &held,
                                   &eerr)) {
@@ -6815,6 +6828,7 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
                 logged_expiry.clear();
             }
             for (const std::string& name : gone) {
+                failed_kept.erase(name);
                 MYVEC_LOG_INFO("Index %s: the copy kept in InnoDB after its move to files "
                                "is removed (myvector_migration_retain_seconds = %lld).",
                                name.c_str(), g_migration_retain_seconds.load());
@@ -6896,9 +6910,11 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
                 if (result[0] == '\0') {
                     next_open.erase(row.name);
                     logged_open.erase(row.name);
+                    failed_kept.erase(row.name);
                     continue;
                 }
                 next_open[row.name] = now + std::chrono::seconds(30);
+                failed_kept[row.name] = row.generation;
                 if (logged_open[row.name] != result) {
                     MYVEC_LOG_WARN("Index %s: its copy in InnoDB is kept after a move to "
                                    "files, and this server has no files of it; it could "

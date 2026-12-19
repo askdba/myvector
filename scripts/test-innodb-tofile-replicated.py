@@ -469,10 +469,12 @@ def main():
         try:
             time.sleep(1)
             out = migrate(P, bf)
-        finally:
             th.join(180)
+        finally:
+            # Also when the move raised: the worker has ended before R1 is
+            # touched again or cleaned up (a build call ends within 600 s).
             halt.set()
-            th.join(600)   # a build call in flight ends first
+            th.join(660)
         if th.is_alive():
             raise RuntimeError("the build on R1 did not end")
         writable(R1, False)
