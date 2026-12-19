@@ -13,8 +13,8 @@ myvector_index_replication = ON.
       are removed, and later writes on P reach both. No replica wrote
       anything.
   M2. Searches on R1 run through M1: none fails.
-  M3. Refused, with nothing changed: on a replica, on a read-only primary,
-      and to 'file'.
+  M3. Refused, with nothing changed: on a replica and on a read-only
+      primary. (The move to 'file': test-innodb-tofile-replicated.py.)
   M4. The primary is killed (kill -9) after the first step, and after the
       ALTER TABLE: after its restart the move is taken back (the files stay
       the index, and the procedure moves it again) or finished by itself.
@@ -410,13 +410,10 @@ def main():
         P.sql("SET GLOBAL read_only = ON;", db=None)
         out_ro = migrate(P, ref)
         P.sql("SET GLOBAL read_only = OFF;", db=None)
-        out_f = migrate(P, on, "file")
-        record("M3 refused on a replica, on a read-only primary, and to 'file'",
+        record("M3 refused on a replica and on a read-only primary",
                "ERROR" in out_r and "replica" in out_r
-               and "ERROR" in out_ro and "read-only" in out_ro
-               and "ERROR" in out_f and "not available yet" in out_f,
-               f"replica: {out_r.strip()!r} | read-only: {out_ro.strip()!r} | file: "
-               f"{out_f.strip()!r}")
+               and "ERROR" in out_ro and "read-only" in out_ro,
+               f"replica: {out_r.strip()!r} | read-only: {out_ro.strip()!r}")
         record("M3 nothing changed",
                meta(P, ref) is None and meta(R1, ref) is None
                and "storage=innodb" not in comment(P, ref) and storage(P, ref) == "file"

@@ -467,12 +467,10 @@ def main():
             return outs
 
         outs = refused()
-        ok_a = (all("follows" in o for o in (outs[0], outs[1], outs[3]))
-                and "not available" in outs[2])
+        ok_a = all("follows" in o for o in outs)
         R.sql("STOP REPLICA SQL_THREAD;", db=None)
         outs2 = refused()
-        ok_b = (all("follows" in o for o in (outs2[0], outs2[1], outs2[3]))
-                and "not available" in outs2[2])
+        ok_b = all("follows" in o for o in outs2)
         still = following(R, a)
         R.sql("START REPLICA SQL_THREAD;", db=None)
         before = meta(P, a)

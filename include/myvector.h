@@ -164,7 +164,10 @@ public:
     virtual bool saveIndexIncr(const std::string& path,
                                const std::string& option = "") = 0;
 
-    virtual bool dropIndex(const std::string& path) = 0;
+    /* replaced: the index is not dropped but opened again from other
+     * options and built; a stored copy that is kept for other servers stays
+     * (RFC-005 4.11). */
+    virtual bool dropIndex(const std::string& path, bool replaced = false) = 0;
 
     /* hasSavedIndex - false if the index has nothing saved under path to load
      * (an explicit MYVECTOR_INDEX_LOAD then reports an error). Indexes with no
@@ -208,6 +211,12 @@ public:
      * index last saw it, names files: the comment may have changed since
      * (a move to InnoDB on the writer, RFC-005 4.11) and is to be read again. */
     virtual bool followWantsComment(const IndexStore::Followed& /* row */) { return false; }
+    /* Replicated mode, innodb -> file (4.11): the row of an index this
+     * server writes is 'migrating_to_file' since since_epoch (0: it is not).
+     * For MYVECTOR_INDEX_STATUS; and true if the index in memory is still on
+     * InnoDB, which a load then moves to this server's files (a server that
+     * took the index over before it had exported). */
+    virtual bool noteStoredCopyKept(long long /* since_epoch */) { return false; }
 
     virtual bool initIndex() = 0;
 
@@ -360,12 +369,14 @@ public:
      * drop an index another thread just rebuilt. Returns false if nothing was
      * dropped. Until the old index's files are gone, open() of the same name
      * waits, so a replacement can't save files the cleanup would delete. With
-     * skipIfBuilding, an index a MYVECTOR_INDEX_BUILD is working on is kept. */
+     * skipIfBuilding, an index a MYVECTOR_INDEX_BUILD is working on is kept.
+     * replaced: see AbstractVectorIndex::dropIndex(). */
     bool closeAndDrop(const std::string& name, const std::string& path,
                       const std::function<bool(AbstractVectorIndex*)>& pred =
                           nullptr,
                       bool skipIfBuilding = false,
-                      std::string* dropError = nullptr);
+                      std::string* dropError = nullptr,
+                      bool replaced = false);
 
     /* beginBuild/endBuild - a MYVECTOR_INDEX_BUILD of `name` is in progress
      * (counted, so concurrent builds nest). Call beginBuild before get(). */
@@ -547,6 +558,9 @@ void myvector_checkpoint_index_gtids(const std::string& vecid, const MyVectorGti
 constexpr size_t kDefaultCheckpointBufferBytes = 1u << 30;
 constexpr unsigned long long kMaxCheckpointBufferBytes = 64ull << 30;
 void myvector_set_checkpoint_buffer_bytes(size_t bytes);
+/* myvector_migration_retain_seconds (RFC-005 4.11): how long the copy in
+ * InnoDB is kept after a move to files in replicated mode. */
+void myvector_set_migration_retain_seconds(long long seconds);
 /* Wait for every checkpoint that is being written (component shutdown,
  * before the store goes away). */
 void myvector_finish_checkpoints();
