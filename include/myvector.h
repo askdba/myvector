@@ -382,6 +382,8 @@ public:
      * (counted, so concurrent builds nest). Call beginBuild before get(). */
     void beginBuild(const std::string& name);
     void endBuild(const std::string& name);
+    /* A MYVECTOR_INDEX_BUILD of the index is running. */
+    bool building(const std::string& name);
 
     /* names - every open index (db.table.column), a snapshot. */
     std::vector<std::string> names();

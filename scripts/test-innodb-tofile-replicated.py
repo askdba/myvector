@@ -529,7 +529,10 @@ def main():
         st2 = status(R2, xon)
         R2.restart()
         load(R2, x, gone)
-        time.sleep(5)
+        # The listener loads the online indexes after the server is ready.
+        wait_for(lambda: "MYVECTOR_INDEX_BUILD" in status(R2, xon)
+                 and ann(R2, xon, probe_vectors()[:2]) is None, 60)
+        time.sleep(5)   # and it stays that way: not started empty a moment later
         st2r, empty = status(R2, xon), ann(R2, xon, probe_vectors()[:2])
         wait_for(lambda: index_rows(R2, x) == ROWS, 60)
         ok2, d2 = own_file_index(R2, P, x, gx)

@@ -821,10 +821,10 @@ public:
         /* Still on InnoDB: to be moved to this server's files. Or nothing
          * loaded at all (its load failed): to be loaded, from its files or
          * the copy. */
-        if (isInnoDB())
-            return isReady();
         std::shared_lock<std::shared_mutex> g(m_graphLock);
-        return m_alg_hnsw == nullptr && m_buildsRunning == 0 && !m_isParallelBuild;
+        if (!graphUsable())
+            return m_buildsRunning == 0 && !m_isParallelBuild;
+        return m_innodb;
     }
     std::string storageError() override {
         std::lock_guard<std::mutex> l(m_storageErrorMutex);
@@ -1602,8 +1602,13 @@ bool HNSWMemoryIndex::loadIndex(const string& path, bool requireSaved) {
         /* Files next to an active row the column names are what an
          * innodb -> file move left before the comment changed, or older:
          * never the index (4.11). Gone, they can't be mistaken for an export
-         * of this generation later. */
-        if (declared && rowKnown && row.state == RS::Active && files && graphUsable())
+         * of this generation later. The same for a server that follows an
+         * active row while its column still says files (the row of a move
+         * to InnoDB can get here before the comment does): its files are
+         * not of this generation, and it would not come back to remove
+         * them once it follows. */
+        if ((declared || keptCopy) && rowKnown && row.state == RS::Active && files &&
+            graphUsable())
             removeFiles(path);
     } else if (!loadFromFiles(path, requireSaved)) {
         /* The export could not be loaded after all: the rows it was made
@@ -1910,6 +1915,14 @@ bool HNSWMemoryIndex::dropIndex(const string& path, bool replaced) {
         } else if (row.format == 2 && !row.writer) {
             /* Another server's rows (this server built its own file index
              * next to them, or has not loaded them): that server's to drop. */
+            return true;
+        } else if (replaced && row.format == 2 &&
+                   row.state == IndexStore::RowState::MigratingToFile) {
+            /* The copy this server keeps for the replicas after a move to
+             * files, and the index is only opened again to be built from
+             * other options: the replicas still read it. Whatever backend
+             * the old object was on (it may be the follower's of a moment
+             * ago, on InnoDB, in a takeover). */
             return true;
         } else if (!stored) {
             /* A file index of this server's whose stored copy it still
@@ -2644,12 +2657,15 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
             /* A graph of files that were not written for the generation
              * that was the index when its copy was removed (this server was
              * not there for a move back to InnoDB and the next one to
-             * files): older than the index, and a load refuses those files. */
+             * files): older than the index, and a load refuses those files.
+             * Not a newer one: the row was read before the graph, and a
+             * load may have put in the files of a later generation since. */
             auto* disk = dynamic_cast<hnswlib::HierarchicalDiskNSW<FP32>*>(m_alg_hnsw);
             staleFiles = !following && !declared && row.format == 2 && row.ckpt_seq != 0 &&
                          graphUsable() && !m_innodb &&
-                         (disk == nullptr ||
-                          disk->getExportGen() != std::to_string(row.generation));
+                         (disk == nullptr || disk->getExportGen().empty() ||
+                          strtoull(disk->getExportGen().c_str(), nullptr, 10) <
+                              row.generation);
             todo = following || staleFiles ? kUnload : kNothing;
         }
         else if (!(row.state == RS::Active || toFile) || row.format != 2)
@@ -4220,6 +4236,11 @@ bool VectorIndexCollection::closeAndDrop(
 void VectorIndexCollection::beginBuild(const string& name) {
     lock_guard<mutex> l(m_mutex);
     m_building[name]++;
+}
+
+bool VectorIndexCollection::building(const string& name) {
+    lock_guard<mutex> l(m_mutex);
+    return m_building.count(name) != 0;
 }
 
 void VectorIndexCollection::endBuild(const string& name) {
@@ -6810,6 +6831,9 @@ void myvector_follow_stored_indexes(int wait_timeout_sec) {
              * tried and failed to open. */
             auto removable = [](const std::string& name, unsigned long long generation,
                                 bool overdue) {
+                /* A build deletes the files before it has written new ones. */
+                if (g_indexes.building(name))
+                    return false;
                 return myvector_has_export(myvector_index_dir, name, generation) ||
                        (overdue && !g_indexes.has(name) && failed_kept.count(name) != 0 &&
                         failed_kept[name] == generation);

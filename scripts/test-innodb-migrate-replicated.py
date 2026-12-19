@@ -607,7 +607,9 @@ def main():
         ok2, d2 = both(R2, (R1, P), n2)
         record("M6 ... and R1 and P follow R2; P's own files of them are removed",
                ok1 and ok2 and not files(P, n1) and not files(P, n2)
-               and replica_ok(P)[0] and replica_ok(R1)[0], f"{d1} || {d2}")
+               and replica_ok(P)[0] and replica_ok(R1)[0],
+               f"{d1} || {d2}; P's files {files(P, n1)} {files(P, n2)}; replication "
+               f"P: {replica_ok(P)[1]}, R1: {replica_ok(R1)[1]}")
 
         # ---- M7: the warning, without replicated mode ----
         R2.set_config(myvector_index_replication="OFF")
