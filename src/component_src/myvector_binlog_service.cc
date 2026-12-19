@@ -2361,7 +2361,7 @@ public:
     int start_binlog_monitoring() override {
         std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
         adopt_foreign_state_.store(false);
-        return start_locked();
+        return start_locked(true);
     }
 
     int restart_binlog_monitoring(bool* copied) override {
@@ -2391,7 +2391,10 @@ public:
          * the start is chosen from what the indexes hold. */
         adopt_foreign_state_.store(true);
         adopted_foreign_state_.store(false);
-        start_locked();
+        /* The settings that apply at component start stay as they are: a
+         * takeover must not put an edited retention period (or chunk size,
+         * or mode) in force. */
+        start_locked(false);
         /* Until the new thread has loaded the online indexes and chosen its
          * start, has given up, or a minute has passed (it may be waiting for
          * the server). */
@@ -2417,7 +2420,7 @@ public:
         return binlog_thread_ && !listener_exited_.load() ? 1 : 2;
     }
 
-    int start_locked() {
+    int start_locked(bool apply_settings) {
         if (binlog_thread_) {
             // Already running
             return 0;
@@ -2427,7 +2430,8 @@ public:
         // For now, we reuse the existing global approach to minimize changes during migration.
         // myvector_config_file and other configs should come from component services/configs.
         readConfigFile(myvector_config_file);
-        applyChunkSettings();
+        if (apply_settings)
+            applyChunkSettings();
         /* Replicated mode: indexes other servers write are followed whether
          * or not this server has online indexes or a listener (4.10). */
         if (myvector_store::replicated() && follower_thread_ == nullptr) {

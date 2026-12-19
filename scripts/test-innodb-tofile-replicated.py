@@ -104,7 +104,8 @@ def chunks(node, t):
     """Rows of the index's chunk tables on `node`."""
     return int(node.sql(
         "SELECT (SELECT COUNT(*) FROM myvector.index_vectors v WHERE v.index_id = m.index_id)"
-        " + (SELECT COUNT(*) FROM myvector.index_links l WHERE l.index_id = m.index_id) "
+        " + (SELECT COUNT(*) FROM myvector.index_links l WHERE l.index_id = m.index_id)"
+        " + (SELECT COUNT(*) FROM myvector.index_upper u WHERE u.index_id = m.index_id) "
         f"FROM myvector.index_meta m WHERE m.index_name = '{t.idx}';", db=None)[0][0])
 
 
@@ -229,6 +230,8 @@ def main():
         finally:
             stop.set()
             th.join(120)
+        if th.is_alive():
+            fails.append("the searches did not end")
         st_p = status(P, a)
         record("T1 the primary moved the index to its files and keeps the stored copy",
                "SUCCESS" in out and storage(P, a) == "file" and marker(P, a) == str(gen)
@@ -401,6 +404,26 @@ def main():
                f"generation {g2} -> {g3}; R2 had files for generation {stale!r} while it "
                f"did not replicate; then: {d_3}")
 
+        # ---- T5, continued: the index is built from other options on the
+        # primary during the period (it is closed and opened again) ----
+        opts = comment(P, on)
+        P.sql(f"ALTER TABLE {on.name} MODIFY COLUMN v VARBINARY({DIM * 4 + 64}) NULL "
+              f"COMMENT '{opts},ef=120';")
+        out_o = build(P, on)
+        caught_up(P, R2)
+        time.sleep(3)   # a poll of R2
+        okp, dp = mg.matches_table(P, on)
+        b2 = ann(R2, on, probe_vectors())
+        record("T5 a build from other options on the primary during the period leaves "
+               "the copy the replicas answer from",
+               "ef=" not in opts and "SUCCESS" in out_o and okp and storage(P, on) == "file"
+               and meta(P, on)["state"] == "migrating_to_file" and chunks(P, on) > 0
+               and marker(P, on) == str(gon) and b2 is not None
+               and storage(R2, on) == "innodb",
+               f"build: {out_o.strip()!r}; P: {dp}, row {meta(P, on)['state']}, "
+               f"{chunks(P, on)} chunk rows; R2: storage {storage(R2, on)}, searches "
+               f"{'answer' if b2 is not None else 'fail'}")
+
         # ---- T6, continued: a drop on the primary during the period ----
         before = meta(P, c2)["state"]
         out_d = call(P, f"CALL mysql.myvector_index_drop('{c2.idx}');")
@@ -433,18 +456,25 @@ def main():
             # Refused while R1 follows the index; allowed from the moment its
             # column says files, which is when R1 starts to write its files.
             deadline = time.time() + 90
-            while time.time() < deadline:
+            while time.time() < deadline and not halt.is_set():
                 res["last"] = build(R1, bf)
                 if "follows" not in res["last"]:
                     return
                 res["refused"] += 1
 
+        halt = threading.Event()
         writable(R1, True)
         th = threading.Thread(target=builder, daemon=True)
         th.start()
-        time.sleep(1)
-        out = migrate(P, bf)
-        th.join(180)
+        try:
+            time.sleep(1)
+            out = migrate(P, bf)
+        finally:
+            th.join(180)
+            halt.set()
+            th.join(600)   # a build call in flight ends first
+        if th.is_alive():
+            raise RuntimeError("the build on R1 did not end")
         writable(R1, False)
         wait_for(lambda: storage(R1, bf) == "file" and marker(R1, bf) == str(gb), 90)
         ok1, d1 = own_file_index(R1, P, bf, gb)
@@ -577,6 +607,35 @@ def main():
                f"{out.strip()!r}; row {at_once!r} when the call returned; P: {dp}; R2: "
                f"no index: {lost}; build there: {out_b.strip()!r}; {db}")
 
+        # ---- T8, continued: with no period, a replica that did not replicate
+        # while the index went back to InnoDB and to files again ----
+        load(R1, rt)
+        served = ann(R1, rt, probe_vectors()[:2]) is not None
+        g_old = marker(R1, rt)
+        R1.sql("STOP REPLICA;", db=None)
+        o_i = migrate(P, rt, "innodb")
+        o_f = migrate(P, rt)
+        g_new, s_new = meta(P, rt)["gen"], meta(P, rt)["state"]
+        R1.sql("START REPLICA;", db=None)
+        caught_up(P, R1)
+        unloaded = wait_for(lambda: ann(R1, rt, probe_vectors()[:2]) is None, 60)
+        st1 = status(R1, rt)
+        writable(R1, True)
+        out_b = build(R1, rt)
+        writable(R1, False)
+        okb, db = mg.matches_table(R1, rt)
+        record("T8 a replica that has the graph of an earlier generation, and finds the "
+               "current one already removed, stops answering from it until it is "
+               "built there",
+               served and "SUCCESS" in o_i and "SUCCESS" in o_f and s_new == "dropped"
+               and g_old != str(g_new) and unloaded and "MYVECTOR_INDEX_BUILD" in st1
+               and "SUCCESS" in out_b and okb and marker(R1, rt) == str(g_new)
+               and wrote_nothing(R1),
+               f"R1 had files for generation {g_old!r}; the row is {s_new} at generation "
+               f"{g_new}; searches on R1 {'fail' if unloaded else 'still answer'}; "
+               f"status: {[l for l in st1.splitlines() if 'BUILD' in l][:1]}; build: "
+               f"{out_b.strip()!r}; {db}")
+
         # ---- T9: a takeover during the period ----
         k, kon = T["k"], T["kon"]
         P.set_config(myvector_migration_retain_seconds=LONG)
@@ -596,6 +655,9 @@ def main():
         writable(P, False)
         R1.sql("STOP REPLICA; RESET REPLICA ALL;", db=None)
         writable(R1, True)
+        # Edited, and not in force before the component starts again: the
+        # takeover starts the listener, not the component.
+        R1.set_config(myvector_migration_retain_seconds=0)
         rc, lines, err = R1.run("CALL mysql.MYVECTOR_INDEX_TAKEOVER();", db=None)
         took = time.time()
         for r in (P, R2):
@@ -616,7 +678,13 @@ def main():
                f"takeover: {[l for l in lines.splitlines() if 't_k' in l]} {err}; row "
                f"{mk}; {dk}; online: storage {storage(R1, kon)}, files for generation "
                f"{marker(R1, kon)!r} (row {gkon}), {dkon}")
+        time.sleep(max(0, took + 15 - time.time()))   # an expiry check has run
         early = meta(R1, k)["state"]
+        record("T9 a period edited in myvector.cnf is not put in force by the takeover",
+               early == "migrating_to_file" and chunks(R1, k) > 0,
+               f"15 s after the takeover with 0 in the file: row {early}, "
+               f"{chunks(R1, k)} chunk rows")
+        R1.set_config(myvector_migration_retain_seconds=SHORT)
         # The new writer loses its files of one index and is restarted: it
         # writes them again from the copy, by itself.
         idle.sh(["docker", "exec", R1.name, "bash", "-c",

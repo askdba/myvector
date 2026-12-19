@@ -164,7 +164,10 @@ public:
     virtual bool saveIndexIncr(const std::string& path,
                                const std::string& option = "") = 0;
 
-    virtual bool dropIndex(const std::string& path) = 0;
+    /* replaced: the index is not dropped but opened again from other
+     * options and built; a stored copy that is kept for other servers stays
+     * (RFC-005 4.11). */
+    virtual bool dropIndex(const std::string& path, bool replaced = false) = 0;
 
     /* hasSavedIndex - false if the index has nothing saved under path to load
      * (an explicit MYVECTOR_INDEX_LOAD then reports an error). Indexes with no
@@ -366,12 +369,14 @@ public:
      * drop an index another thread just rebuilt. Returns false if nothing was
      * dropped. Until the old index's files are gone, open() of the same name
      * waits, so a replacement can't save files the cleanup would delete. With
-     * skipIfBuilding, an index a MYVECTOR_INDEX_BUILD is working on is kept. */
+     * skipIfBuilding, an index a MYVECTOR_INDEX_BUILD is working on is kept.
+     * replaced: see AbstractVectorIndex::dropIndex(). */
     bool closeAndDrop(const std::string& name, const std::string& path,
                       const std::function<bool(AbstractVectorIndex*)>& pred =
                           nullptr,
                       bool skipIfBuilding = false,
-                      std::string* dropError = nullptr);
+                      std::string* dropError = nullptr,
+                      bool replaced = false);
 
     /* beginBuild/endBuild - a MYVECTOR_INDEX_BUILD of `name` is in progress
      * (counted, so concurrent builds nest). Call beginBuild before get(). */
