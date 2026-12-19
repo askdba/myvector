@@ -977,6 +977,19 @@ from the stored copy otherwise. The warning of 4.8 is given in standalone
 mode for a build or a migration to `innodb`. innodb → file in replicated
 mode follows.
 
+**As implemented (Phase 2b, fourth part).** innodb → file in replicated
+mode: the writer exports, changes the comment and sets the row to
+`migrating_to_file`; `ckpt_time` keeps the time of that change, and the
+writer sets the row to `dropped` once `myvector_migration_retain_seconds`
+have passed since (checked every few seconds; a server that takes the index
+over continues). A follower of an index that is not `online=Y` writes the
+graph it follows to its own files, marked with the row's generation, once it
+has the writer's last checkpoint, and stops following; it writes nothing to
+the tables. A follower does not export an `online=Y` index yet: it serves
+the stored copy until the row is `dropped`, and the index is built again on
+it. A build on a server that does not write the row leaves the row alone and
+marks its files with the row's generation.
+
 ### 4.12 Checkpoint timer
 
 ```text

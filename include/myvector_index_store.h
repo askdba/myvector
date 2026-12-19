@@ -121,6 +121,13 @@ public:
         unsigned long long generation = 0;
         int format = 0;       ///< format_version: 1 standalone, 2 replicated
         bool writer = false;  ///< writer_uuid is this server
+        /* ckpt_time as seconds since 1970 (UTC): for a row that is
+         * 'migrating_to_file', when the move was made (beginToFile()). */
+        long long time_epoch = 0;
+        /* A 'dropped' row that was never 'active': a move to InnoDB that was
+         * taken back, or dropped before it ended. Its generation never was
+         * the index, so files need not carry it (ckpt_seq 0 says so). */
+        bool never_active = false;
     };
     /* False if the row could not be read (*err says why); a missing row, or a
      * missing myvector schema, is RowState::None. */
@@ -154,6 +161,21 @@ public:
     /* Tombstone the index, then delete its rows (4.11). */
     virtual bool drop(const std::string& name, std::string* err) = 0;
 
+    /* Replicated mode, innodb -> file (4.11, step 3): 'active' ->
+     * 'migrating_to_file' for this generation, and the time of it in
+     * ckpt_time. The rows stay, for the followers to export, until
+     * expireToFile() removes them. True also if it is in that state already. */
+    virtual bool beginToFile(const std::string& name, unsigned long long generation,
+                             std::string* err) = 0;
+
+    /* Step 4: tombstone and delete the rows of every index this server
+     * writes that has been 'migrating_to_file' for retain_seconds or longer.
+     * names: the indexes it did that for. False if one could not be done
+     * (*err); nothing is wrong if the server is not writable now, it is
+     * tried again. */
+    virtual bool expireToFile(long long retain_seconds, std::vector<std::string>* names,
+                              std::string* err) = 0;
+
     /* True if an active saved index exists, or if that can't be told. */
     virtual bool exists(const std::string& name) = 0;
 
@@ -182,6 +204,7 @@ public:
         unsigned long long generation = 0, ckpt_seq = 0;
         bool writer = false;  ///< writer_uuid is this server
         std::string writer_uuid;
+        long long time_epoch = 0;  ///< ckpt_time, seconds since 1970 (see Info)
     };
     virtual bool followState(std::vector<Followed>* out, std::string* err) = 0;
 

@@ -273,6 +273,9 @@ static std::mutex g_cfg_chunk_mutex;
 static std::string g_cfg_vec_chunk, g_cfg_lnk_chunk;
 /* Replicated mode (RFC-005 4.10), likewise applied at component start only:
  * myvector_index_replication and myvector_follower_wait_timeout as read. */
+/* myvector_migration_retain_seconds: one day; at most ten years. */
+static const long long kDefaultMigrationRetainSeconds = 86400;
+static const long long kMaxMigrationRetainSeconds = 315360000;
 static std::string g_cfg_replication, g_cfg_follower_wait;
 static std::atomic<int> g_follower_wait_timeout_sec{kDefaultFollowerWaitTimeoutSec};
 
@@ -1546,6 +1549,28 @@ void readConfigFile(const char* config_file) {
                 bytes = (size_t)v;
         }
         myvector_set_checkpoint_buffer_bytes(bytes);
+    }
+
+    /* RFC-005 4.11: how long the copy in InnoDB is kept after a move to
+     * files in replicated mode, for the replicas to write their own from. */
+    {
+        std::string text = vo.getOption("myvector_migration_retain_seconds");
+        long long seconds = kDefaultMigrationRetainSeconds;
+        if (!text.empty()) {
+            char* end = nullptr;
+            errno = 0;
+            unsigned long long v = strtoull(text.c_str(), &end, 10);
+            bool digits = text.find_first_not_of("0123456789") == std::string::npos;
+            if (!digits || errno != 0 || *end != '\0' ||
+                v > (unsigned long long)kMaxMigrationRetainSeconds)
+                fprintf(stderr,
+                        "MyVector: myvector_migration_retain_seconds must be a number of "
+                        "seconds from 0 to %lld; using %lld.\n",
+                        kMaxMigrationRetainSeconds, kDefaultMigrationRetainSeconds);
+            else
+                seconds = (long long)v;
+        }
+        myvector_set_migration_retain_seconds(seconds);
     }
 
     /* Chunk sizes of indexes stored in InnoDB (RFC-005 D5): kept as read;
