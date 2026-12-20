@@ -184,15 +184,29 @@
         CKPT_CONSISTENT        = 11000
     } CheckPointState;
 
+    /* Closes a descriptor that an exception would otherwise leave open: a
+     * save that fails is tried again, in a server that keeps running. Set
+     * fd to -1 before the checked Close() of the normal path. */
+    struct FdGuard {
+        int fd = -1;
+        ~FdGuard() {
+            if (fd >= 0)
+                close(fd);
+        }
+    };
+
     void CreateStatusFile(const std::string & hnswFile)
     {
         std::string statusFileName = hnswFile + ".status";
         char buf[512];
 
         int ckptf = Open(statusFileName.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        FdGuard guard;
+        guard.fd = ckptf;
         memset(buf, '.', sizeof(buf));
         Write(ckptf, buf, sizeof(buf), statusFileName, __LINE__);
         Fsync(ckptf, statusFileName);
+        guard.fd = -1;  // Close() closes it, also when it throws
         Close(ckptf, statusFileName);
     }
 
@@ -357,6 +371,8 @@
           CreateStatusFile(hnswFile);
           ckptf = Open(statusFileName.c_str(), O_RDWR);
         }
+        FdGuard guard;
+        guard.fd = ckptf;
 
         Read(ckptf, buf, sizeof(buf), statusFileName, __LINE__);
 
@@ -382,6 +398,7 @@
         /* A record has a 256-byte slot; a longer one would run into the
          * slot of the previous checkpoint. */
         if (ss.str().length() > 256) {
+          guard.fd = -1;
           Close(ckptf, statusFileName);
           throw std::runtime_error("checkpoint record of " + statusFileName +
                                    " is longer than 256 bytes");
@@ -397,6 +414,7 @@
         Write(ckptf, buf, sizeof(buf), statusFileName, __LINE__);
 
         Fsync(ckptf, statusFileName);
+        guard.fd = -1;  // Close() closes it, also when it throws
         Close(ckptf, statusFileName);
 
       }
@@ -435,8 +453,10 @@
         MyVectorOptions vo{std::string(buf)};
         *gen = vo.getOption("export");
         const int cs = atoi(vo.getOption("status").c_str());
+        /* END_INCR_PASS2 too: the loader takes that checkpoint as complete. */
         return cs == CKPT_CONSISTENT || cs == CKPT_BEGIN_INCR_PASS1 ||
-               cs == CKPT_END_INCR_PASS1 || cs == CKPT_BEGIN_INCR_PASS2;
+               cs == CKPT_END_INCR_PASS1 || cs == CKPT_BEGIN_INCR_PASS2 ||
+               cs == CKPT_END_INCR_PASS2;
     }
 
     std::string getExportGen() const { return m_exportGen; }
@@ -913,8 +933,13 @@
     }
 
     void saveIndex(const std::string &hnswFileName) {
+        /* Closed on every way out: a failed write throws, and a caller that
+         * tries again (a checkpoint, a follower's export) would leave more
+         * descriptors open each time. */
+        FdGuard hnswGuard, linksGuard, linksDataGuard;
         WriteCheckPointStatus(hnswFileName, CKPT_BEGIN_FULL_WRITE);
         int hnswFile = Open(hnswFileName.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        hnswGuard.fd = hnswFile;
 
         saveIndexHeader(hnswFile, hnswFileName);
 
@@ -941,6 +966,7 @@
             // it would otherwise leak on every failed write (e.g. every checkpoint
             // retry while the disk stays full). Ignore close()'s own result so a
             // second failure here does not mask the original write error.
+            hnswGuard.fd = -1;
             close(hnswFile);
             throw std::runtime_error(ss.str());
           }
@@ -950,12 +976,15 @@
         }
 
         Fsync(hnswFile, hnswFileName);
+        hnswGuard.fd = -1;  // Close() closes it, also when it throws
         Close(hnswFile, hnswFileName);
 
         std::string linksLocation = hnswFileName + ".links";
         int gt0LinksF = Open(linksLocation.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        linksGuard.fd = gt0LinksF;
         std::string linksDataLocation = hnswFileName + ".links.data";
         int gt0LinksDataF = Open(linksDataLocation.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        linksDataGuard.fd = gt0LinksDataF;
 
         /* The files now hold exactly these nodes, at these offsets: later
          * checkpoints rewrite them in place. (The map used to be filled only
@@ -979,9 +1008,11 @@
             }
         }
         Fsync(gt0LinksF, linksLocation);
+        linksGuard.fd = -1;
         Close(gt0LinksF, linksLocation);
 
         Fsync(gt0LinksDataF, linksDataLocation);
+        linksDataGuard.fd = -1;
         Close(gt0LinksDataF, linksDataLocation);
         
         WriteCheckPointStatus(hnswFileName, CKPT_END_FULL_WRITE);

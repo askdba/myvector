@@ -273,7 +273,10 @@ static std::mutex g_cfg_chunk_mutex;
 static std::string g_cfg_vec_chunk, g_cfg_lnk_chunk;
 /* Replicated mode (RFC-005 4.10), likewise applied at component start only:
  * myvector_index_replication and myvector_follower_wait_timeout as read. */
-static std::string g_cfg_replication, g_cfg_follower_wait;
+/* myvector_migration_retain_seconds: one day; at most ten years. */
+static const long long kDefaultMigrationRetainSeconds = 86400;
+static const long long kMaxMigrationRetainSeconds = 315360000;
+static std::string g_cfg_replication, g_cfg_follower_wait, g_cfg_migration_retain;
 static std::atomic<int> g_follower_wait_timeout_sec{kDefaultFollowerWaitTimeoutSec};
 
 /** Compute a deterministic binlog server_id from hostname + PID when not configured. */
@@ -1555,6 +1558,7 @@ void readConfigFile(const char* config_file) {
     g_cfg_lnk_chunk = vo.getOption("myvector_index_lnk_chunk_bytes");
     g_cfg_replication = vo.getOption("myvector_index_replication");
     g_cfg_follower_wait = vo.getOption("myvector_follower_wait_timeout");
+    g_cfg_migration_retain = vo.getOption("myvector_migration_retain_seconds");
 }
 
 /* applyChunkSettings - set the chunk-size targets from what the config file
@@ -1579,13 +1583,14 @@ static void applyChunkSettings() {
         }
         return (size_t)v;
     };
-    std::string vec, lnk, replication, wait;
+    std::string vec, lnk, replication, wait, retain;
     {
         std::lock_guard<std::mutex> l(g_cfg_chunk_mutex);
         vec = g_cfg_vec_chunk;
         lnk = g_cfg_lnk_chunk;
         replication = g_cfg_replication;
         wait = g_cfg_follower_wait;
+        retain = g_cfg_migration_retain;
     }
     myvector_store::set_chunk_targets(
         chunk_bytes("myvector_index_vec_chunk_bytes", vec, def_vec),
@@ -1613,6 +1618,27 @@ static void applyChunkSettings() {
             wait_sec = (int)v;
     }
     g_follower_wait_timeout_sec = wait_sec;
+
+    /* RFC-005 4.11: how long the copy in InnoDB is kept after a move to
+     * files in replicated mode, for the replicas to write their own from.
+     * At component start only: a value read later must not end a period
+     * that replicas were told of. */
+    long long seconds = kDefaultMigrationRetainSeconds;
+    if (!retain.empty()) {
+        char* end = nullptr;
+        errno = 0;
+        unsigned long long v = strtoull(retain.c_str(), &end, 10);
+        bool digits = retain.find_first_not_of("0123456789") == std::string::npos;
+        if (!digits || errno != 0 || *end != '\0' ||
+            v > (unsigned long long)kMaxMigrationRetainSeconds)
+            fprintf(stderr,
+                    "MyVector: myvector_migration_retain_seconds must be a number of "
+                    "seconds from 0 to %lld; using %lld.\n",
+                    kMaxMigrationRetainSeconds, kDefaultMigrationRetainSeconds);
+        else
+            seconds = (long long)v;
+    }
+    myvector_set_migration_retain_seconds(seconds);
 }
 
 /* GetBaseTableColumnPositions() - Get the column ordinal positions of the
@@ -2335,7 +2361,7 @@ public:
     int start_binlog_monitoring() override {
         std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
         adopt_foreign_state_.store(false);
-        return start_locked();
+        return start_locked(true);
     }
 
     int restart_binlog_monitoring(bool* copied) override {
@@ -2365,7 +2391,10 @@ public:
          * the start is chosen from what the indexes hold. */
         adopt_foreign_state_.store(true);
         adopted_foreign_state_.store(false);
-        start_locked();
+        /* The settings that apply at component start stay as they are: a
+         * takeover must not put an edited retention period (or chunk size,
+         * or mode) in force. */
+        start_locked(false);
         /* Until the new thread has loaded the online indexes and chosen its
          * start, has given up, or a minute has passed (it may be waiting for
          * the server). */
@@ -2391,7 +2420,7 @@ public:
         return binlog_thread_ && !listener_exited_.load() ? 1 : 2;
     }
 
-    int start_locked() {
+    int start_locked(bool apply_settings) {
         if (binlog_thread_) {
             // Already running
             return 0;
@@ -2401,7 +2430,8 @@ public:
         // For now, we reuse the existing global approach to minimize changes during migration.
         // myvector_config_file and other configs should come from component services/configs.
         readConfigFile(myvector_config_file);
-        applyChunkSettings();
+        if (apply_settings)
+            applyChunkSettings();
         /* Replicated mode: indexes other servers write are followed whether
          * or not this server has online indexes or a listener (4.10). */
         if (myvector_store::replicated() && follower_thread_ == nullptr) {

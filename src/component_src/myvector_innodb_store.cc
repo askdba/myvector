@@ -481,6 +481,13 @@ bool channel_count(Session& s, long long* n, std::string* e) {
 }
 
 /* The header row of an index, as far as the mode and writer rules need it. */
+/* A row whose chunks may be read as an index: 'active', and in replicated
+ * mode 'migrating_to_file' too, which is a complete index kept for the
+ * followers to export (RFC-005 4.11). */
+bool readable_state(const std::string& state) {
+    return state == "active" || (g_replicated && state == "migrating_to_file");
+}
+
 struct MetaRow {
     bool found = false;
     bool name_matches = false;
@@ -930,9 +937,13 @@ public:
                 if (!s.exec("SET SESSION lock_wait_timeout = 120", e) ||
                     !s.exec("SET SESSION innodb_lock_wait_timeout = 120", e))
                     return false;
-                std::string format, writer;
+                std::string format, writer, at;
+                bool never = false;
                 if (!s.query("SELECT state, generation, HEX(index_name), format_version, "
-                             "writer_uuid = @@server_uuid FROM myvector.index_meta WHERE " +
+                             "writer_uuid = @@server_uuid, "
+                             "TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', ckpt_time), "
+                             "ckpt_seq = 0 "
+                             "FROM myvector.index_meta WHERE " +
                                  by_name(name),
                              [&](const Row& r) {
                                  state = r.cols[0];
@@ -940,6 +951,8 @@ public:
                                  stored_name = r.cols[2];
                                  format = r.cols[3];
                                  writer = r.cols[4];
+                                 at = r.cols[5];
+                                 never = r.cols[6] == "1";
                                  return false;
                              },
                              e)) {
@@ -954,6 +967,8 @@ public:
                 out->generation = std::stoull(gen);
                 out->format = format.empty() ? 0 : std::stoi(format);
                 out->writer = writer == "1";
+                out->time_epoch = at.empty() ? 0 : std::atoll(at.c_str());
+                out->never_active = never && state == "dropped";
                 out->state = state == "active"                ? RowState::Active
                              : state == "dropped"             ? RowState::Dropped
                              : state == "migrating_from_file" ? RowState::MigratingFromFile
@@ -1087,13 +1102,127 @@ public:
                     return false;
                 // Tombstone first: the index is gone at once and keeps its
                 // generation counter (RFC-005 4.11).
-                if (!s.exec("UPDATE myvector.index_meta SET state = 'dropped' WHERE index_id = " +
-                                id + " AND writer_uuid = @@server_uuid",
+                // A copy that never became the index (a move to InnoDB taken
+                // back) says so with checkpoint 0: Info::never_active.
+                // (ckpt_seq first: an UPDATE assigns left to right.)
+                if (!s.exec("UPDATE myvector.index_meta SET ckpt_seq = IF(state = "
+                            "'migrating_from_file', 0, ckpt_seq), state = 'dropped' "
+                            "WHERE index_id = " + id + " AND writer_uuid = @@server_uuid",
                             e))
                     return false;
                 for (const char* t : {"index_vectors", "index_links", "index_upper"})
                     if (!delete_batched(s, id, t, "index_id = " + id, e))
                         return false;
+                return true;
+            },
+            err);
+    }
+
+    bool beginToFile(const std::string& name, unsigned long long generation,
+                     std::string* err) override {
+        return run(
+            [&](Session& s, std::string* e) {
+                if (!session_setup(s, e))
+                    return false;
+                const std::string where = " WHERE " + by_name(name) + " AND generation = " +
+                                          std::to_string(generation);
+                /* UTC: the server that ends the period may be another one,
+                 * in another time zone. */
+                if (!s.exec("UPDATE myvector.index_meta SET state = 'migrating_to_file', "
+                            "ckpt_time = UTC_TIMESTAMP(6)" + where +
+                                " AND state = 'active' AND writer_uuid = @@server_uuid AND "
+                                "format_version = " + std::to_string(kFormatReplicated),
+                            e))
+                    return false;
+                if (s.affected_rows() == 1)
+                    return true;
+                std::string state;
+                if (!scalar(s, "SELECT state FROM myvector.index_meta" + where, &state, e))
+                    return false;
+                if (state == "migrating_to_file")
+                    return true;
+                *e = "the stored index changed during the migration";
+                return false;
+            },
+            err);
+    }
+
+    bool expireToFile(
+        long long retain_seconds,
+        const std::function<bool(const std::string&, unsigned long long, bool)>& removable,
+        std::vector<std::string>* names, std::vector<std::string>* held,
+        std::string* err) override {
+        names->clear();
+        held->clear();
+        if (retain_seconds < 0)
+            retain_seconds = 0;
+        return run(
+            [&](Session& s, std::string* e) {
+                /* Short waits: this runs on the thread every index's storage
+                 * uses, every few seconds. */
+                const char* brief = "SET SESSION lock_wait_timeout = 5, "
+                                    "innodb_lock_wait_timeout = 5";
+                if (!s.exec(brief, e))
+                    return false;
+                struct Due {
+                    std::string id, name;
+                    unsigned long long generation = 0;
+                    bool twice = false;
+                };
+                std::vector<Due> due;
+                const std::string R = std::to_string(retain_seconds);
+                /* ckpt_time is UTC here (beginToFile()), whatever the time
+                 * zone of this server or of the one that wrote it. */
+                if (!s.query("SELECT index_id, HEX(index_name), generation, ckpt_time <= "
+                             "UTC_TIMESTAMP(6) - INTERVAL 2 * " + R + " SECOND "
+                             "FROM myvector.index_meta "
+                             "WHERE state = 'migrating_to_file' AND format_version = " +
+                                 std::to_string(kFormatReplicated) +
+                                 " AND writer_uuid = @@server_uuid AND ckpt_time <= "
+                                 "UTC_TIMESTAMP(6) - INTERVAL " + R + " SECOND",
+                             [&](const Row& r) {
+                                 Due d;
+                                 d.id = r.cols[0];
+                                 d.generation = std::stoull(r.cols[2]);
+                                 d.twice = r.cols[3] == "1";
+                                 if (unhex(r.cols[1], &d.name))
+                                     due.push_back(d);
+                                 return true;
+                             },
+                             e))
+                    return false;
+                if (due.empty())
+                    return true;
+                /* (session_setup() sets the long waits of a save.) */
+                if (!session_setup(s, e) || !s.exec(brief, e))
+                    return false;
+                /* Not writable now (read_only, say): the rows wait. */
+                if (!server_problem(s, true).empty())
+                    return true;
+                for (const Due& d : due) {
+                    if (!removable(d.name, d.generation, d.twice)) {
+                        held->push_back(d.name);
+                        continue;
+                    }
+                    // Tombstone first, as drop(): the copy is gone at once.
+                    if (!s.exec("UPDATE myvector.index_meta SET state = 'dropped' WHERE "
+                                "index_id = " + d.id + " AND state = 'migrating_to_file' "
+                                "AND writer_uuid = @@server_uuid",
+                                e))
+                        return false;
+                    if (s.affected_rows() != 1)
+                        continue;  // taken over, dropped or moved back meanwhile
+                    names->push_back(d.name);
+                    for (const char* t : {"index_vectors", "index_links", "index_upper"})
+                        if (!delete_batched(s, d.id, t, "index_id = " + d.id, e)) {
+                            /* The row is a tombstone; a load of the index on
+                             * this server deletes what is left. */
+                            *e = "index " + d.name + ": its row is dropped, but not all "
+                                 "of its chunks were deleted (" + *e + "); "
+                                 "MYVECTOR_INDEX_LOAD of it on this server deletes them";
+                            return false;
+                        }
+                }
                 return true;
             },
             err);
@@ -1154,7 +1283,9 @@ public:
                     return false;
                 return s.query(
                     "SELECT HEX(index_name), state, format_version, generation, ckpt_seq, "
-                    "writer_uuid = @@server_uuid, writer_uuid FROM myvector.index_meta",
+                    "writer_uuid = @@server_uuid, writer_uuid, "
+                    "TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', ckpt_time) "
+                    "FROM myvector.index_meta",
                     [&](const Row& r) {
                         Followed f;
                         if (!unhex(r.cols[0], &f.name))
@@ -1168,6 +1299,7 @@ public:
                         f.ckpt_seq = std::stoull(r.cols[4]);
                         f.writer = r.cols[5] == "1";
                         f.writer_uuid = r.cols[6];
+                        f.time_epoch = std::atoll(r.cols[7].c_str());
                         out->push_back(f);
                         return true;
                     },
@@ -1297,7 +1429,7 @@ private:
                      },
                      e))
             return DeltaStatus::Unavailable;
-        if (!found || meta.cols[1] != "active" ||
+        if (!found || !readable_state(meta.cols[1]) ||
             meta.cols[10] != hex(name.data(), name.size()) ||
             std::stoi(meta.cols[2]) != own_format() ||
             std::stoull(meta.cols[3]) != from.generation ||
@@ -1854,7 +1986,7 @@ private:
                      },
                      e))
             return LoadStatus::Unavailable;
-        if (!found || meta.cols[1] != "active" ||
+        if (!found || !readable_state(meta.cols[1]) ||
             meta.cols[12] != hex(name.data(), name.size()))
             return LoadStatus::NotSaved;
         const std::string I = meta.cols[0], G = meta.cols[3], SEQ = meta.cols[4];
