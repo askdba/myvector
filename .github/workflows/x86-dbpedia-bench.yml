@@ -1,0 +1,53 @@
+name: x86 dbpedia benchmark (current main)
+# Autopilot: run the dbpedia-openai (1536-d cosine) ANN benchmark for current-main
+# MyVector on a GitHub x86 runner (AVX-512-class), to produce x86 numbers for the
+# Percona comparison. Scaled to DBPEDIA_N (default 200k) to fit a 16GB runner;
+# 500k needs a larger host. Push- and dispatch-triggered.
+on:
+  push:
+    branches: [ bench/x86-dbpedia-autopilot ]
+  workflow_dispatch:
+    inputs:
+      n:
+        description: "rows (train+test); 200000 fits a 16GB runner"
+        default: "200000"
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - name: CPU / SIMD
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -E '^(sse2|avx|avx2|avx512f|fma)$' | tr '\n' ' '; echo
+          nproc; free -g | head -2
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Deps
+        run: pip install --quiet pyarrow numpy h5py mysql-connector-python
+      - name: Generate dbpedia dataset
+        env:
+          DBPEDIA_N: ${{ github.event.inputs.n || '200000' }}
+          DBPEDIA_OUT: /tmp/dbpedia.hdf5
+          DBPEDIA_CACHE: /tmp/dbpedia_parquet
+        run: python -I scripts/bench-dashboard/gen_dbpedia.py
+      - name: Build current-main component (MySQL 9.7)
+        run: bash scripts/build-component-9.7-docker.sh mysql-9.7.0 dist/component-9.7
+      - name: Deploy + benchmark
+        run: |
+          python scripts/bench-dashboard/redeploy.py --container mv-x86 --version 9.7 \
+            --base-image mysql:9.7 --comp-dir dist/component-9.7 --port 3306 \
+            --root-pw benchroot --sudo
+          sudo docker exec -e MYSQL_PWD=benchroot mv-x86 mysql -uroot -h127.0.0.1 \
+            -e "SET GLOBAL innodb_buffer_pool_size=4294967296;" || true
+          python scripts/bench-dashboard/bench_real.py --container mv-x86 --version 9.7 \
+            --root-pw benchroot --dataset /tmp/dbpedia.hdf5 --M 16 --ef-construction 200 \
+            --ef-search-sweep 10,20,50,100,200,400 --sweep-queries 1000 --recall-queries 1000 \
+            --knn-queries 2 --out /tmp/dbpedia_x86_main.json
+      - name: Summary
+        run: |
+          python -c "import json;d=json.load(open('/tmp/dbpedia_x86_main.json'));m=d['metrics'];print('build',round(m['index_build_time_s'],0),'s');[print(' ef=%-4d recall=%.3f qps=%.0f'%(p['ef_search'],p['recall_at_10'],p['qps'])) for p in m['ef_search_sweep']]"
+      - uses: actions/upload-artifact@v4
+        with: { name: dbpedia-x86-result, path: /tmp/dbpedia_x86_main.json }
