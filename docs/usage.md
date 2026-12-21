@@ -148,9 +148,91 @@ CALL mysql.myvector_index_drop('database.table.column');
 **Save and Load an Index:**
 
 ```sql
--- Indexes are automatically saved. To load an index on startup:
+-- Indexes are saved by MYVECTOR_INDEX_BUILD and, for online indexes, at
+-- binlog checkpoints. Load a saved index (for example after a restart):
 CALL mysql.myvector_index_load('database.table.column');
 ```
+
+If the index has no saved files, the load returns `ERROR: no saved index ...` and leaves the index in memory as it is. If the files exist but can't be read, it returns `ERROR: ... could not be loaded ...` and the index stays unloaded until a later load succeeds (once the files can be read) or it is rebuilt. Searching an index that isn't loaded fails with "Vector index is not loaded." A load or build waits for searches on that index to finish before it replaces the index's graph, and searches wait while the graph is replaced. A build then fills the new graph while searches run, so searches during a build can return partial or empty results until it finishes.
+
+## Storing an index in InnoDB (storage=innodb)
+
+Add `storage=innodb` to an HNSW column's options to keep the index in InnoDB tables (schema `myvector`) instead of files in `myvector_index_dir`. The index is then saved with the server's data, crash-safe and included in physical and logical backups.
+
+```sql
+COMMENT 'MYVECTOR COLUMN type=hnsw,dim=768,size=1000000,idcol=id,storage=innodb'
+```
+
+Build, load, status and drop work as for `storage=file`. Requirements (component build only):
+
+- `gtid_mode = ON`;
+- a writable server: not `read_only` or `super_read_only`. In replicated mode (below) only the primary needs to be writable: a read-only replica loads and follows the primary's index;
+- `max_allowed_packet` large enough for one node.
+
+Each server keeps its own index rows; they are not written to the binlog. Uninstalling the component keeps them. See [RFC-005](RFC-005-INNODB-INDEX-STORAGE.md) for the design.
+
+Without replicated mode, building or moving an index to `storage=innodb` while replicas are connected gives a warning: each replica would need its own writable copy, and a read-only replica refuses the index. Use replicated mode (below) on such a topology.
+
+The warning is a hint, not a check of the topology. It counts the sessions that read this server's binary log at that moment, other than MyVector's own. A replica that is not connected is not noticed. A replica that was stopped, or another program that reads the binary log (`mysqlbinlog`, a change-data-capture tool), can still be counted until its session ends. With `performance_schema` off there is no warning at all. If the count fails, there is no warning and the error log says why.
+
+### Online indexes (online=Y)
+
+`online=Y` works with `storage=innodb`. The binlog listener applies row changes to the index in memory, as for a file-backed index, and saves what changed to InnoDB every `myvector_checkpoint_interval` seconds (default 300, set in `myvector.cnf`; see [Configuration](CONFIGURATION.md)). Only the parts of the index that changed are written, and an index with no changes is not rewritten. A checkpoint pauses online updates only while it copies what changed, then writes the copy while updates continue. If the copy would be larger than `myvector_checkpoint_buffer_bytes` (default 1 GB), the checkpoint is written with updates paused, and the error log says so.
+
+With each checkpoint the index stores the set of transactions (GTIDs) it includes. After a restart or a crash, the index is loaded from its last checkpoint and the listener applies the transactions that came after it from the binary log. A build stores the index and its set the same way.
+
+This needs the binary logs written since the last checkpoint. If they have been purged, the index is not loaded after the restart, the error log says so, and the index has to be rebuilt with `MYVECTOR_INDEX_BUILD`; a `MYVECTOR_INDEX_LOAD` is refused. Keep `binlog_expire_logs_seconds` well above the checkpoint interval plus the longest time the server may be down. The same applies to index rows restored from a backup: they are usable only if the binary logs since that backup's last checkpoint are still on the server.
+
+The listener can't read compressed transactions. Keep `binlog_transaction_compression` off: with it on, their row changes don't reach online indexes (file-backed ones too), and the error log says so once. Rebuild the affected indexes with `MYVECTOR_INDEX_BUILD` after turning it off. An index stored in InnoDB never records such a transaction as included, so it is not loaded once the binary log that holds it has been purged; until then it stays loaded without those rows.
+
+The listener's account needs `REPLICATION SLAVE` and `REPLICATION CLIENT` (it runs `SHOW BINLOG EVENTS` and `SHOW BINARY LOGS` to find where to resume).
+
+To change `storage=` on an existing index, use `MYVECTOR_INDEX_MIGRATE` (see "Moving an index between files and InnoDB" below). If only the comment is changed, the index is moved the next time it is loaded.
+
+Backups: the index rows are in the `myvector` schema, not in the application's database, so include it (for example `mysqldump --single-transaction --hex-blob myvector`). A backup without it still has the table data; the index then has to be rebuilt after a restore. The restoring server needs a `max_allowed_packet` large enough for one node, as the build does.
+
+### Replicas: replicated mode
+
+By default every server keeps its own copy of a `storage=innodb` index and writes it, which a read-only replica cannot do. With `myvector_index_replication = ON` in `myvector.cnf` on **every** server of the topology, the index rows are replicated instead: the primary builds and checkpoints, and replicas load the primary's index and follow its checkpoints, also when they are read-only. A replica's index is as new as the last checkpoint of the primary that replication has delivered (`myvector_checkpoint_interval`, plus the replica's delay).
+
+Requirements, on top of those above: `binlog_format = ROW`; on replicas `replica_preserve_commit_order = ON` if `replica_parallel_workers` is above 1, and no replication filter on the `myvector` schema. `MYVECTOR_INDEX_STATUS` shows `Replication : writer` or `follower of <server_uuid>`, and why a replica is not following if it is not.
+
+Turning it on for existing indexes: an index stored in InnoDB before the setting was turned on is not converted. Drop it on each replica (with `read_only` off for the call), then build it again on the primary. A file-backed index needs no rebuild: on the primary, `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'innodb')`. Replicas keep using their own files until the move is complete, then load the primary's index and delete their files, without a restart.
+
+**After a failover**, or on a server restored or cloned from the primary, no server writes the index rows until one takes over:
+
+```sql
+-- on the new primary, after STOP REPLICA; RESET REPLICA ALL; and read_only off
+CALL mysql.MYVECTOR_INDEX_TAKEOVER();
+```
+
+The caller needs `REPLICATION_SLAVE_ADMIN`.
+
+**Stop the old primary or make it read-only first.** Two servers that both write the index rows cannot be told apart from inside the database. The call lists every index: online ones that resumed, those that are not online (`writer, not online`: this server builds and refreshes them from now on), and those that need `MYVECTOR_INDEX_BUILD` because the changes since their last checkpoint are no longer in this server's binary logs. To be able to resume, a replica that may be promoted needs `log_replica_updates = ON` and binary logs kept for longer than the checkpoint interval plus its replication delay. An old primary that rejoins as a replica follows the new one by itself. On a server copied from another one, online indexes stored in files (`storage=file`) have to be built again as well: their saved binlog position is the other server's.
+
+Moving an index back to files: on the primary, `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`. The primary writes the index to its own files and keeps the copy in InnoDB for `myvector_migration_retain_seconds` (default one day; see [Configuration](CONFIGURATION.md)). In that time each replica writes the index to its own files and switches to them, without a restart. Then the primary removes the copy. `MYVECTOR_INDEX_STATUS` on the primary shows until when it is kept.
+
+An `online=Y` index is the exception: a replica cannot write it to its own files yet. It keeps answering from the primary's copy until that is removed; build the index on the replica (`MYVECTOR_INDEX_BUILD` there) before then. A replica that was not running or not replicating for the whole time does not load the index afterwards, whatever its kind, until it is built there.
+
+Not available in this mode yet: Group Replication.
+
+### Moving an index between files and InnoDB
+
+`CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'innodb')` moves an existing index into InnoDB without rebuilding it; `'file'` moves it back. The procedure saves the index to the new storage, changes `storage=` in the column comment with an `ALTER TABLE` run as the caller, and then removes the old copy. Searches continue while it runs. Online updates wait while the index is saved, about as long as a build's save takes.
+
+The caller needs the `ALTER` privilege on the table. Moving to InnoDB has the requirements listed above. For an online index the binlog listener must be running.
+
+If the procedure or the server stops part-way, call the procedure again with the same arguments; it continues from the step it reached. After a restart the index is loaded from the copy that is complete.
+
+The `ALTER TABLE` replicates. Each server keeps its own copy of an index, so another server moves its own copy the next time it loads the index (at a restart, or with `MYVECTOR_INDEX_LOAD`), and uses the index it has in memory until then.
+
+Before downgrading to a MyVector version without `storage=innodb`, move every such index back to `file`.
+
+### Sizing
+
+- **Redo log.** Everything a build or a checkpoint stores goes through the InnoDB redo log. Set `innodb_redo_log_capacity` to several times the largest checkpoint you expect (the default is 100 MB). The error log reports the bytes each checkpoint wrote.
+- **Disk space.** A checkpoint writes new versions of the chunks that changed and then deletes the old ones. InnoDB frees deleted rows only when no open transaction can still see them, so a long transaction (for example `mysqldump --single-transaction`) lets the `myvector` tables grow by about one checkpoint per interval until it ends. The space is reused afterwards, but the files do not shrink without `OPTIMIZE TABLE`. A build stores the new index before it deletes the previous one, so it needs room for both.
+- **Memory.** A checkpoint copies what changed before writing it, up to `myvector_checkpoint_buffer_bytes` (default 1 GB) for each index.
 
 ## Vector Functions
 

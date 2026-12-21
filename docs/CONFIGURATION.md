@@ -54,6 +54,13 @@ All options use `key=value` format, one per line. Lines starting with `#` are co
 | `myvector_host` | No | (empty) | Host for TCP connection. Use empty for socket-only. |
 | `myvector_port` | No | 0 | Port for TCP connection. Ignored if using socket. |
 | `myvector_socket` | No | (empty) | Unix socket path for local connection. |
+| `myvector_checkpoint_interval` | No | 300 | Seconds between checkpoints of online indexes stored in InnoDB (`online=Y` with `storage=innodb`; component build). 1 or more. See [Online indexes](usage.md#online-indexes-onliney). |
+| `myvector_checkpoint_buffer_bytes` | No | 1073741824 | Memory a checkpoint of an online index stored in InnoDB may use to copy what changed, so that it can be written while online updates continue. A checkpoint that needs more is written with online updates paused. 0 to 68719476736; 0 always pauses. One buffer per index being checkpointed. |
+| `myvector_index_replication` | No | OFF | `ON`: index rows of `storage=innodb` indexes are written to the binlog, one server writes them and replicas follow its checkpoints (RFC-005 4.10). Must be the same on every server of a topology, and needs `binlog_format = ROW`. Read when the component starts. An index stored before the setting was turned on is not converted: drop it on each replica, then build it again on the primary. Asynchronous replication only for now. After a failover, or on a copy of the primary, run `MYVECTOR_INDEX_TAKEOVER` (see usage.md). |
+| `myvector_follower_wait_timeout` | No | 60 | Seconds a server that follows another server's index waits for a checkpoint's rows to arrive by replication before it logs an error. It keeps serving the previous checkpoint meanwhile. |
+| `myvector_migration_retain_seconds` | No | 86400 | With `myvector_index_replication = ON`: seconds the primary keeps an index's copy in InnoDB after `MYVECTOR_INDEX_MIGRATE(…, 'file')`, so that replicas can write the index to their own files. 0 removes it at once; replicas then build the index themselves. Read when the component starts. |
+| `myvector_index_vec_chunk_bytes` | No | 4194304 | Target size of a stored vector chunk for indexes built with `storage=innodb`. 64 to 268435456. A value smaller than one record stores one node per row. Limited by `max_allowed_packet`. Applies to builds after a restart of the component. |
+| `myvector_index_lnk_chunk_bytes` | No | 262144 | Same, for level-0 link chunks. |
 
 \*Required when using online updates. If empty, the binlog thread will fail to connect.
 

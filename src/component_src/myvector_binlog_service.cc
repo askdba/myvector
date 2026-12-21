@@ -1,4 +1,5 @@
 #include "myvector_binlog_service.h"
+#include "myvector_log.h"
 #include <mysql/mysql.h>
 #include <mysql/plugin.h>
 #if defined(__linux__) || defined(__APPLE__)
@@ -24,6 +25,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cerrno>
+#include <chrono>
+#include <cctype>
+#include <iterator>
 #include <fcntl.h>
 #include <fstream>
 #include <list>
@@ -41,6 +45,7 @@
 #include "my_inttypes.h"
 #include "my_thread.h"
 #include "myvector.h"
+#include "myvector_innodb_store.h"
 #include "myvectorutils.h"
 #if MYSQL_VERSION_ID >= 80400
 #include "mysql/binlog/event/binlog_event.h"
@@ -74,7 +79,8 @@ void myvector_table_op(const std::string& dbname,
                        std::vector<unsigned char>& vec,
                        const std::string& binlogfile,
                        const size_t& pos,
-                       bool isDelete = false);
+                       bool isDelete = false,
+                       const MyVectorGtid* gtid = nullptr);
 std::string myvector_find_earliest_binlog_file();
 bool myvector_find_earliest_checkpoint(std::string& binlogfile, size_t& binlogpos);
 
@@ -88,13 +94,21 @@ typedef struct {
     std::string binlogFile_;
     size_t binlogPos_;
     bool delete_ = false;  // remove pkid_ from the index (online DELETE/UPDATE)
+    /// the transaction the row change belongs to, if its GTID was read; an
+    /// index stored in InnoDB skips transactions it already includes
+    std::shared_ptr<const MyVectorGtid> gtid_;
 } VectorIndexUpdateItem;
 
 typedef struct {
     std::string vectorColumn;
     int idColumnPosition;
     int vecColumnPosition;
+    /// set from g_registrationGen each time the column is (re-)registered, so the
+    /// DROP cleanup can tell a stale registration from one added after it looked
+    uint64_t generation = 0;
 } VectorIndexColumnInfo;
+
+static std::atomic<uint64_t> g_registrationGen{0};
 
 /* Table ID in binlog is 6 bytes little-endian; use uint64_t for safe storage. */
 static uint64_t read_table_id_6(const unsigned char* buf) {
@@ -190,8 +204,16 @@ public:
         shards_[item->pkid_ % shards_.size()]->enqueue(item);
     }
     void wait_until_empty() {
-        std::lock_guard lk(m_);
-        for (auto& q : shards_)
+        /* Not under m_: a worker that has not fetched its shard yet (shard()
+         * takes m_) could never drain it. The shards live as long as the
+         * queue; resize() runs before the workers start. */
+        std::vector<EventsQ*> qs;
+        {
+            std::lock_guard lk(m_);
+            for (auto& q : shards_)
+                qs.push_back(q.get());
+        }
+        for (EventsQ* q : qs)
             q->wait_until_empty();
     }
     void request_shutdown() {
@@ -240,6 +262,22 @@ struct ConnConfig {
 static ConnConfig g_conn_config;
 /** Configurable binlog server_id for mysql_binlog_open; avoids collision with MySQL server/replica IDs. */
 static uint32_t g_binlog_server_id = 0;
+/** Seconds between checkpoints of online indexes stored in InnoDB (RFC-005 D3):
+ * myvector_checkpoint_interval in the config file. */
+static const int kDefaultCheckpointIntervalSec = 300;
+static std::atomic<int> g_checkpoint_interval_sec{kDefaultCheckpointIntervalSec};
+/** The chunk-size settings as the config file gave them (may be empty).
+ * readConfigFile() runs on several threads (the listener, sessions that build
+ * or validate an index), so they are written and read under g_cfg_chunk_mutex. */
+static std::mutex g_cfg_chunk_mutex;
+static std::string g_cfg_vec_chunk, g_cfg_lnk_chunk;
+/* Replicated mode (RFC-005 4.10), likewise applied at component start only:
+ * myvector_index_replication and myvector_follower_wait_timeout as read. */
+/* myvector_migration_retain_seconds: one day; at most ten years. */
+static const long long kDefaultMigrationRetainSeconds = 86400;
+static const long long kMaxMigrationRetainSeconds = 315360000;
+static std::string g_cfg_replication, g_cfg_follower_wait, g_cfg_migration_retain;
+static std::atomic<int> g_follower_wait_timeout_sec{kDefaultFollowerWaitTimeoutSec};
 
 /** Compute a deterministic binlog server_id from hostname + PID when not configured. */
 static uint32_t compute_binlog_server_id_fallback() {
@@ -278,6 +316,10 @@ struct BinlogState {
     std::string server_uuid;
     std::string binlog_file;
     size_t binlog_pos = 0;
+    /// the transactions before (binlog_file, binlog_pos), if they were known
+    /// when the state was saved (RFC-005 Phase 1b)
+    bool has_gtids = false;
+    std::string gtids;
 };
 
 const char* kBinlogStateFileName = "binlog_state.json";
@@ -452,6 +494,7 @@ bool load_binlog_state(BinlogState* state) {
         return false;
     if (!extract_json_number(json, "binlog_pos", &state->binlog_pos))
         return false;
+    state->has_gtids = extract_json_string(json, "gtids", &state->gtids);
     return true;
 }
 
@@ -464,7 +507,10 @@ bool persist_binlog_state(const BinlogState& state) {
     out << "{"
         << "\"server_uuid\":\"" << EscapeJsonString(state.server_uuid) << "\","
         << "\"binlog_file\":\"" << EscapeJsonString(state.binlog_file) << "\","
-        << "\"binlog_pos\":" << state.binlog_pos << "}";
+        << "\"binlog_pos\":" << state.binlog_pos;
+    if (state.has_gtids)
+        out << ",\"gtids\":\"" << EscapeJsonString(state.gtids) << "\"";
+    out << "}";
     out.flush();
     if (!out || out.fail()) {
         out.close();
@@ -515,6 +561,79 @@ bool fetch_server_uuid(MYSQL* mysql, std::string* server_uuid) {
     return ok;
 }
 
+/* gtid_purged: transactions this server has executed that are in none of its
+ * binary log files. */
+bool fetch_purged_gtids(MYSQL* mysql, MyVectorGtidSet* out) {
+    const char* q = "SELECT @@GLOBAL.gtid_purged";
+    MYSQL_RES* result = nullptr;
+    if (mysql_real_query(mysql, q, strlen(q)) || !(result = mysql_store_result(mysql))) {
+        fprintf(stderr, "MyVector: %s failed: %s\n", q, mysql_error(mysql));
+        return false;
+    }
+    MYSQL_ROW row = mysql_fetch_row(result);
+    bool ok = row != nullptr && out->parse(row[0] ? row[0] : "");
+    mysql_free_result(result);
+    return ok;
+}
+
+/* The set of transactions that precede `file`: the Info of its Previous_gtids
+ * event (the second event of every binlog file), plus gtid_purged. The second
+ * part matters on a server that starts without its source's binary logs (a
+ * clone, a restore): its first binlog file has an empty Previous_gtids, yet
+ * every purged transaction came before it and is in no file here. Without
+ * them, an index whose stored set lacks some of those transactions would be
+ * told it can resume from that file, and would silently miss them. Needs
+ * REPLICATION SLAVE, which reading the binlog needs anyway. */
+bool fetch_previous_gtids(MYSQL* mysql, const std::string& file, MyVectorGtidSet* out) {
+    std::string esc(file.size() * 2 + 1, '\0');
+    unsigned long n =
+        mysql_real_escape_string_quote(mysql, &esc[0], file.data(), file.size(), '\'');
+    if (n == (unsigned long)-1 || n > file.size() * 2) {
+        fprintf(stderr, "MyVector: binlog file name could not be escaped.\n");
+        return false;
+    }
+    esc.resize(n);
+    std::string q = "SHOW BINLOG EVENTS IN '" + esc + "' LIMIT 2";
+    MYSQL_RES* result = nullptr;
+    if (mysql_real_query(mysql, q.data(), q.size()) ||
+        !(result = mysql_store_result(mysql))) {
+        fprintf(stderr, "MyVector: %s failed: %s\n", q.c_str(), mysql_error(mysql));
+        return false;
+    }
+    bool ok = false;
+    MYSQL_ROW row;
+    while ((row = mysql_fetch_row(result))) {
+        // Log_name, Pos, Event_type, Server_id, End_log_pos, Info
+        if (mysql_num_fields(result) >= 6 && row[2] &&
+            !strcasecmp(row[2], "Previous_gtids"))
+            ok = out->parse(row[5] ? row[5] : "");
+    }
+    mysql_free_result(result);
+    if (!ok)
+        return false;
+    MyVectorGtidSet purged;
+    if (!fetch_purged_gtids(mysql, &purged))
+        return false;
+    out->unionWith(purged);
+    return true;
+}
+
+/* The server's binary log files, oldest first. Needs REPLICATION CLIENT. */
+bool fetch_binary_logs(MYSQL* mysql, std::vector<std::string>* files) {
+    const char* q = "SHOW BINARY LOGS";
+    MYSQL_RES* result = nullptr;
+    if (mysql_real_query(mysql, q, strlen(q)) || !(result = mysql_store_result(mysql))) {
+        fprintf(stderr, "MyVector: %s failed: %s\n", q, mysql_error(mysql));
+        return false;
+    }
+    MYSQL_ROW row;
+    while ((row = mysql_fetch_row(result)))
+        if (row[0])
+            files->push_back(row[0]);
+    mysql_free_result(result);
+    return true;
+}
+
 } // namespace
 
 // ... (rest of the helper functions like parseTableMapEvent, parseRowsEvent, parseRotateEvent, readConfigFile, GetBaseTableColumnPositions, OpenAllOnlineVectorIndexes, BuildMyVectorIndexSQL, myvector_checkpoint_index, FlushOnlineVectorIndexes)
@@ -556,6 +675,133 @@ static bool peek_table_name(const unsigned char* event_buf, unsigned int event_l
     if (index + tbLen + 1 > event_len) return false;
     tableName = std::string((const char*)&event_buf[index], tbLen);
     return true;
+}
+
+// Extract the default database and the statement text from a QUERY_EVENT.
+// Layout after the common header: thread_id(4) exec_time(4) db_len(1)
+// error_code(2) status_vars_len(2), the status variables, the database name and
+// a NUL, then the statement up to the end of the event (minus a CRC32 trailer).
+static bool parse_query_event(const unsigned char* event_buf, unsigned long event_len,
+                              bool hasChecksum, std::string& db, std::string& query) {
+    unsigned long index = EVENT_HEADER_LENGTH;
+    unsigned long end = hasChecksum ? event_len - 4 : event_len;
+    if (end < index + 13 || end > event_len)
+        return false;
+    unsigned int dbLen = event_buf[index + 8];
+    unsigned int statusLen = event_buf[index + 11] | (event_buf[index + 12] << 8);
+    index += 13;
+    if (index + statusLen + dbLen + 1 > end)
+        return false;
+    index += statusLen;
+    db.assign((const char*)&event_buf[index], dbLen);
+    index += dbLen + 1;  // skip the NUL after the database name
+    query.assign((const char*)&event_buf[index], end - index);
+    return true;
+}
+
+namespace {
+// A minimal tokenizer for the DROP statements the server writes to the binlog:
+// "DROP TABLE [IF EXISTS] `t`[, `db`.`t2`] /* generated by server */" and the
+// user's own "DROP {DATABASE|SCHEMA} [IF EXISTS] name". Anything else -- or
+// anything it can't read -- is not a drop: the caller then keeps every index.
+struct SqlScanner {
+    const std::string& q;
+    size_t i = 0;
+    explicit SqlScanner(const std::string& s) : q(s) {}
+    void skipSpace() {
+        for (;;) {
+            while (i < q.size() && isspace((unsigned char)q[i])) i++;
+            if (q.compare(i, 2, "/*") == 0) {
+                size_t e = q.find("*/", i + 2);
+                i = (e == std::string::npos) ? q.size() : e + 2;
+            } else if (q.compare(i, 1, "#") == 0 || q.compare(i, 3, "-- ") == 0) {
+                size_t e = q.find('\n', i);
+                i = (e == std::string::npos) ? q.size() : e + 1;
+            } else {
+                return;
+            }
+        }
+    }
+    // A keyword, upper-cased; "" if the next token isn't a bare word.
+    std::string word() {
+        skipSpace();
+        size_t b = i;
+        while (i < q.size() && (isalpha((unsigned char)q[i]) || q[i] == '_')) i++;
+        std::string w = q.substr(b, i - b);
+        for (auto& c : w) c = (char)toupper((unsigned char)c);
+        return w;
+    }
+    bool accept(const char* kw) {
+        size_t save = i;
+        if (word() == kw) return true;
+        i = save;
+        return false;
+    }
+    bool acceptChar(char c) {
+        skipSpace();
+        if (i < q.size() && q[i] == c) { i++; return true; }
+        return false;
+    }
+    // An identifier: `back``quoted`, "double""quoted" (ANSI_QUOTES; without it
+    // a double-quoted name is a syntax error, so it can't be a logged DROP), or
+    // bare [A-Za-z0-9_$] and non-ASCII bytes. A doubled quote is a literal one.
+    bool ident(std::string& out) {
+        skipSpace();
+        out.clear();
+        if (i < q.size() && (q[i] == '`' || q[i] == '"')) {
+            const char quote = q[i];
+            for (i++; i < q.size(); i++) {
+                if (q[i] == quote) {
+                    if (i + 1 < q.size() && q[i + 1] == quote) { out += quote; i++; }
+                    else { i++; return !out.empty(); }
+                } else {
+                    out += q[i];
+                }
+            }
+            return false;  // unterminated
+        }
+        while (i < q.size() && (isalnum((unsigned char)q[i]) || q[i] == '_' ||
+                                q[i] == '$' || (unsigned char)q[i] >= 0x80))
+            out += q[i++];
+        return !out.empty();
+    }
+};
+}  // namespace
+
+// Parse a binlogged DROP TABLE / DROP DATABASE. Each result is (db, table), with
+// table empty for a whole database. Unqualified tables use defaultDb.
+static bool parse_drop_statement(const std::string& defaultDb, const std::string& query,
+                                 std::vector<std::pair<std::string, std::string>>& out) {
+    out.clear();
+    SqlScanner sc(query);
+    if (!sc.accept("DROP"))
+        return false;
+    if (sc.accept("DATABASE") || sc.accept("SCHEMA")) {
+        if (sc.accept("IF") && !sc.accept("EXISTS"))
+            return false;
+        std::string db;
+        if (!sc.ident(db))
+            return false;
+        out.emplace_back(db, "");
+        return true;
+    }
+    if (!sc.accept("TABLE"))  // also rules out DROP TEMPORARY TABLE, DROP INDEX, ...
+        return false;
+    if (sc.accept("IF") && !sc.accept("EXISTS"))
+        return false;
+    do {
+        std::string a, b;
+        if (!sc.ident(a))
+            return false;
+        if (sc.acceptChar('.')) {
+            if (!sc.ident(b))
+                return false;
+            out.emplace_back(a, b);
+        } else if (!defaultDb.empty()) {
+            out.emplace_back(defaultDb, a);
+        }
+    } while (sc.acceptChar(','));
+    return !out.empty();
 }
 
 // Query INFORMATION_SCHEMA to find online MYVECTOR columns for a newly-seen table.
@@ -1270,6 +1516,129 @@ void readConfigFile(const char* config_file) {
     int configured = vo.getIntOption("myvector_binlog_server_id", 0, &valid);
     g_binlog_server_id = (valid && configured > 0) ? static_cast<uint32_t>(configured)
                                                       : compute_binlog_server_id_fallback();
+
+    valid = false;
+    int interval = vo.getIntOption("myvector_checkpoint_interval",
+                                   kDefaultCheckpointIntervalSec, &valid);
+    if (!valid || interval < 1) {
+        if (vo.getOption("myvector_checkpoint_interval").length())
+            fprintf(stderr,
+                    "MyVector: myvector_checkpoint_interval must be a number of seconds "
+                    "(1 or more); using %d.\n",
+                    kDefaultCheckpointIntervalSec);
+        interval = kDefaultCheckpointIntervalSec;
+    }
+    g_checkpoint_interval_sec = interval;
+
+    /* RFC-005 D12: how much a checkpoint may copy so that it can be written
+     * while online updates continue. */
+    {
+        std::string text = vo.getOption("myvector_checkpoint_buffer_bytes");
+        size_t bytes = kDefaultCheckpointBufferBytes;
+        if (!text.empty()) {
+            char* end = nullptr;
+            errno = 0;
+            unsigned long long v = strtoull(text.c_str(), &end, 10);
+            bool digits = text.find_first_not_of("0123456789") == std::string::npos;
+            if (!digits || errno != 0 || *end != '\0' || v > kMaxCheckpointBufferBytes)
+                fprintf(stderr,
+                        "MyVector: myvector_checkpoint_buffer_bytes must be a number of "
+                        "bytes from 0 to %llu; using %zu.\n",
+                        kMaxCheckpointBufferBytes, kDefaultCheckpointBufferBytes);
+            else
+                bytes = (size_t)v;
+        }
+        myvector_set_checkpoint_buffer_bytes(bytes);
+    }
+
+    /* Chunk sizes of indexes stored in InnoDB (RFC-005 D5): kept as read;
+     * applyChunkSettings() applies them, at component start only. */
+    std::lock_guard<std::mutex> l(g_cfg_chunk_mutex);
+    g_cfg_vec_chunk = vo.getOption("myvector_index_vec_chunk_bytes");
+    g_cfg_lnk_chunk = vo.getOption("myvector_index_lnk_chunk_bytes");
+    g_cfg_replication = vo.getOption("myvector_index_replication");
+    g_cfg_follower_wait = vo.getOption("myvector_follower_wait_timeout");
+    g_cfg_migration_retain = vo.getOption("myvector_migration_retain_seconds");
+}
+
+/* applyChunkSettings - set the chunk-size targets from what the config file
+ * said when the component started. readConfigFile() runs again later (for the
+ * credentials, when a build or a new table needs a connection); the targets
+ * must not change then, or an edited file would take effect without the
+ * restart the documentation asks for. */
+static void applyChunkSettings() {
+    const size_t def_vec = 4u << 20, def_lnk = 256u << 10;
+    auto chunk_bytes = [](const char* key, const std::string& text, size_t def) -> size_t {
+        if (text.empty())
+            return def;
+        bool ok = false;
+        MyVectorOptions one(std::string("v=") + text);
+        long long v = one.getIntOption("v", 0, &ok);
+        if (!ok || v < (long long)myvector_store::kMinChunkBytes ||
+            v > (long long)myvector_store::kMaxChunkBytes) {
+            fprintf(stderr,
+                    "MyVector: %s must be a number of bytes from %zu to %zu; using %zu.\n",
+                    key, myvector_store::kMinChunkBytes, myvector_store::kMaxChunkBytes, def);
+            return def;
+        }
+        return (size_t)v;
+    };
+    std::string vec, lnk, replication, wait, retain;
+    {
+        std::lock_guard<std::mutex> l(g_cfg_chunk_mutex);
+        vec = g_cfg_vec_chunk;
+        lnk = g_cfg_lnk_chunk;
+        replication = g_cfg_replication;
+        wait = g_cfg_follower_wait;
+        retain = g_cfg_migration_retain;
+    }
+    myvector_store::set_chunk_targets(
+        chunk_bytes("myvector_index_vec_chunk_bytes", vec, def_vec),
+        chunk_bytes("myvector_index_lnk_chunk_bytes", lnk, def_lnk));
+
+    /* Replicated mode (RFC-005 4.10). Anything but ON or OFF leaves it off:
+     * a server that logs index rows by mistake is the worse error. */
+    std::string mode = replication;
+    std::transform(mode.begin(), mode.end(), mode.begin(),
+                   [](unsigned char c) { return static_cast<char>(toupper(c)); });
+    if (!mode.empty() && mode != "ON" && mode != "OFF")
+        fprintf(stderr, "MyVector: myvector_index_replication must be ON or OFF; using OFF.\n");
+    myvector_store::set_replicated(mode == "ON");
+    int wait_sec = kDefaultFollowerWaitTimeoutSec;
+    if (!wait.empty()) {
+        bool ok = false;
+        MyVectorOptions one(std::string("v=") + wait);
+        long long v = one.getIntOption("v", 0, &ok);
+        if (!ok || v < 1 || v > 86400)
+            fprintf(stderr,
+                    "MyVector: myvector_follower_wait_timeout must be a number of seconds "
+                    "from 1 to 86400; using %d.\n",
+                    kDefaultFollowerWaitTimeoutSec);
+        else
+            wait_sec = (int)v;
+    }
+    g_follower_wait_timeout_sec = wait_sec;
+
+    /* RFC-005 4.11: how long the copy in InnoDB is kept after a move to
+     * files in replicated mode, for the replicas to write their own from.
+     * At component start only: a value read later must not end a period
+     * that replicas were told of. */
+    long long seconds = kDefaultMigrationRetainSeconds;
+    if (!retain.empty()) {
+        char* end = nullptr;
+        errno = 0;
+        unsigned long long v = strtoull(retain.c_str(), &end, 10);
+        bool digits = retain.find_first_not_of("0123456789") == std::string::npos;
+        if (!digits || errno != 0 || *end != '\0' ||
+            v > (unsigned long long)kMaxMigrationRetainSeconds)
+            fprintf(stderr,
+                    "MyVector: myvector_migration_retain_seconds must be a number of "
+                    "seconds from 0 to %lld; using %lld.\n",
+                    kMaxMigrationRetainSeconds, kDefaultMigrationRetainSeconds);
+        else
+            seconds = (long long)v;
+    }
+    myvector_set_migration_retain_seconds(seconds);
 }
 
 /* GetBaseTableColumnPositions() - Get the column ordinal positions of the
@@ -1465,6 +1834,7 @@ void OpenAllOnlineVectorIndexes(MYSQL* hnd) {
 
             snprintf(vecid, sizeof(vecid), "%s.%s", dbname, tbl);
             VectorIndexColumnInfo vc{col, idcolpos, veccolpos};
+            vc.generation = ++g_registrationGen;
             g_OnlineVectorIndexes[vecid].push_back(vc);
         }
     }  // while
@@ -1628,6 +1998,7 @@ void BuildMyVectorIndexSQL(const char* db,
     strcpy(errorbuf, "SUCCESS");
     readConfigFile(myvector_config_file);
     size_t nRows = 0;
+    size_t nZero = 0;  // zero vectors a cosine index skipped
     // Declared here (before every `goto cleanup;` below, with no non-trivial
     // initializer) so the later plain assignment does not cross those jumps the way
     // a declaration-with-initializer at that point would ("jump crosses
@@ -1788,9 +2159,22 @@ void BuildMyVectorIndexSQL(const char* db,
                     idval);
             continue;
         }
+        /* The online path skips these too; a build that kept them would
+         * make a row's presence depend on when it was inserted (#334). */
+        if (vi->isCosineMetric() && MyVectorIsZeroVector(vec, vi->getDimension())) {
+            if (nZero++ < 5)
+                MYVEC_LOG_WARN("Skipping zero-magnitude vector for cosine index"
+                               " (pkid=%s), row is in table but not in index.",
+                               idval);
+            continue;
+        }
         vi->insertVector(vec, 0, atol(idval));
         nRows++;
     }
+    if (nZero > 0)
+        MYVEC_LOG_WARN("Index %s: the build skipped %zu zero-magnitude vectors "
+                       "(a cosine index cannot hold them).",
+                       vi->getName().c_str(), nZero);
 
     mysql_free_result(result);
     result = nullptr;
@@ -1810,6 +2194,16 @@ void BuildMyVectorIndexSQL(const char* db,
                 if (blrow && blrow[0] && blrow[1]) {
                     savedBinlogFile = blrow[0];
                     savedBinlogPos  = static_cast<size_t>(strtoull(blrow[1], nullptr, 10));
+                    /* The same statement, under the same table lock: exactly
+                     * the transactions the rows just read include. An index
+                     * stored in InnoDB follows the binlog from this set
+                     * (RFC-005 Phase 1b); without it the save below fails.
+                     * Only a build: a refresh adds the rows its tracking
+                     * column selects, not everything these transactions
+                     * changed, so the set the index has stays as it is. */
+                    if (mysql_num_fields(blres) >= 5 && vi->usesGtids() &&
+                        !strcmp(action, "build"))
+                        vi->setBaseGtids(blrow[4] ? blrow[4] : "");
                 }
                 mysql_free_result(blres);
             }
@@ -1854,10 +2248,18 @@ void BuildMyVectorIndexSQL(const char* db,
             snprintf(errorbuf,
                      MYVECTOR_BUFF_SIZE,
                      "SUCCESS: Index created & saved at (%s %lu)"
-                     ", rows : %lu.",
+                     ", rows : %lu.%s",
                      savedBinlogFile.c_str(),
                      (unsigned long)savedBinlogPos,
-                     nRows);
+                     nRows,
+                     nZero ? (" Skipped " + std::to_string(nZero) +
+                              " zero-magnitude vectors (cosine).").c_str()
+                           : "");
+        } else if (!vi->storageError().empty()) {
+            snprintf(errorbuf,
+                     MYVECTOR_BUFF_SIZE,
+                     "ERROR: index built but could not be saved: %s",
+                     vi->storageError().c_str());
         } else {
             snprintf(errorbuf,
                      MYVECTOR_BUFF_SIZE,
@@ -1871,6 +2273,7 @@ void BuildMyVectorIndexSQL(const char* db,
                 [&](const VectorIndexColumnInfo& c) {
                     return c.vectorColumn == vc.vectorColumn;
                 });
+            vc.generation = ++g_registrationGen;
             if (it != cols.end())
                 *it = vc;
             else
@@ -1927,8 +2330,26 @@ void FlushOnlineVectorIndexes() {
 
 namespace myvector_component {
 
+static GtidListenerState listener_gtid_state(MyVectorGtidSet* seen);
+static void listener_conn_ids(std::vector<unsigned long>* ids);
+
 class MyVectorBinlogServiceImpl : public MyVectorBinlogService {
 public:
+    /* What a load of an index stored in InnoDB needs to know (see
+     * GtidListenerState). Any thread. */
+    GtidListenerState gtid_state(MyVectorGtidSet* seen) {
+        std::lock_guard<std::mutex> l(gtid_mutex_);
+        if (gtid_phase_ == GtidListenerState::kNotRunning ||
+            std::this_thread::get_id() == listener_thread_id_)
+            return GtidListenerState::kNotRunning;
+        if (gtid_phase_ == GtidListenerState::kStreaming) {
+            *seen = applied_;
+            if (in_trx_)
+                seen->add(open_gtid_);
+        }
+        return gtid_phase_;
+    }
+
     MyVectorBinlogServiceImpl() : binlog_thread_(nullptr) {
         shutdown_binlog_thread_.store(false);
     }
@@ -1939,6 +2360,67 @@ public:
 
     int start_binlog_monitoring() override {
         std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        adopt_foreign_state_.store(false);
+        return start_locked(true);
+    }
+
+    int restart_binlog_monitoring(bool* copied) override {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        stop_locked();  // joins the threads: nothing below races with them
+        {
+            std::lock_guard<std::mutex> lock(conn_ids_mutex_);
+            conn_ids_.clear();  // they end by themselves within about a second
+        }
+        {
+            /* What the stopped thread registered: its start registers the
+             * online columns again, and a column must not be there twice. */
+            std::lock_guard<std::mutex> lock(binlog_stream_mutex_);
+            g_OnlineVectorIndexes.clear();
+        }
+        {
+            std::lock_guard<std::mutex> l(gtid_mutex_);
+            applied_ = MyVectorGtidSet();
+            open_gtid_ = MyVectorGtid();
+            in_trx_ = false;
+            item_gtid_ = nullptr;
+        }
+        user_change_since_ckpt_ = true;
+        /* A server copied from another one has that server's saved stream
+         * position, and its listener does not start (preflight). The caller
+         * has just made this server the writer: the position is dropped, and
+         * the start is chosen from what the indexes hold. */
+        adopt_foreign_state_.store(true);
+        adopted_foreign_state_.store(false);
+        /* The settings that apply at component start stay as they are: a
+         * takeover must not put an edited retention period (or chunk size,
+         * or mode) in force. */
+        start_locked(false);
+        /* Until the new thread has loaded the online indexes and chosen its
+         * start, has given up, or a minute has passed (it may be waiting for
+         * the server). */
+        bool streaming = false;
+        if (binlog_thread_) {
+            for (int i = 0; i < 600 && !streaming && !listener_exited_.load(); i++) {
+                {
+                    std::lock_guard<std::mutex> l(gtid_mutex_);
+                    streaming = gtid_phase_ == GtidListenerState::kStreaming ||
+                                gtid_phase_ == GtidListenerState::kUnknown;
+                }
+                if (!streaming)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+        if (copied)
+            *copied = adopted_foreign_state_.load();
+        if (streaming)
+            return 0;
+        /* Not there after a minute is not the same as not running: a thread
+         * that is still loading indexes will get there, and its indexes must
+         * not be reported as lost. */
+        return binlog_thread_ && !listener_exited_.load() ? 1 : 2;
+    }
+
+    int start_locked(bool apply_settings) {
         if (binlog_thread_) {
             // Already running
             return 0;
@@ -1948,6 +2430,15 @@ public:
         // For now, we reuse the existing global approach to minimize changes during migration.
         // myvector_config_file and other configs should come from component services/configs.
         readConfigFile(myvector_config_file);
+        if (apply_settings)
+            applyChunkSettings();
+        /* Replicated mode: indexes other servers write are followed whether
+         * or not this server has online indexes or a listener (4.10). */
+        if (myvector_store::replicated() && follower_thread_ == nullptr) {
+            stop_follower_.store(false);
+            follower_thread_ =
+                new std::thread(&MyVectorBinlogServiceImpl::follower_loop_fn, this);
+        }
 
         if (myvector_feature_level & 1) {
             // info_print("Binlog event thread is disabled!");
@@ -1973,9 +2464,18 @@ public:
         // when MySQL loads the component at startup it does not accept
         // connections yet, so the thread retries until it can (#186).
         shutdown_binlog_thread_.store(false);
+        listener_exited_.store(false);
         gqueue_.clear_shutdown();  // reset for restart (stop sets it, never clears)
+        myvector_set_gtid_listener(&listener_gtid_state);
+        myvector_set_listener_conn_ids(&listener_conn_ids);
         binlog_thread_ = new std::thread(&MyVectorBinlogServiceImpl::binlog_loop_fn, this, myvector_index_bg_threads);
         return 0;
+    }
+
+    /* The listener's sessions on this server, current and earlier. */
+    void conn_ids(std::vector<unsigned long>* ids) {
+        std::lock_guard<std::mutex> lock(conn_ids_mutex_);
+        *ids = conn_ids_;
     }
 
     std::string stop_and_list_connections() override {
@@ -2002,7 +2502,27 @@ private:
     // once, and component init/deinit run in yet another.
     std::mutex lifecycle_mutex_;
 
+    /* The follower's poll (RFC-005 4.10): once a second, look at index_meta
+     * and load what other servers stored. Its work runs on the storage
+     * thread; this thread only decides and waits. */
+    std::thread* follower_thread_ = nullptr;
+    std::atomic<bool> stop_follower_{false};
+    void follower_loop_fn() {
+        while (!stop_follower_.load()) {
+            myvector_follow_stored_indexes(g_follower_wait_timeout_sec.load());
+            for (int i = 0; i < 10 && !stop_follower_.load(); i++)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        mysql_thread_end();  // opening an index reads its column comment over a connection
+    }
+
     int stop_locked() {
+        if (follower_thread_) {
+            stop_follower_.store(true);
+            follower_thread_->join();
+            delete follower_thread_;
+            follower_thread_ = nullptr;
+        }
         if (!binlog_thread_) {
             return 0;
         }
@@ -2018,6 +2538,7 @@ private:
                 t.join();
         }
         worker_threads_.clear();
+        set_gtid_phase(GtidListenerState::kNotRunning);
         {
             std::lock_guard<std::mutex> lock(binlog_stream_mutex_);
             persist_state_snapshot(currentBinlogFile, currentBinlogPos);
@@ -2044,6 +2565,317 @@ private:
     std::string server_uuid_;
     std::string start_binlog_file_;
     size_t start_binlog_pos_ = 4;
+
+    /* ---- GTID tracking, for online indexes stored in InnoDB (RFC-005 Phase
+     * 1b). applied_ is every transaction in the binlog before the listener's
+     * position that it has read to the end; open_gtid_ the one it is inside
+     * (in_trx_). gtid_known_: applied_ is complete, i.e. the listener knew the
+     * set at the position it started from; without that nothing may be
+     * recorded as applied. Written by the listener thread under gtid_mutex_;
+     * read by loads on other threads through gtid_state(). */
+    std::mutex gtid_mutex_;
+    MyVectorGtidSet applied_;
+    MyVectorGtid open_gtid_;
+    bool in_trx_ = false;
+    bool gtid_known_ = false;
+    bool gtid_decode_warned_ = false;
+    bool compressed_warned_ = false;
+    /// a transaction was read whose GTID or row changes could not be: applied_
+    /// then lacks something that precedes the position, and a saved position
+    /// must not be paired with it (a restart starts from a file's beginning,
+    /// whose Previous_gtids is complete)
+    bool applied_incomplete_ = false;
+    bool first_after_gtid_ = false;  ///< the next event follows a GTID event directly
+    GtidListenerState gtid_phase_ = GtidListenerState::kNotRunning;
+    std::thread::id listener_thread_id_;
+    std::shared_ptr<const MyVectorGtid> item_gtid_;  ///< open_gtid_, for queued row changes
+    std::chrono::steady_clock::time_point last_gtid_checkpoint_;
+    /// the transactions before (start_binlog_file_, start_binlog_pos_), when
+    /// preflight knows them (saved state, or the server's current position)
+    bool start_gtids_valid_ = false;
+    /// set by restart_binlog_monitoring(), read by the listener thread it starts
+    std::atomic<bool> adopt_foreign_state_{false};
+    std::atomic<bool> adopted_foreign_state_{false};
+    /// the listener thread has ended (by itself or asked to)
+    std::atomic<bool> listener_exited_{false};
+    MyVectorGtidSet start_gtids_;
+
+    void set_gtid_phase(GtidListenerState p) {
+        std::lock_guard<std::mutex> l(gtid_mutex_);
+        gtid_phase_ = p;
+    }
+
+    /* A GTID event: the transaction before it is complete, this one starts. */
+    void begin_transaction(int type, const unsigned char* event_buf,
+                           unsigned long event_len) {
+        MyVectorGtid g;
+        bool ok = false;
+        if (event_len > EVENT_HEADER_LENGTH) {
+            const unsigned char* body = event_buf + EVENT_HEADER_LENGTH;
+            size_t len = event_len - EVENT_HEADER_LENGTH;
+            if (type == 33)
+                ok = myvector_decode_gtid_event(body, len, &g);
+            else if (type == 42)
+                ok = myvector_decode_tagged_gtid_event(body, len, &g);
+        }
+        if (!ok) {
+            g = MyVectorGtid();
+            /* Type 34 is a transaction without a GTID (gtid_mode is not ON).
+             * Either way its row changes are applied and it is never recorded
+             * as included, so a restart applies them again, which is harmless;
+             * but an index that misses a GTID can't start from a later binlog
+             * file, so say so once. */
+            if (type != 34 && !gtid_decode_warned_) {
+                fprintf(stderr,
+                        "MyVector: a GTID event (type %d) could not be decoded; online "
+                        "indexes stored in InnoDB will replay from before it after a "
+                        "restart.\n",
+                        type);
+                gtid_decode_warned_ = true;
+            }
+        }
+        std::lock_guard<std::mutex> l(gtid_mutex_);
+        if (in_trx_)
+            applied_.add(open_gtid_);
+        if (!ok)
+            applied_incomplete_ = true;
+        open_gtid_ = g;
+        in_trx_ = true;
+        item_gtid_ = g.valid() ? std::make_shared<const MyVectorGtid>(g) : nullptr;
+    }
+
+    /* The open transaction's row changes could not be read: it ends without
+     * being recorded as applied. */
+    void skip_transaction() {
+        if (!compressed_warned_) {
+            fprintf(stderr,
+                    "MyVector: the binlog has compressed transactions "
+                    "(binlog_transaction_compression); the listener can't read their "
+                    "row changes, so online indexes miss them. Turn it off and "
+                    "rebuild the indexes.\n");
+            compressed_warned_ = true;
+        }
+        user_change_since_ckpt_ = true;  // unread: it may change anything
+        std::lock_guard<std::mutex> l(gtid_mutex_);
+        in_trx_ = false;
+        open_gtid_ = MyVectorGtid();
+        item_gtid_ = nullptr;
+        applied_incomplete_ = true;
+    }
+
+    /* The open transaction's last event has been read. */
+    void end_transaction() {
+        std::lock_guard<std::mutex> l(gtid_mutex_);
+        if (!in_trx_)
+            return;
+        applied_.add(open_gtid_);
+        in_trx_ = false;
+    }
+
+    /* Decide where the stream starts and which transactions precede that
+     * position (RFC-005 4.10 Resume). First connection only, after the online
+     * indexes were loaded. An index stored in InnoDB includes the transactions
+     * of its base set; the stream must start at a point whose preceding
+     * transactions are all in that set, or changes would be missed. Such a
+     * point is the start of the newest binlog file whose Previous_gtids is a
+     * subset of the base set. With no such file left the index can't be
+     * brought up to date and is unloaded. */
+    void choose_gtid_start(MYSQL* hnd) {
+        MyVectorGtidSet before;
+        bool known = false, have_files = false, failed = false, start_gone = false;
+        std::vector<std::pair<std::string, MyVectorGtidSet>> indexes;
+        myvector_gtid_indexes(&indexes);
+        /* The lookups are SQL statements on a server that may still be
+         * starting. One that fails says nothing about the binary logs, so try
+         * again for a while before giving an index up. */
+        for (int attempt = 0;; attempt++) {
+            failed = false;
+            known = start_gtids_valid_;
+            if (known) {
+                /* A saved position's set is what the listener had read up to
+                 * it. Purged transactions precede any position here too. In
+                 * normal running they are already in that set; after a
+                 * restore, a clone or a reset of the binary logs they are
+                 * not, and the saved file name may even exist again with
+                 * other content. */
+                before = start_gtids_;
+                MyVectorGtidSet purged;
+                if (fetch_purged_gtids(hnd, &purged)) {
+                    before.unionWith(purged);
+                } else {
+                    /* Without the purged set the saved one proves nothing:
+                     * don't call the start known. If the retries run out,
+                     * the indexes are refused rather than resumed from a
+                     * position nobody verified. */
+                    failed = true;
+                    known = false;
+                }
+            }
+            std::vector<std::string> files;
+            have_files = false;
+            auto list_files = [&]() {
+                if (!have_files) {
+                    files.clear();
+                    have_files = fetch_binary_logs(hnd, &files);
+                    failed = failed || !have_files;
+                }
+                return have_files;
+            };
+            if (!known) {
+                /* A position inside a file says nothing about the transactions
+                 * before it; the start of a file does. Replaying the rest of
+                 * the file is harmless: indexes skip what they already include. */
+                std::string file = start_binlog_file_;
+                if (file.empty() && list_files() && !files.empty())
+                    file = files.front();
+                if (!file.empty()) {
+                    if (fetch_previous_gtids(hnd, file, &before)) {
+                        start_binlog_file_ = file;
+                        start_binlog_pos_ = 4;
+                        start_gtids_ = before;
+                        start_gtids_valid_ = true;
+                        known = true;
+                    } else {
+                        failed = true;
+                    }
+                }
+            }
+            std::map<std::string, MyVectorGtidSet> prev;  // Previous_gtids by file
+            auto rank = [&](const std::string& f) {
+                auto it = std::find(files.begin(), files.end(), f);
+                return it == files.end() ? files.size() : (size_t)(it - files.begin());
+            };
+            /* A saved start file that has been purged can't be opened, however
+             * well its GTID set suits the indexes: they need a retained file. */
+            start_gone = known && !indexes.empty() && list_files() &&
+                         rank(start_binlog_file_) == files.size();
+            for (const auto& ix : indexes) {
+                if (known && !start_gone && ix.second.containsAll(before))
+                    continue;  // the chosen start is early enough for this index
+                if (!list_files())
+                    break;
+                for (size_t i = files.size(); i-- > 0;) {
+                    if (!prev.count(files[i]) &&
+                        !fetch_previous_gtids(hnd, files[i], &prev[files[i]])) {
+                        prev.erase(files[i]);
+                        failed = true;
+                        break;
+                    }
+                    if (!ix.second.containsAll(prev[files[i]]))
+                        continue;
+                    /* Also when it is the start file itself: the start chosen so
+                     * far is then a later position in it (a saved position), and
+                     * this index needs the file from its beginning. */
+                    if (!known || start_gone || i <= rank(start_binlog_file_)) {
+                        start_gone = false;
+                        fprintf(stderr,
+                                "MyVector: replaying the binlog from %s for index %s.\n",
+                                files[i].c_str(), ix.first.c_str());
+                        start_binlog_file_ = files[i];
+                        start_binlog_pos_ = 4;
+                        before = prev[files[i]];
+                        start_gtids_ = before;
+                        start_gtids_valid_ = true;
+                        known = true;
+                    }
+                    break;
+                }
+            }
+            if (!failed || attempt >= 30 || shutdown_binlog_thread_.load())
+                break;
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        for (const auto& ix : indexes)
+            if (!known || start_gone || !ix.second.containsAll(before))
+                myvector_gtid_index_stale(
+                    ix.first,
+                    !failed
+                        ? "the binary logs since its last checkpoint are no longer on "
+                          "this server"
+                        : "the binary logs since its last checkpoint could not be "
+                          "located (the MyVector user needs REPLICATION CLIENT and "
+                          "REPLICATION SLAVE)",
+                    ix.second);
+        if (!known)
+            fprintf(stderr,
+                    "MyVector: the GTID set at the binlog start position could not be "
+                    "read; online indexes stored in InnoDB will not be checkpointed.\n");
+        std::lock_guard<std::mutex> l(gtid_mutex_);
+        applied_ = before;
+        open_gtid_ = MyVectorGtid();
+        in_trx_ = false;
+        item_gtid_ = nullptr;
+        gtid_known_ = known;
+        last_gtid_checkpoint_ = std::chrono::steady_clock::now();
+    }
+
+    /* Checkpoint the online indexes stored in InnoDB when the interval has
+     * passed (RFC-005 4.4, D3). Only between two transactions and with the
+     * queue empty: then each graph is exactly its base set plus applied_. The
+     * listener reads no events meanwhile, so updates wait, none is lost. */
+    void maybe_checkpoint_gtid_indexes() {
+        if (!gtid_known_ || in_trx_)
+            return;
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_gtid_checkpoint_ <
+            std::chrono::seconds(g_checkpoint_interval_sec.load()))
+            return;
+        std::map<std::string, std::vector<VectorIndexColumnInfo>> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(binlog_stream_mutex_);
+            snapshot = g_OnlineVectorIndexes;
+        }
+        gqueue_.wait_until_empty();
+        MyVectorGtidSet applied;
+        {
+            std::lock_guard<std::mutex> l(gtid_mutex_);
+            applied = applied_;
+        }
+        /* Whether anything but the stored indexes changed since the last
+         * round (RFC-005 4.10): see GraphSource::unlogged. */
+        const bool own_only = !user_change_since_ckpt_;
+        user_change_since_ckpt_ = false;
+        for (auto const& [key, cols] : snapshot)
+            for (auto const& ci : cols)
+                myvector_checkpoint_index_gtids(key + "." + ci.vectorColumn, applied,
+                                                own_only);
+        last_gtid_checkpoint_ = std::chrono::steady_clock::now();
+    }
+    /* A transaction that changes something other than the myvector schema
+     * has been read since the last checkpoint round (listener thread only).
+     * True at first: what came before the listener started is not known. */
+    bool user_change_since_ckpt_ = true;
+
+    /* Online indexes that are to change backend (RFC-005 4.11) do it here:
+     * between two transactions and with the queue empty, each graph holds
+     * exactly the row changes before the listener's position. Asked a few
+     * times a second at most; the listener reads no events meanwhile. */
+    std::chrono::steady_clock::time_point last_migration_poll_;
+    void maybe_serve_migrations() {
+        if (in_trx_)
+            return;
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_migration_poll_ < std::chrono::milliseconds(200))
+            return;
+        last_migration_poll_ = now;
+        if (!myvector_migrations_wanted())
+            return;
+        gqueue_.wait_until_empty();
+        MyVectorListenerPoint at;
+        {
+            std::lock_guard<std::mutex> l(gtid_mutex_);
+            at.applied = applied_;
+            at.gtids_known = gtid_known_ && !applied_incomplete_;
+        }
+        {
+            std::lock_guard<std::mutex> lock(binlog_stream_mutex_);
+            at.file = currentBinlogFile;
+            at.pos = currentBinlogPos;
+        }
+        if (at.file.empty() || at.pos == 0)
+            return;
+        myvector_serve_migrations(at);
+    }
 
     // MySQL error codes (mysqld_error.h) for a failed login.
     static constexpr unsigned int kErAccessDenied = 1045;
@@ -2103,6 +2935,26 @@ private:
 
         BinlogState state;
         bool has_state = load_binlog_state(&state);
+        if (has_state && state.server_uuid != server_uuid_ && adopt_foreign_state_.load()) {
+            /* MYVECTOR_INDEX_TAKEOVER on a copy of another server. Removed,
+             * not kept until the next save: a restart before that would find
+             * it again and leave the listener off. */
+            if (std::remove(binlog_state_path().c_str()) != 0) {
+                fprintf(stderr,
+                        "MyVector: the saved binlog state of another server (%s) could "
+                        "not be removed; online index updates (online=Y) are off.\n",
+                        binlog_state_path().c_str());
+                mysql_close(mysql_ptr);
+                return Preflight::kFatal;
+            }
+            fprintf(stderr,
+                    "MyVector: this server was copied from another one (server_uuid %s): "
+                    "its saved binlog position is dropped. Online indexes stored in "
+                    "files (storage=file) must be built again on this server.\n",
+                    state.server_uuid.c_str());
+            adopted_foreign_state_.store(true);
+            has_state = false;
+        }
         if (has_state && state.server_uuid != server_uuid_) {
             fprintf(stderr,
                     "MyVector: saved binlog state belongs to another server "
@@ -2112,9 +2964,11 @@ private:
             return Preflight::kFatal;
         }
 
+        start_gtids_valid_ = false;
         if (has_state) {
             start_binlog_file_ = state.binlog_file;
             start_binlog_pos_ = state.binlog_pos;
+            start_gtids_valid_ = state.has_gtids && start_gtids_.parse(state.gtids);
         } else {
             start_binlog_file_ = myvector_find_earliest_binlog_file();
             if (start_binlog_file_.empty()) {
@@ -2132,6 +2986,10 @@ private:
                     if (r && r[0] && r[1]) {
                         start_binlog_file_ = r[0];
                         start_binlog_pos_ = (size_t)strtoull(r[1], nullptr, 10);
+                        // File, Position, ..., Executed_Gtid_Set: one statement,
+                        // so the set is exactly what precedes the position.
+                        start_gtids_valid_ = mysql_num_fields(ms) >= 5 &&
+                                             start_gtids_.parse(r[4] ? r[4] : "");
                     }
                     mysql_free_result(ms);
                 };
@@ -2191,10 +3049,34 @@ private:
         state.server_uuid = server_uuid_;
         state.binlog_file = binlog_file;
         state.binlog_pos = binlog_pos;
+        {
+            /* Between two transactions applied_ is exactly what precedes the
+             * position; inside one it is not, and the next start re-reads the
+             * file from its beginning instead. */
+            std::lock_guard<std::mutex> l(gtid_mutex_);
+            if (gtid_known_ && !in_trx_ && !applied_incomplete_) {
+                state.has_gtids = true;
+                state.gtids = applied_.toString();
+            }
+        }
         (void)persist_binlog_state(state);
     }
 
     void binlog_loop_fn(int num_q_threads) {
+        {
+            std::lock_guard<std::mutex> l(gtid_mutex_);
+            listener_thread_id_ = std::this_thread::get_id();
+            gtid_known_ = false;
+            applied_incomplete_ = false;
+            gtid_decode_warned_ = false;
+        }
+        struct PhaseReset {  // however the thread ends, loads stop asking it
+            MyVectorBinlogServiceImpl* self;
+            ~PhaseReset() {
+                self->set_gtid_phase(GtidListenerState::kNotRunning);
+                self->listener_exited_.store(true);
+            }
+        } phase_reset{this};
         if (!wait_for_preflight()) {
             secure_zero_string(g_conn_config.password);
             return;
@@ -2222,13 +3104,21 @@ private:
                                       item->vec_,
                                       item->binlogFile_,
                                       item->binlogPos_,
-                                      item->delete_);
+                                      item->delete_,
+                                      item->gtid_.get());
                     delete item;
                     queue.mark_processed();
                 }
             });
         }
 
+        /* Kept across reconnections: a connection that drops between a table
+         * map and its row events resumes at the row events, and without the
+         * map they could not be read, while the transaction's GTID would still
+         * be recorded as applied. */
+        TableMapEvent tev;
+        std::map<uint64_t, TableMapEvent> table_maps;  // by table id, see below
+        uint64_t tev_id = ~0ULL;                       // the id tev is the map of
         bool password_cleared = false;
         bool reconnecting = false;
         int connect_attempts = 0;
@@ -2254,6 +3144,11 @@ private:
             binlog_mysql_conn_ = &mysql;
             unsigned int read_timeout_sec = 1;
             mysql_options(&mysql, MYSQL_OPT_READ_TIMEOUT, &read_timeout_sec);
+            /* In replicated mode the binlog holds the stored indexes' chunk
+             * rows (RFC-005 4.10), one event each: up to the chunk size
+             * settings allow, far above the client's default packet limit. */
+            unsigned long max_packet = 1UL << 30;
+            mysql_options(&mysql, MYSQL_OPT_MAX_ALLOWED_PACKET, &max_packet);
 
             std::string conn_host = g_conn_config.host;
             std::string conn_user = g_conn_config.user_id;
@@ -2328,6 +3223,8 @@ private:
             // Only open indexes on first connection; lazy discovery handles
             // tables seen for the first time on subsequent reconnects.
             if (!reconnecting) {
+                /* Loads on other threads wait until the start is chosen. */
+                set_gtid_phase(GtidListenerState::kStarting);
                 OpenAllOnlineVectorIndexes(&mysql);
                 // The saved stream position (binlog_state.json) can be past what an
                 // index has on disk: indexes are saved at build and at binlog
@@ -2346,7 +3243,9 @@ private:
                             ckpt_file.c_str(), ckpt_pos);
                     start_binlog_file_ = ckpt_file;
                     start_binlog_pos_ = ckpt_pos;
+                    start_gtids_valid_ = false;  // they were for the other position
                 }
+                choose_gtid_start(&mysql);
             }
 
             std::string startbinlog = start_binlog_file_.empty()
@@ -2373,10 +3272,12 @@ private:
                 currentBinlogFile = startbinlog;
                 currentBinlogPos = rpl.start_position;
             }
+            if (!reconnecting)
+                set_gtid_phase(gtid_known_ ? GtidListenerState::kStreaming
+                                           : GtidListenerState::kUnknown);
 
             reconnecting = false;
 
-            TableMapEvent tev;
             /* Whether the events now being sent carry a 4-byte CRC32 trailer.
              * @source_binlog_checksum='NONE' only covers events the dump thread
              * makes itself, like the first (fake) rotate of a connection. Rotate
@@ -2386,6 +3287,8 @@ private:
              * garbage bytes, and the listener could not resume from it. */
             bool eventsHaveChecksum = false;
             while (!shutdown_binlog_thread_.load()) {
+                maybe_checkpoint_gtid_indexes();
+                maybe_serve_migrations();
                 int fetch_rc = mysql_binlog_fetch(&mysql, &rpl);
                 if (fetch_rc != 0) {
                     if (shutdown_binlog_thread_.load()) {
@@ -2436,6 +3339,54 @@ private:
                 eventsHaveChecksum =
                     (event_len > 5 && event_buf[event_len - 5] == 1);
             }
+            {
+                /* Transaction boundaries (RFC-005 Phase 1b). A transaction
+                 * starts at its GTID event (33; 42 with a tag; 34 without a
+                 * GTID). It has been read to the end at its XID (16) or
+                 * XA_PREPARE (38), at a heartbeat (27, 41: the server has nothing more to
+                 * send, and it writes a transaction to the binlog whole), at a
+                 * rotate read from the file (its timestamp is not 0; the one
+                 * the server makes up at each connection has 0 and can arrive
+                 * mid-transaction), and when the next GTID event arrives.
+                 * A statement logged as one query event (DDL) is complete with
+                 * that event: it is the first event after the GTID and neither
+                 * BEGIN nor XA START. (CREATE TABLE ... SELECT has row events
+                 * after such a query; they still carry its GTID, and no index
+                 * can exist yet on the table being created.) */
+                const int t = static_cast<int>(type);
+                if (t == 33 || t == 34 || t == 42) {
+                    begin_transaction(t, event_buf, event_len);
+                    first_after_gtid_ = true;
+                } else if (t == 40) {
+                    /* A compressed transaction (binlog_transaction_compression):
+                     * its row events are inside this one event, which the
+                     * listener can't read. Never record it as applied: an
+                     * index that needs it must not resume past it. */
+                    skip_transaction();
+                } else if (t == 16 || t == 38 || t == 27 || t == 41) {
+                    end_transaction();
+                } else if (type == kRotateEvent && event_len >= 4) {
+                    uint32_t when = 0;
+                    memcpy(&when, event_buf, 4);
+                    if (when != 0)
+                        end_transaction();
+                } else if (t == 2 && first_after_gtid_) {
+                    std::string qdb, qtext;
+                    if (parse_query_event(event_buf, event_len,
+                                          eventsHaveChecksum &&
+                                              hasCrc32Trailer(event_buf, event_len),
+                                          qdb, qtext) &&
+                        strcasecmp(qtext.c_str(), "BEGIN") != 0 &&
+                        strncasecmp(qtext.c_str(), "XA START", 8) != 0) {
+                        /* The DROP handling below needs the GTID: it reads
+                         * item_gtid_, which stays until the next GTID event. */
+                        end_transaction();
+                    }
+                }
+                if (t != 4 && t != 15 && t != 27 && t != 35 && t != 41 && t != 33 &&
+                    t != 34 && t != 42)
+                    first_after_gtid_ = false;
+            }
             if (type == kRotateEvent) {
                 if (currentBinlogFile.length()) {
                     FlushOnlineVectorIndexes();
@@ -2468,13 +3419,113 @@ private:
                 if (next_pos_hdr != 0)
                     currentBinlogPos = static_cast<size_t>(next_pos_hdr);
             }
+            // DROP TABLE / DROP DATABASE: forget the dropped tables' online
+            // registrations and drop their indexes, so a table recreated under the
+            // same name is discovered afresh instead of feeding the old graph
+            // (#283, #285). Done outside binlog_stream_mutex_: closing an index
+            // waits for the worker threads that are using it.
+            if (static_cast<int>(type) == 2) {  // QUERY_EVENT
+                std::string qdb, qtext;
+                std::vector<std::pair<std::string, std::string>> drops;
+                const bool parsed = parse_query_event(event_buf, event_len,
+                                                      eventsHaveChecksum &&
+                                                          hasCrc32Trailer(event_buf, event_len),
+                                                      qdb, qtext);
+                /* A statement, as opposed to the BEGIN or COMMIT around row
+                 * events: DDL, or a change logged in statement format. */
+                if (!parsed || (strcasecmp(qtext.c_str(), "BEGIN") != 0 &&
+                                strcasecmp(qtext.c_str(), "COMMIT") != 0))
+                    user_change_since_ckpt_ = true;
+                if (parsed && parse_drop_statement(qdb, qtext, drops)) {
+                    std::string file;
+                    size_t pos = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(binlog_stream_mutex_);
+                        file = currentBinlogFile;
+                        pos = currentBinlogPos;
+                    }
+                    for (const auto& d : drops)
+                        myvector_evict_dropped(d.first, d.second, file, pos,
+                                               item_gtid_.get());
+                    // Stale registrations: those whose online index is not open.
+                    // Openness is read without binlog_stream_mutex_ held (the
+                    // build path takes an index lock and then that mutex, so
+                    // don't take them the other way round), so remember each
+                    // candidate's generation: a column (re-)registered after this
+                    // snapshot -- e.g. by a BUILD that finished meanwhile -- has
+                    // a newer generation and is kept (#286 review).
+                    std::set<std::pair<std::string, uint64_t>> stale;
+                    {
+                        std::vector<std::pair<std::string, uint64_t>> candidates;
+                        {
+                            std::lock_guard<std::mutex> lk(binlog_stream_mutex_);
+                            for (const auto& reg : g_OnlineVectorIndexes)
+                                for (const auto& c : reg.second)
+                                    candidates.emplace_back(
+                                        reg.first + "." + c.vectorColumn,
+                                        c.generation);
+                        }
+                        for (const auto& cand : candidates)
+                            if (!myvector_online_index_is_open(cand.first))
+                                stale.insert(cand);
+                    }
+                    std::lock_guard<std::mutex> lk(binlog_stream_mutex_);
+                    for (const auto& d : drops) {
+                        const std::string prefix =
+                            d.second.empty() ? d.first + "." : d.first + "." + d.second;
+                        auto matches = [&](const std::string& key) {
+                            return d.second.empty()
+                                       ? key.compare(0, prefix.size(), prefix) == 0
+                                       : key == prefix;
+                        };
+                        for (auto it = g_NonOnlineTables.begin();
+                             it != g_NonOnlineTables.end();)
+                            it = matches(*it) ? g_NonOnlineTables.erase(it) : std::next(it);
+                        // Per column, drop exactly the registrations found stale
+                        // above (same name and generation). A column whose online
+                        // index is still open was rebuilt after this DROP, on the
+                        // recreated table, and its build re-registered it with the
+                        // new table's positions: it stays.
+                        for (auto it = g_OnlineVectorIndexes.begin();
+                             it != g_OnlineVectorIndexes.end();) {
+                            if (!matches(it->first)) {
+                                ++it;
+                                continue;
+                            }
+                            auto& cols = it->second;
+                            const std::string table = it->first;
+                            cols.erase(std::remove_if(
+                                           cols.begin(), cols.end(),
+                                           [&](const VectorIndexColumnInfo& c) {
+                                               return stale.count(
+                                                   {table + "." + c.vectorColumn,
+                                                    c.generation}) > 0;
+                                           }),
+                                       cols.end());
+                            it = cols.empty() ? g_OnlineVectorIndexes.erase(it)
+                                              : std::next(it);
+                        }
+                    }
+                }
+                continue;
+            }
             // Lazy discovery: when a TABLE_MAP_EVENT names a table we haven't seen,
             // query INFORMATION_SCHEMA outside the mutex (avoids recursive lock with
             // BuildMyVectorIndexSQL which also acquires binlog_stream_mutex_) and
             // register any online MYVECTOR columns found.
             if (type == kTableMapEvent) {
                 std::string peekDb, peekTbl;
-                if (peek_table_name(event_buf, event_len, peekDb, peekTbl)) {
+                /* The myvector schema holds the stored indexes themselves: in
+                 * replicated mode their rows pass here, on the writer and on
+                 * every server that logs what it replicates (RFC-005 4.10).
+                 * Never a table with a vector column to follow. */
+                const bool peeked = peek_table_name(event_buf, event_len, peekDb, peekTbl);
+                const bool stored = peeked && peekDb == "myvector" &&
+                                    (peekTbl == "index_meta" || peekTbl == "index_vectors" ||
+                                     peekTbl == "index_links" || peekTbl == "index_upper");
+                if (!stored)
+                    user_change_since_ckpt_ = true;
+                if (peeked && !stored) {
                     std::string peekKey = peekDb + "." + peekTbl;
                     bool known = false;
                     {
@@ -2488,14 +3539,16 @@ private:
                         } else {
                             std::lock_guard<std::mutex> lk(binlog_stream_mutex_);
                             auto& cols = g_OnlineVectorIndexes[peekKey];
-                            for (const auto& vc : newCols) {
+                            for (auto vc : newCols) {
                                 auto it = std::find_if(
                                     cols.begin(), cols.end(),
                                     [&](const VectorIndexColumnInfo& c) {
                                         return c.vectorColumn == vc.vectorColumn;
                                     });
-                                if (it == cols.end())
+                                if (it == cols.end()) {
+                                    vc.generation = ++g_registrationGen;
                                     cols.push_back(vc);
+                                }
                             }
                         }
                     }
@@ -2505,10 +3558,28 @@ private:
                 std::lock_guard<std::mutex> lock(binlog_stream_mutex_);
                 if (type == kTableMapEvent) {
                     parseTableMapEvent(event_buf, event_len, tev);
+                    /* A statement that changes several tables logs all their
+                     * maps before the first row event, so the last map read is
+                     * not always the one a row event belongs to: keep them by
+                     * table id. */
+                    if (event_len >= EVENT_HEADER_LENGTH + 6) {
+                        if (table_maps.size() >= 256)
+                            table_maps.clear();
+                        tev_id = read_table_id_6(&event_buf[EVENT_HEADER_LENGTH]);
+                        table_maps[tev_id] = tev;
+                    }
                 } else if (type == kWriteRowsEvent || type == kUpdateRowsEvent ||
                            type == kDeleteRowsEvent) {
                     if (g_OnlineVectorIndexes.empty())
                         continue;
+                    if (event_len >= EVENT_HEADER_LENGTH + 6) {
+                        uint64_t id = read_table_id_6(&event_buf[EVENT_HEADER_LENGTH]);
+                        auto mit = table_maps.find(id);
+                        if (id != tev_id && mit != table_maps.end()) {
+                            tev = mit->second;
+                            tev_id = id;
+                        }
+                    }
                     const RowsEventKind kind =
                         type == kWriteRowsEvent    ? RowsEventKind::kWrite
                         : type == kUpdateRowsEvent ? RowsEventKind::kUpdate
@@ -2534,6 +3605,7 @@ private:
                                        eventsHaveChecksum,
                                        updates);
                         for (auto item : updates) {
+                            item->gtid_ = item_gtid_;
                             gqueue_.enqueue(item);
                         }
                     }
@@ -2560,9 +3632,19 @@ private:
     }
 };
 
-MyVectorBinlogService& get_binlog_service() {
+static MyVectorBinlogServiceImpl& binlog_service_impl() {
   static MyVectorBinlogServiceImpl impl;
   return impl;
+}
+
+MyVectorBinlogService& get_binlog_service() { return binlog_service_impl(); }
+
+static GtidListenerState listener_gtid_state(MyVectorGtidSet* seen) {
+  return binlog_service_impl().gtid_state(seen);
+}
+
+static void listener_conn_ids(std::vector<unsigned long>* ids) {
+  binlog_service_impl().conn_ids(ids);
 }
 
 SERVICE_REGISTRATION(myvector_binlog_service, &get_binlog_service());

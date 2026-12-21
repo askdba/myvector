@@ -64,6 +64,86 @@ FROM INFORMATION_SCHEMA.COLUMNS
 WHERE COLUMN_COMMENT LIKE 'MYVECTOR%'
 ORDER BY db,tbl,col;
 
+-- InnoDB storage for indexes declared with storage=innodb (RFC-005,
+-- docs/RFC-005-INNODB-INDEX-STORAGE.md section 4.2). Each server keeps its own
+-- rows (standalone mode), so these statements and every write the component
+-- makes to them stay out of the binlog. IF NOT EXISTS: re-running this script
+-- keeps existing indexes. The uninstall script leaves the schema in place.
+SET @myvector_old_sql_log_bin = @@SESSION.sql_log_bin;
+SET SESSION sql_log_bin = 0;
+
+CREATE DATABASE IF NOT EXISTS myvector;
+
+CREATE TABLE IF NOT EXISTS myvector.index_meta (
+  index_id        BIGINT UNSIGNED   NOT NULL AUTO_INCREMENT,
+  index_name      VARBINARY(776)    NOT NULL COMMENT 'db.table.column, exact bytes',
+  name_sha256     BINARY(32)        NOT NULL COMMENT 'SHA2(index_name, 256)',
+  state           ENUM('active','dropped','migrating_from_file','migrating_to_file')
+                                    NOT NULL,
+  format_version  SMALLINT UNSIGNED NOT NULL,
+  generation      BIGINT UNSIGNED   NOT NULL COMMENT 'never reset',
+  ckpt_seq        BIGINT UNSIGNED   NOT NULL,
+  ckpt_chunks     INT UNSIGNED      NOT NULL,
+  header          VARBINARY(256)    NOT NULL,
+  header_crc32    INT UNSIGNED      NOT NULL,
+  metric          VARCHAR(16)       NOT NULL,
+  dim             INT UNSIGNED      NOT NULL,
+  vec_chunk_nodes INT UNSIGNED      NOT NULL,
+  lnk_chunk_nodes INT UNSIGNED      NOT NULL,
+  ckpt_gtids      MEDIUMTEXT        NOT NULL,
+  writer_uuid     CHAR(36)          NOT NULL,
+  ckpt_time       DATETIME(6)       NOT NULL,
+  node_count      BIGINT UNSIGNED   NOT NULL,
+  update_ts       BIGINT UNSIGNED   NOT NULL COMMENT 'refresh watermark (track=)',
+  PRIMARY KEY (index_id),
+  UNIQUE KEY (name_sha256)
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC;
+
+CREATE TABLE IF NOT EXISTS myvector.index_vectors (
+  index_id    BIGINT UNSIGNED NOT NULL,
+  generation  BIGINT UNSIGNED NOT NULL,
+  chunk_id    INT UNSIGNED    NOT NULL,
+  version     BIGINT UNSIGNED NOT NULL,
+  data        LONGBLOB        NOT NULL COMMENT '(vector | label) per node',
+  crc32       INT UNSIGNED    NOT NULL,
+  PRIMARY KEY (index_id, generation, chunk_id, version)
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC;
+
+CREATE TABLE IF NOT EXISTS myvector.index_links (
+  index_id    BIGINT UNSIGNED NOT NULL,
+  generation  BIGINT UNSIGNED NOT NULL,
+  chunk_id    INT UNSIGNED    NOT NULL,
+  version     BIGINT UNSIGNED NOT NULL,
+  level0      LONGBLOB        NOT NULL COMMENT 'level-0 links per node',
+  crc32       INT UNSIGNED    NOT NULL,
+  PRIMARY KEY (index_id, generation, chunk_id, version)
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC;
+
+CREATE TABLE IF NOT EXISTS myvector.index_upper (
+  index_id    BIGINT UNSIGNED NOT NULL,
+  generation  BIGINT UNSIGNED NOT NULL,
+  node_id     INT UNSIGNED    NOT NULL,
+  version     BIGINT UNSIGNED NOT NULL,
+  links       LONGBLOB        NOT NULL COMMENT 'links of levels 1..L',
+  crc32       INT UNSIGNED    NOT NULL,
+  PRIMARY KEY (index_id, generation, node_id, version)
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC;
+
+-- The component reads and writes these tables in its own sessions as this
+-- locked account: nobody can log in as it, and the myvector.cnf credentials
+-- gain nothing. SESSION_VARIABLES_ADMIN lets it set sql_log_bin = 0 (and, with
+-- myvector_index_replication = ON, binlog_row_image for its own sessions).
+-- SELECT on performance_schema is for replicated mode (RFC-005 4.10): whether
+-- this server is a replica, and whether its applier keeps the commit order
+-- and filters nothing of the myvector schema.
+DROP USER IF EXISTS 'mysql.myvector'@'localhost';
+CREATE USER 'mysql.myvector'@'localhost' ACCOUNT LOCK;
+GRANT SELECT, INSERT, UPDATE, DELETE ON myvector.* TO 'mysql.myvector'@'localhost';
+GRANT SELECT ON performance_schema.* TO 'mysql.myvector'@'localhost';
+GRANT SESSION_VARIABLES_ADMIN ON *.* TO 'mysql.myvector'@'localhost';
+
+SET SESSION sql_log_bin = @myvector_old_sql_log_bin;
+
 -- sqlfluff: disable=PRS
 INSTALL COMPONENT 'file://myvector';
 -- sqlfluff: enable=PRS
@@ -99,9 +179,13 @@ DROP PROCEDURE IF EXISTS MYVECTOR_INDEX_STATUS;
 
 DROP PROCEDURE IF EXISTS MYVECTOR_INDEX_INTERNAL;
 
+DROP PROCEDURE IF EXISTS MYVECTOR_INDEX_MIGRATE;
+
 DROP PROCEDURE IF EXISTS MYVECTOR_ANN_FILTERED;
 
 DROP PROCEDURE IF EXISTS MYVECTOR_BINLOG_STOP;
+
+DROP PROCEDURE IF EXISTS MYVECTOR_INDEX_TAKEOVER;
 
 DROP PROCEDURE IF EXISTS MYVECTOR_UNINSTALL_CHECK;
 
@@ -213,6 +297,180 @@ BEGIN
         -- below output goes to the terminal as a single status from this procedure
         SELECT status As Status;
 
+        -- RFC-005 4.8: an index stored in InnoDB without replicated mode while
+        -- replicas are connected. A warning on the CALL (SHOW WARNINGS), last,
+        -- so that no later statement clears it; Status stays as it is.
+        IF action = 'build' AND LEFT(status, 7) = 'SUCCESS' THEN
+          SET extra = IFNULL(MYVECTOR_SEARCH_OPEN_UDF(myvectorcolumn, colinfo, '', 'replica_warning', ''), '');
+          IF extra <> '' THEN
+            SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = extra, MYSQL_ERRNO = 1642;
+          END IF;
+        END IF;
+
+END
+//
+
+-- MYVECTOR_INDEX_MIGRATE - move an HNSW index between files ('file') and
+-- InnoDB tables ('innodb') without rebuilding it (RFC-005 section 4.11).
+--
+-- Three steps, each skipped if it is already done, so calling the procedure
+-- again after an error or a crash continues where it stopped:
+--   1. the component saves the index to the target storage and uses it;
+--   2. ALTER TABLE changes storage= in the column comment;
+--   3. the component removes the copy on the old storage.
+--
+-- With myvector_index_replication = ON only 'innodb' is available, and only
+-- on the server that writes the index rows (the primary): the rows and the
+-- ALTER TABLE replicate, and each replica switches from its own files to the
+-- primary's index when the move is complete.
+--
+-- SQL SECURITY INVOKER: the ALTER TABLE runs with the caller's privileges and
+-- metadata locks. It restates the column from INFORMATION_SCHEMA (type,
+-- nullability, visibility). A column with more than that (a default, a
+-- generation expression, a character set) is refused before anything is
+-- changed: change storage= in its comment with your own ALTER TABLE, then call
+-- this procedure again, which then does steps 1 and 3.
+CREATE PROCEDURE MYVECTOR_INDEX_MIGRATE(
+	IN myvectorcolumn VARCHAR(256),
+	IN target         VARCHAR(16))
+SQL SECURITY INVOKER
+BEGIN
+	DECLARE pos INT;
+	DECLARE status   VARCHAR(1024);
+	DECLARE temp     VARCHAR(256);
+	DECLARE dbname   VARCHAR(64);
+	DECLARE tname    VARCHAR(64);
+	DECLARE cname    VARCHAR(64);
+	DECLARE colinfo  VARCHAR(1024);
+	DECLARE ctype    TEXT;
+	DECLARE cnull    VARCHAR(3);
+	DECLARE cdefault TEXT;
+	DECLARE cextra   VARCHAR(256);
+	DECLARE cgen     TEXT;
+	DECLARE ccharset VARCHAR(64);
+	DECLARE cur      VARCHAR(64);
+	DECLARE newinfo  VARCHAR(1100);
+	DECLARE lit      VARCHAR(2300);
+	DECLARE prefix   VARCHAR(1024);
+	DECLARE opts     VARCHAR(1024);
+	DECLARE colinfo2 VARCHAR(1024);
+	DECLARE ctype2   TEXT;
+	DECLARE cnull2   VARCHAR(3);
+	DECLARE cdefault2 TEXT;
+	DECLARE cextra2  VARCHAR(256);
+	DECLARE cgen2    TEXT;
+	DECLARE ccharset2 VARCHAR(64);
+	DECLARE keyre    VARCHAR(128)
+	    DEFAULT '(^|[,|[:space:]])storage[[:space:]]*=[[:space:]]*[[:alnum:]_]+';
+	DECLARE CONTINUE HANDLER FOR NOT FOUND SET colinfo = NULL;
+
+	SET pos    = LOCATE('.', myvectorcolumn);
+	SET dbname = SUBSTR(myvectorcolumn, 1, pos-1);
+	SET temp   = SUBSTR(myvectorcolumn, pos+1);
+	SET pos    = LOCATE('.', temp);
+	SET tname  = SUBSTR(temp, 1, pos-1);
+	SET cname  = SUBSTR(temp, pos+1);
+	SET target = LOWER(TRIM(target));
+
+	IF target IS NULL OR target NOT IN ('innodb', 'file') THEN
+	  SIGNAL SQLSTATE '50004' SET MESSAGE_TEXT = 'The target storage must be ''innodb'' or ''file''.';
+	END IF;
+
+	SELECT column_comment, column_type, is_nullable, column_default, extra,
+	       generation_expression, character_set_name
+	INTO colinfo, ctype, cnull, cdefault, cextra, cgen, ccharset
+	FROM INFORMATION_SCHEMA.COLUMNS
+	WHERE table_schema = dbname AND table_name = tname AND column_name = cname;
+
+	IF colinfo IS NULL THEN
+	  SIGNAL SQLSTATE '50001' SET MESSAGE_TEXT = 'Vector column not found. Please use the fully qualified name: <database>.<table>.<column>.';
+	END IF;
+	IF NOT REGEXP_LIKE(colinfo, '^[[:space:]]*MYVECTOR COLUMN', 'i') THEN
+	  SIGNAL SQLSTATE '50002' SET MESSAGE_TEXT = 'The specified column is not a MYVECTOR column.';
+	END IF;
+
+	-- As the component reads a comment: with a '|' the options are what
+	-- follows the first one, and the text before it is free.
+	SET pos    = LOCATE('|', colinfo);
+	SET prefix = LEFT(colinfo, pos);
+	SET opts   = SUBSTR(colinfo, pos + 1);
+	SET cur = REGEXP_SUBSTR(opts, keyre, 1, 1, 'c');
+	SET cur = IF(cur IS NULL, 'file', LOWER(TRIM(SUBSTRING_INDEX(cur, '=', -1))));
+
+	IF cur <> target AND
+	   (cdefault IS NOT NULL OR IFNULL(cgen, '') <> '' OR ccharset IS NOT NULL OR
+	    UPPER(IFNULL(cextra, '')) NOT IN ('', 'INVISIBLE')) THEN
+	  SIGNAL SQLSTATE '50005' SET MESSAGE_TEXT = 'MYVECTOR_INDEX_MIGRATE cannot restate this column; change storage= in its comment with ALTER TABLE, then call it again.';
+	END IF;
+
+	-- The new comment is made, and found to fit, before anything is moved.
+	IF cur <> target THEN
+	  IF REGEXP_LIKE(opts, keyre, 'c') THEN
+	    SET newinfo = CONCAT(prefix,
+	      REGEXP_REPLACE(opts, keyre, CONCAT('$1storage=', target), 1, 1, 'c'));
+	  ELSE
+	    SET newinfo = CONCAT(prefix, RTRIM(opts), ',storage=', target);
+	  END IF;
+	  IF CHAR_LENGTH(newinfo) > 1024 THEN
+	    SIGNAL SQLSTATE '50006' SET MESSAGE_TEXT = 'The column comment would be longer than 1024 characters with storage= added.';
+	  END IF;
+	END IF;
+
+	SET status = MYVECTOR_SEARCH_OPEN_UDF(myvectorcolumn, colinfo, '', 'migrate', target);
+
+	IF status = 'SUCCESS' AND cur <> target THEN
+	  -- Step 1 can take a while: restate the column only as it was read.
+	  SELECT column_comment, column_type, is_nullable, column_default, extra,
+	         generation_expression, character_set_name
+	  INTO colinfo2, ctype2, cnull2, cdefault2, cextra2, cgen2, ccharset2
+	  FROM INFORMATION_SCHEMA.COLUMNS
+	  WHERE table_schema = dbname AND table_name = tname AND column_name = cname;
+	  IF colinfo IS NULL OR NOT (colinfo2 <=> colinfo AND ctype2 <=> ctype AND
+	      cnull2 <=> cnull AND cdefault2 <=> cdefault AND cextra2 <=> cextra AND
+	      cgen2 <=> cgen AND ccharset2 <=> ccharset) THEN
+	    SIGNAL SQLSTATE '50007' SET MESSAGE_TEXT = 'The column definition changed while the index was being moved; call MYVECTOR_INDEX_MIGRATE again.';
+	  END IF;
+	  -- A string literal for the statement text, in the SQL mode this
+	  -- procedure runs (and parses the statement) in.
+	  SET lit = REPLACE(newinfo, '''', '''''');
+	  IF FIND_IN_SET('NO_BACKSLASH_ESCAPES', @@sql_mode) = 0 THEN
+	    SET lit = REPLACE(lit, CHAR(92 USING utf8mb4),
+	                      CONCAT(CHAR(92 USING utf8mb4), CHAR(92 USING utf8mb4)));
+	  END IF;
+	  SET @myvector_migrate_sql = CONCAT(
+	    'ALTER TABLE `', REPLACE(dbname, '`', '``'), '`.`', REPLACE(tname, '`', '``'),
+	    '` MODIFY COLUMN `', REPLACE(cname, '`', '``'), '` ', ctype,
+	    IF(cnull = 'NO', ' NOT NULL', ' NULL'),
+	    IF(UPPER(IFNULL(cextra, '')) = 'INVISIBLE', ' INVISIBLE', ''),
+	    ' COMMENT ''', lit, '''');
+	  PREPARE myvector_migrate_stmt FROM @myvector_migrate_sql;
+	  BEGIN
+	    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+	    BEGIN
+	      DEALLOCATE PREPARE myvector_migrate_stmt;
+	      SET @myvector_migrate_sql = NULL;
+	      RESIGNAL;
+	    END;
+	    EXECUTE myvector_migrate_stmt;
+	  END;
+	  DEALLOCATE PREPARE myvector_migrate_stmt;
+	  SET @myvector_migrate_sql = NULL;
+	  SET colinfo = newinfo;
+	END IF;
+
+	IF status = 'SUCCESS' THEN
+	  SET status = MYVECTOR_SEARCH_OPEN_UDF(myvectorcolumn, colinfo, '', 'migrate_finish', target);
+	END IF;
+
+	SELECT status AS Status;
+
+	-- RFC-005 4.8, as after a build (see MYVECTOR_INDEX_INTERNAL).
+	IF status = 'SUCCESS' AND target = 'innodb' THEN
+	  SET status = IFNULL(MYVECTOR_SEARCH_OPEN_UDF(myvectorcolumn, colinfo, '', 'replica_warning', ''), '');
+	  IF status <> '' THEN
+	    SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = status, MYSQL_ERRNO = 1642;
+	  END IF;
+	END IF;
 END
 //
 
@@ -408,6 +666,35 @@ BEGIN
 		SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = msg;
 	END IF;
 	SELECT 'SUCCESS: binlog listener stopped' AS Status;
+END
+//
+
+
+-- MYVECTOR_INDEX_TAKEOVER() - replicated mode (myvector_index_replication = ON):
+-- make this server the writer of every storage=innodb index. Run it on the new
+-- primary after a failover (after STOP REPLICA; RESET REPLICA ALL; and with
+-- read_only off), or on a server restored or cloned from the primary. STOP THE OLD
+-- PRIMARY OR MAKE IT READ-ONLY FIRST: two servers that both write the index rows
+-- cannot be told apart from inside the database. Lists every index: resumed from
+-- its last checkpoint, or in need of MYVECTOR_INDEX_BUILD. Needs
+-- REPLICATION_SLAVE_ADMIN.
+--
+-- SQL SECURITY INVOKER: the privilege check is of the caller, not of the
+-- account that installed MyVector.
+CREATE PROCEDURE MYVECTOR_INDEX_TAKEOVER()
+SQL SECURITY INVOKER
+BEGIN
+	DECLARE res LONGTEXT;
+	DECLARE msg VARCHAR(128);
+	SET res = CONVERT(myvector_index_takeover() USING utf8mb4);
+	IF res IS NULL OR NOT JSON_VALID(res) THEN
+		SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'MYVECTOR_INDEX_TAKEOVER: no result (see the server log)';
+	END IF;
+	IF JSON_LENGTH(res) = 1 AND JSON_UNQUOTE(JSON_EXTRACT(res, '$[0]')) LIKE 'ERROR: %' THEN
+		SET msg = LEFT(CONCAT('MYVECTOR_INDEX_TAKEOVER: ', SUBSTRING(JSON_UNQUOTE(JSON_EXTRACT(res, '$[0]')), 8)), 128);
+		SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = msg;
+	END IF;
+	SELECT t.line AS Status FROM JSON_TABLE(res, '$[*]' COLUMNS (line TEXT PATH '$')) AS t;
 END
 //
 

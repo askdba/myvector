@@ -26,6 +26,9 @@
 
 #define MYVECTOR_PLUGIN_VERSION "1.0.2-rc3"
 
+#include <condition_variable>
+#include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -34,6 +37,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include "myvector_gtid.h"
+#include "myvector_index_store.h"
 
 bool myvector_query_rewrite(const std::string& query,
                             std::string* rewritten_query);
@@ -94,6 +100,17 @@ inline bool parseKeyList(const char* s,
 
 /* using namespace std; - Removed for code quality */
 
+/* Where the binlog listener stands when it is between two transactions with
+ * nothing queued (RFC-005 4.11): every online index's graph then holds exactly
+ * the row changes before (file, pos). gtids_known: `applied` is every
+ * transaction before that position. */
+struct MyVectorListenerPoint {
+    MyVectorGtidSet applied;
+    bool gtids_known = false;
+    std::string file;
+    size_t pos = 0;
+};
+
 /* Interface for various types of vector indexes. Initial design is based
  * on 2 index types - 1) KNN in-memory using vector<> and priority_queue<>
  * 2) HNSW in-memory with persistence from hnswlib.
@@ -108,6 +125,15 @@ public:
 
     virtual int getDimension() { return 0; }
 
+    /* getOptions - the MYVECTOR column options (the COMMENT) the index was
+     * opened with. MYVECTOR_INDEX_BUILD compares them with the column's current
+     * options, so a table recreated with new options gets a new index (#283). */
+    virtual std::string getOptions() { return ""; }
+
+    /* getRejectedCount - rows the index refused since it was built or loaded,
+     * because an HNSW graph was full (its size= reached, #285). */
+    virtual unsigned long getRejectedCount() { return 0; }
+
     virtual bool supportsIncrUpdates() { return false; }
 
     virtual bool supportsPersist() { return false; }
@@ -118,13 +144,19 @@ public:
 
     virtual bool supportsIncrRefresh() { return false; }
 
+    /* isReady - true when the index can be searched. An HNSW index can be in
+     * the collection with no graph (opened but never built or loaded, or after
+     * a failed load); searching it must be refused (#265). */
     virtual bool isReady() { return false; }
 
     virtual bool isDirty() { return false; }
 
     virtual std::string getStatus() { return getName() + "<Status>"; }
 
-    virtual bool loadIndex(const std::string& path) = 0;
+    /* loadIndex - load the saved index from path, replacing any in memory.
+     * With requireSaved, a missing saved index fails the load (an explicit
+     * MYVECTOR_INDEX_LOAD); without it, the index starts empty (startup). */
+    virtual bool loadIndex(const std::string& path, bool requireSaved = false) = 0;
 
     virtual bool saveIndex(const std::string& path,
                            const std::string& option = "") = 0;
@@ -132,9 +164,68 @@ public:
     virtual bool saveIndexIncr(const std::string& path,
                                const std::string& option = "") = 0;
 
-    virtual bool dropIndex(const std::string& path) = 0;
+    /* replaced: the index is not dropped but opened again from other
+     * options and built; a stored copy that is kept for other servers stays
+     * (RFC-005 4.11). */
+    virtual bool dropIndex(const std::string& path, bool replaced = false) = 0;
+
+    /* hasSavedIndex - false if the index has nothing saved under path to load
+     * (an explicit MYVECTOR_INDEX_LOAD then reports an error). Indexes with no
+     * persistence of their own (KNN) have nothing to look for: true. */
+    virtual bool hasSavedIndex(const std::string& /* path */) { return true; }
+
+    /* storageProblem - why this index can't be built, saved or loaded with the
+     * storage its options ask for, or "" (RFC-005: storage=innodb needs the
+     * component, GTID mode, a writable server, and no online=Y until Phase 1b). */
+    virtual std::string storageProblem() { return ""; }
+
+    /* storageError - the last storage failure's description, or "". */
+    virtual std::string storageError() { return ""; }
+
+    /* ---- replicated mode (RFC-005 4.10) ----
+     * writeProblem: why this server may not build, refresh, save or drop the
+     * index (`action`) as far as its stored rows go, or "": another server
+     * writes them, or they were stored in the other mode.
+     * followStored: one poll of a follower. row is the index's index_meta row
+     * as it is now: load the index, apply the checkpoints published since the
+     * one in memory, or unload it. */
+    virtual std::string writeProblem(const char* /* action */) { return ""; }
+    /* Replicated mode: another server writes this index's rows. */
+    virtual bool isFollower() { return false; }
+    /* "generation G, checkpoint S" of the stored index in memory, or "". */
+    virtual std::string storedAt() { return ""; }
+    virtual void followStored(const IndexStore::Followed& /* row */,
+                              const std::string& /* path */,
+                              int /* wait_timeout_sec */) {}
+    /* A MYVECTOR_INDEX_BUILD is over: rebuildIndex() made its graph, and the
+     * build has added and saved its rows, or failed. Between the two no
+     * other copy of the index is loaded in the graph's place (replicated
+     * mode: the writer's, by the follower thread or a load). */
+    virtual void buildEnded() {}
+    /* A MYVECTOR_INDEX_REFRESH is about to add rows to the graph that is
+     * there: the same holds for it, until buildEnded(). False if the graph
+     * is another server's copy (this server follows the index): nothing is
+     * added to that. */
+    virtual bool refreshBegan() { return true; }
+    /* True if the row could be followed but the column comment, as this
+     * index last saw it, names files: the comment may have changed since
+     * (a move to InnoDB on the writer, RFC-005 4.11) and is to be read again. */
+    virtual bool followWantsComment(const IndexStore::Followed& /* row */) { return false; }
+    /* Replicated mode, innodb -> file (4.11): the row of an index this
+     * server writes is 'migrating_to_file' since since_epoch (0: it is not).
+     * For MYVECTOR_INDEX_STATUS; and true if the index in memory is still on
+     * InnoDB, which a load then moves to this server's files (a server that
+     * took the index over before it had exported). */
+    virtual bool noteStoredCopyKept(long long /* since_epoch */) { return false; }
 
     virtual bool initIndex() = 0;
+
+    /* rebuildIndex - drop the saved files and the graph and start an empty
+     * one, as a build does. Indexes that can do both in one step override it
+     * so a search never sees the gap between them. */
+    virtual bool rebuildIndex(const std::string& path) {
+        return dropIndex(path) && initIndex();
+    }
 
     virtual bool closeIndex() = 0;
 
@@ -172,6 +263,73 @@ public:
     /* getRowCount - get number of vectors present in the index */
     virtual unsigned long getRowCount() = 0;
 
+    /* ---- online indexes stored in InnoDB (RFC-005 Phase 1b) ----
+     * Such an index follows the binlog by GTID, not by file and position: it
+     * knows the set of transactions its graph includes (its base set). */
+
+    /* usesGtids - true for an online=Y index with storage=innodb. */
+    virtual bool usesGtids() { return false; }
+
+    /* setBaseGtids - the graph now includes exactly these transactions (text
+     * form of a GTID set); false if the text can't be parsed. */
+    virtual bool setBaseGtids(const std::string& /* text */) { return false; }
+
+    /* getBaseGtids - false if the index has no base set (not built or loaded). */
+    virtual bool getBaseGtids(MyVectorGtidSet* /* out */) { return false; }
+
+    /* onlineInsert / onlineDelete - apply a row change from the binlog. With a
+     * GTID, a usesGtids() index applies it only if that transaction is not in
+     * its base set; the decision is made under the same lock a load or build
+     * replaces the graph and its base set under. */
+    virtual bool onlineInsert(const MyVectorGtid* /* gtid */, VectorPtr vec, int dim,
+                              KeyTypeInteger id) {
+        return insertVector(vec, dim, id);
+    }
+    virtual bool onlineDelete(const MyVectorGtid* /* gtid */, KeyTypeInteger id) {
+        return deleteVector(id);
+    }
+
+    /* checkpointGtids - the binlog listener has applied every transaction in
+     * `applied` and nothing is in flight: write what changed and record base
+     * set + applied as the new base set. own_only: every transaction since
+     * the last call changed only the stored indexes themselves (replicated
+     * mode, RFC-005 4.10). */
+    virtual bool checkpointGtids(const MyVectorGtidSet& /* applied */,
+                                 bool /* own_only */ = false) {
+        return true;
+    }
+
+    /* finishCheckpoint - wait for a checkpoint that is still being written. */
+    virtual void finishCheckpoint() {}
+
+    /* ---- moving an index between files and InnoDB (RFC-005 4.11) ----
+     * noteComment: the column comment as it is now; its storage= option is the
+     * backend the index should be on.
+     * migrate: save the index to `target` ("innodb" or "file") and use that
+     * backend from now on; the other copy stays. "" or an error.
+     * migrateFinish: the comment names `target` now: remove the other copy.
+     * migrationWanted / serveMigration: an online index switches when the
+     * binlog listener calls serveMigration() at a MyVectorListenerPoint. */
+    virtual void noteComment(const std::string& /* options */) {}
+    virtual std::string migrate(const std::string& /* target */,
+                                const std::string& /* path */) {
+        return "storage= is for HNSW indexes; a KNN index is kept in memory only";
+    }
+    virtual std::string migrateFinish(const std::string& /* target */,
+                                      const std::string& /* path */) {
+        return "storage= is for HNSW indexes; a KNN index is kept in memory only";
+    }
+    virtual bool migrationWanted() { return false; }
+    virtual void serveMigration(const MyVectorListenerPoint& /* at */,
+                                const std::string& /* path */) {}
+
+    /* markStale - the stored index can't be brought up to date (binlogs gone):
+     * free the graph, so searches fail until the index is rebuilt. Only if
+     * the index's base set is still `observed`, the one that was judged: an
+     * index rebuilt or reloaded meanwhile is another graph and stays. */
+    virtual void markStale(const std::string& /* why */,
+                           const MyVectorGtidSet& /* observed */) {}
+
     virtual void getLastUpdateCoordinates(std::string& /* file */,
                                           size_t& /* pos */) {}
 
@@ -200,12 +358,49 @@ public:
 
     bool close(AbstractVectorIndex* hindex);
 
+    /* closeAndDrop - remove the index named `name` from the collection, wait
+     * until no thread uses it, then delete its files under `path` and free it.
+     * The caller must NOT hold the index's shared lock. Taking it out of the
+     * map first (under the collection mutex) makes one caller its only owner,
+     * and waiting for exclusive access without that mutex held lets other
+     * index operations proceed meanwhile. If `pred` is given, it is checked on
+     * the index first, atomically with taking it out, and the index is kept
+     * unless it returns true -- so a caller deciding on stale information can't
+     * drop an index another thread just rebuilt. Returns false if nothing was
+     * dropped. Until the old index's files are gone, open() of the same name
+     * waits, so a replacement can't save files the cleanup would delete. With
+     * skipIfBuilding, an index a MYVECTOR_INDEX_BUILD is working on is kept.
+     * replaced: see AbstractVectorIndex::dropIndex(). */
+    bool closeAndDrop(const std::string& name, const std::string& path,
+                      const std::function<bool(AbstractVectorIndex*)>& pred =
+                          nullptr,
+                      bool skipIfBuilding = false,
+                      std::string* dropError = nullptr,
+                      bool replaced = false);
+
+    /* beginBuild/endBuild - a MYVECTOR_INDEX_BUILD of `name` is in progress
+     * (counted, so concurrent builds nest). Call beginBuild before get(). */
+    void beginBuild(const std::string& name);
+    void endBuild(const std::string& name);
+    /* A MYVECTOR_INDEX_BUILD of the index is running. */
+    bool building(const std::string& name);
+
+    /* names - every open index (db.table.column), a snapshot. */
+    std::vector<std::string> names();
+    bool has(const std::string& name);
+
     std::string FindEarliestBinlogFile();
+    void finishCheckpoints();
     bool FindEarliestCheckpoint(std::string& binlogfile, size_t& binlogpos);
 
 private:
     std::unordered_map<std::string, AbstractVectorIndex*> m_indexes;
     std::mutex m_mutex;
+    /// names whose old index closeAndDrop() is still cleaning up; open() waits
+    std::unordered_set<std::string> m_retiring;
+    std::condition_variable m_retired;
+    /// names with a MYVECTOR_INDEX_BUILD in progress (count per name)
+    std::unordered_map<std::string, int> m_building;
 };
 
 /* Distance function for a metric name (L2, EUCLIDEAN, Cosine, IP; any case),
@@ -230,6 +425,21 @@ constexpr unsigned int BITS_PER_BYTE = 8;
  * stride vector array must check its real length against this first -- neither
  * insertVector() nor searchVectorNN() can do so themselves, since they only see
  * a bare pointer with no length (audit run-1, Slice 3). */
+/* True if every component of the vector is zero. Such a vector has no
+ * direction, so a cosine index does not take it: the build, the online path
+ * and the row-adding UDF all skip it the same way (#334). vec is raw column
+ * bytes and may be unaligned. */
+inline bool MyVectorIsZeroVector(const void* vec, int dim) {
+    const unsigned char* p = static_cast<const unsigned char*>(vec);
+    for (int i = 0; i < dim; i++) {
+        float f;
+        memcpy(&f, p + (size_t)i * sizeof(float), sizeof(float));
+        if (f != 0.0f)
+            return false;
+    }
+    return true;
+}
+
 inline unsigned long MyVectorExpectedVectorBytes(AbstractVectorIndex* vi) {
     int dim = vi->getDimension();
     /* getDimension() returning non-positive isn't reachable through ordinary
@@ -283,6 +493,7 @@ enum class OnlineSkipReason {
     kRowImage,     // binlog_row_image is not FULL: a column is missing
     kColumnCount,  // column count unreadable or not matching the table map
     kColumnType,   // a column type the parser cannot read, or a truncated event
+    kIndexFull,    // the HNSW graph is full: the index's size= is reached (#285)
 };
 void myvector_online_skip(const std::string& db,
                           const std::string& table,
@@ -293,5 +504,94 @@ std::string myvector_online_skip_status(const std::string& dbtable);
 /* The index of db.table was rebuilt or reloaded: warn again on the next skip
  * of each reason. The counts are kept. */
 void myvector_online_skip_rearm(const std::string& dbtable);
+
+/* A DROP TABLE (table non-empty) or DROP DATABASE (table empty) at binlog
+ * position (binlogfile, binlogpos) removed db.table: drop the indexes on its
+ * columns (online or not) that were built before that position, in memory and
+ * on disk, so a table recreated under the same name neither feeds the old graph
+ * nor is searched through it (#283, #285, #288).
+ * Indexes built after the DROP (on a recreated table) are kept. Returns the
+ * names (db.table.column) of the indexes dropped.
+ * For an index that follows the binlog by GTID (storage=innodb), "built
+ * before" means the DROP's transaction, gtid, is not in its base set. */
+std::vector<std::string> myvector_evict_dropped(const std::string& db,
+                                                const std::string& table,
+                                                const std::string& binlogfile,
+                                                size_t binlogpos,
+                                                const MyVectorGtid* gtid = nullptr);
+/* true if an online (online=Y) index named db.table.column is open. */
+bool myvector_online_index_is_open(const std::string& vecid);
+
+/* ---- online indexes stored in InnoDB (RFC-005 Phase 1b) ---- */
+
+/* What the binlog listener tells a load about the transactions it has read. */
+enum class GtidListenerState {
+    kNotRunning,  ///< no listener, or the caller is the listener: no check
+    kStarting,    ///< it is choosing where to start: try again shortly
+    kUnknown,     ///< it is reading the binlog but doesn't know which
+                  ///< transactions precede its position: nothing can be checked
+    kStreaming    ///< *seen = every transaction it has read, the open one included
+};
+typedef GtidListenerState (*GtidListenerFn)(MyVectorGtidSet* seen);
+void myvector_set_gtid_listener(GtidListenerFn fn);
+/* The connection ids of the binlog listener's own sessions on this server
+ * (the current one and earlier ones), so that they are not taken for
+ * replicas (RFC-005 4.8). */
+typedef void (*ListenerConnIdsFn)(std::vector<unsigned long>* ids);
+void myvector_set_listener_conn_ids(ListenerConnIdsFn fn);
+/* RFC-005 4.8: "" or a warning for whoever stored the index `vecid` in
+ * InnoDB in standalone mode while replicas are connected. options: the
+ * column's MYVECTOR options. */
+std::string myvector_replica_warning(const char* vecid, const char* options);
+
+/* The loaded indexes that follow the binlog by GTID, with their base sets. */
+void myvector_gtid_indexes(std::vector<std::pair<std::string, MyVectorGtidSet>>* out);
+/* The index named db.table.column can't be brought up to date: unload it. */
+void myvector_gtid_index_stale(const std::string& vecid, const std::string& why,
+                               const MyVectorGtidSet& observed);
+/* Checkpoint the index if it follows the binlog by GTID (see
+ * AbstractVectorIndex::checkpointGtids). */
+void myvector_checkpoint_index_gtids(const std::string& vecid, const MyVectorGtidSet& applied,
+                                     bool own_only = false);
+
+/* RFC-005 D12. A checkpoint of an online index stored in InnoDB copies what
+ * changed and writes the copy while online updates continue, if the copy fits
+ * in this many bytes (myvector_checkpoint_buffer_bytes; 0: never copy). */
+constexpr size_t kDefaultCheckpointBufferBytes = 1u << 30;
+constexpr unsigned long long kMaxCheckpointBufferBytes = 64ull << 30;
+void myvector_set_checkpoint_buffer_bytes(size_t bytes);
+/* myvector_migration_retain_seconds (RFC-005 4.11): how long the copy in
+ * InnoDB is kept after a move to files in replicated mode. */
+void myvector_set_migration_retain_seconds(long long seconds);
+/* Wait for every checkpoint that is being written (component shutdown,
+ * before the store goes away). */
+void myvector_finish_checkpoints();
+
+/* One poll of a server in replicated mode (RFC-005 4.10): follow every index
+ * another server writes. For the component's follower thread only.
+ * wait_timeout_sec: myvector_follower_wait_timeout. */
+constexpr int kDefaultFollowerWaitTimeoutSec = 60;
+void myvector_follow_stored_indexes(int wait_timeout_sec);
+
+/* MYVECTOR_INDEX_TAKEOVER (RFC-005 4.10), in the two steps the component runs
+ * around a restart of its binlog listener.
+ * claim: make this server the writer of every index stored in replicated
+ * mode. Returns why it was refused, or "".
+ * report: load as writer what the listener's start did not, and say for
+ * each index whether it resumed (one line each). */
+std::string myvector_takeover_claim(unsigned long long* claimed, bool* replays_logged);
+/* What the binlog listener was doing when the wait for its restart ended. */
+enum class TakeoverListener {
+    kStreaming,  // the online indexes are loaded and the stream's start is chosen
+    kStarting,   // alive, not there yet: loading large indexes, or waiting for the server
+    kOff         // not running: not configured, or it gave up (see the error log)
+};
+void myvector_takeover_report(bool replays_logged, TakeoverListener listener,
+                              std::vector<std::string>* lines);
+
+/* RFC-005 4.11: true if an online index waits to change backend; the listener
+ * then calls myvector_serve_migrations() at its next safe point. */
+bool myvector_migrations_wanted();
+void myvector_serve_migrations(const MyVectorListenerPoint& at);
 
 #endif  // PLUGIN_MYVECTOR_H

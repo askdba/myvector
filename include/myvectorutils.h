@@ -1,5 +1,8 @@
 #pragma once
 #include <cctype>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <regex>
 #include <string>
@@ -152,6 +155,7 @@ public:
         }
 
         char* end = nullptr;
+        errno = 0;
         long result = strtol(val.c_str(), &end, 10);
 
         // Check if entire string was consumed (valid integer)
@@ -161,9 +165,25 @@ public:
             return defaultVal;
         }
 
+        /* A value that doesn't fit an int is invalid, not its low 32 bits:
+         * 4294975488 must not come back as 8192. */
+        if (errno == ERANGE || result < INT_MIN || result > INT_MAX) {
+            if (valid)
+                *valid = false;
+            return defaultVal;
+        }
+
         if (valid)
             *valid = true;
         return static_cast<int>(result);
+    }
+
+    /* Whether two option lists say the same apart from one key. */
+    bool sameExcept(const MyVectorOptions& other, const std::string& key) const {
+        OptionsMap a = m_options, b = other.m_options;
+        a.erase(key);
+        b.erase(key);
+        return a == b;
     }
 
 private:
