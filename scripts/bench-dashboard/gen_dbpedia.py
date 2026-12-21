@@ -7,10 +7,9 @@ import os, sys, json, urllib.request, numpy as np, h5py
 import pyarrow.parquet as pq
 
 REPO = "KShivendu/dbpedia-entities-openai-1M"
-OUT = _os.environ.get("DBPEDIA_OUT", "/tmp/dbpedia.hdf5")
-CACHE = _os.environ.get("DBPEDIA_CACHE", "/tmp/dbpedia_parquet")
-import os as _os
-N_TOTAL = int(_os.environ.get("DBPEDIA_N", "200000")); N_TEST, K = 10_000, 100   # ann-benchmarks keeps 100 neighbors
+OUT = os.environ.get("DBPEDIA_OUT", "/tmp/dbpedia.hdf5")
+CACHE = os.environ.get("DBPEDIA_CACHE", "/tmp/dbpedia_parquet")
+N_TOTAL = int(os.environ.get("DBPEDIA_N", "200000")); N_TEST, K = 10_000, 100   # ann-benchmarks keeps 100 neighbors
 os.makedirs(CACHE, exist_ok=True)
 
 # 1) file list
