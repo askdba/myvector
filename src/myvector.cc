@@ -2402,6 +2402,14 @@ bool HNSWMemoryIndex::installFromStore(StoreRead* r, bool requireSaved) {
             if (!m_builtKnown)
                 m_builtGtids.clear();
         }
+        /* The stored set is this graph's; a position left in memory by an
+         * earlier build of this index here is another graph's, and the DROP
+         * check would go by it first. */
+        if (!usesGtids() && !r->gtids.empty()) {
+            MyVectorGtidSet stored;
+            if (getBuiltGtids(&stored))
+                setLastUpdateCoordinates("zzzzzz.bin", 99999999999);
+        }
         return true;
     }
     r->discard();
