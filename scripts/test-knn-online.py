@@ -26,6 +26,12 @@ Checks:
      (index_meta state 'dropped', no index rows left).
   G. Component only: an online InnoDB index declared with a lower-case online=y
      takes binlog INSERTs (the GTID-based path of #320).
+  H. Component only: a non-online file-backed HNSW index reloaded after a
+     server restart is removed when its table is dropped (#333): the position
+     of its build is kept in its files.
+  I. Component only: the same for storage=innodb, which keeps the executed
+     GTID set of the build in its index_meta row; the stored rows are
+     tombstoned.
 
 Usage:
   python3 scripts/test-knn-online.py --plugin-dir dist/plugin-8.4
@@ -253,9 +259,51 @@ def main():
             got = wait_rows("g", 5, timeout=30)
             record("G. online InnoDB index with online=y: INSERT applied",
                    ok and got == 5, f"build={out!r} rows={got}")
+
+            # H, I. a non-online index reloaded after a restart (#333)
+            create("h", f"type=HNSW,dim={DIM},size=1000,dist=L2")
+            create("i", f"type=HNSW,dim={DIM},size=1000,storage=innodb,dist=L2")
+            built = {}
+            for t in ("h", "i"):
+                insert(t, 3)
+                built[t] = build(t)
+            idle.sh(["docker", "restart", srv.name])
+            srv.wait_ready()
+            # The control index again, from the table: the listener applies
+            # what comes after this build.
+            ok_ctl, out_ctl = build("ctl")
+            ctl = rows("ctl")
+            loaded = {}
+            for t in ("h", "i"):
+                rc, out, err = run(f"CALL mysql.myvector_index_load('vtest.{t}.v');")
+                loaded[t] = (rc == 0 and rows(t) == 3, (out or err)[:80])
+            control_step()  # the listener is past everything before the DROPs
+            kept = {t: rows(t) == 3 for t in ("h", "i")}
+            m0 = meta("vtest.i.v")
+            srv.sql("DROP TABLE h; DROP TABLE i;")
+            control_step()  # the listener has passed the DROPs
+            log = srv.log()
+            evicted = {t: re.search(rf"Index vtest\.{t}\.v: its table was dropped",
+                                    log) is not None for t in ("h", "i")}
+            m1 = meta("vtest.i.v")
+            left = stored_rows(m1[1]) if m1 else -1
+            record("H. reloaded non-online file index of a dropped table is"
+                   " removed",
+                   ok_ctl and built["h"][0] and loaded["h"][0] and kept["h"]
+                   and evicted["h"],
+                   f"build={built['h'][1]!r} load={loaded['h']} "
+                   f"kept before the DROP={kept['h']} evicted={evicted['h']}")
+            record("I. reloaded non-online InnoDB index of a dropped table:"
+                   " removed and tombstoned",
+                   ok_ctl and built["i"][0] and loaded["i"][0] and kept["i"]
+                   and evicted["i"] and m0 is not None and m0[0] == "active"
+                   and m1 is not None and m1[0] == "dropped" and left == 0,
+                   f"build={built['i'][1]!r} load={loaded['i']} "
+                   f"kept before the DROP={kept['i']} meta {m0} -> {m1} "
+                   f"stored_rows={left} evicted={evicted['i']}")
         else:
-            print("[SKIP] F, G: component only (storage=innodb needs the"
-                  " component)")
+            print("[SKIP] F-I: component only (storage=innodb and the DROP"
+                  " handling need the component)")
     except Exception as e:  # noqa: BLE001 - report and fail
         record("test ran to completion", False, repr(e))
     finally:

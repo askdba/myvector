@@ -2204,6 +2204,12 @@ void BuildMyVectorIndexSQL(const char* db,
                     if (mysql_num_fields(blres) >= 5 && vi->usesGtids() &&
                         !strcmp(action, "build"))
                         vi->setBaseGtids(blrow[4] ? blrow[4] : "");
+                    /* Any other index: when it was built or refreshed, for a
+                     * later DROP of its table to be compared with (#333). */
+                    else if (!vi->usesGtids())
+                        vi->setBuiltGtids(mysql_num_fields(blres) >= 5 && blrow[4]
+                                              ? blrow[4]
+                                              : "");
                 }
                 mysql_free_result(blres);
             }
