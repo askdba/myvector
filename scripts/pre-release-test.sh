@@ -734,6 +734,31 @@ run_edge_cases() {
   else
     fail "myvector_is_valid(3d_vec, dim=5): expected 0, got '$ISVALID'"
   fi
+
+  # ... and 1 for the right dimension, on every server version: where vectors
+  # are native VECTOR values (MySQL 9.0 and later) there is no checksum to read.
+  ISVALID=$(mq -N -e \
+    "SELECT myvector_is_valid(myvector_construct('[1.0,2.0,3.0]'), 3);" \
+    2>/dev/null | LC_ALL=C tr -d '[:space:]')
+  if [[ "$ISVALID" == "1" ]]; then
+    pass "myvector_is_valid(3d_vec, dim=3) returns 1"
+  else
+    fail "myvector_is_valid(3d_vec, dim=3): expected 1, got '$ISVALID'"
+  fi
+
+  # The dimension is read as an integer whatever type is passed; NULL matches
+  # no vector, and neither does a value that is not a whole number of floats.
+  ISVALID=$(mq -N -e \
+    "SELECT CONCAT(myvector_is_valid(myvector_construct('[1.0,2.0,3.0]'), '3'),
+                   myvector_is_valid(myvector_construct('[1.0,2.0,3.0]'), NULL),
+                   myvector_is_valid(NULL, 3),
+                   myvector_is_valid(UNHEX('0000803F00'), 1));" \
+    2>/dev/null | LC_ALL=C tr -d '[:space:]')
+  if [[ "$ISVALID" == "1000" ]]; then
+    pass "myvector_is_valid: '3' is read as 3; NULL dimension, NULL vector and a 5-byte value return 0"
+  else
+    fail "myvector_is_valid('3' / NULL dim / NULL vector / 5 bytes): expected 1000, got '$ISVALID'"
+  fi
 }
 
 # myvector_distance()/myvector_display(): a NULL input is NULL for that row only;
