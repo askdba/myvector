@@ -93,6 +93,7 @@ on:
       - "scripts/test-*.py"
       - "scripts/build-component*"
       - "scripts/build-plugin*"
+      - "scripts/check-component-symbols.sh"
       - "CMakeLists.txt"
       - ".github/workflows/integration-scripts.yml"
   pull_request:
@@ -104,6 +105,7 @@ on:
       - "scripts/test-*.py"
       - "scripts/build-component*"
       - "scripts/build-plugin*"
+      - "scripts/check-component-symbols.sh"
       - "CMakeLists.txt"
       - ".github/workflows/integration-scripts.yml"
   workflow_dispatch:

@@ -7,7 +7,7 @@
 #     placeholder would resolve to mysqld's pointer when the library is loaded;
 #   * list_components (the symbol INSTALL COMPONENT looks up) is missing;
 #   * a UDF that the install script creates with CREATE FUNCTION ... SONAME is
-#     missing: mysqld looks up <name> and <name>_init / <name>_deinit by name.
+#     missing: mysqld looks up <name> and <name>_init by name.
 #
 # Usage:
 #   ./scripts/check-component-symbols.sh <libmyvector_component.so> [install.sql]
@@ -65,10 +65,11 @@ for udf in $UDFS; do
 		echo "FAIL: UDF $udf ($SQL) is not exported by $LIB" >&2
 		FAILED=1
 	fi
-	# mysqld refuses a UDF that has neither of these (unless it runs with
-	# --allow-suspicious-udfs).
-	if ! is_exported "${udf}_init" && ! is_exported "${udf}_deinit"; then
-		echo "FAIL: neither ${udf}_init nor ${udf}_deinit is exported by $LIB" >&2
+	# Each of these UDFs has an init function, and its main function relies
+	# on it (argument checks, the result buffer). mysqld would load the UDF
+	# without it as long as <name>_deinit is there.
+	if ! is_exported "${udf}_init"; then
+		echo "FAIL: ${udf}_init ($SQL) is not exported by $LIB" >&2
 		FAILED=1
 	fi
 done
