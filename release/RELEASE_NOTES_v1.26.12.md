@@ -167,9 +167,13 @@ Crashes and memory safety:
   `mysql_service_<name>` pointers had the names of globals `mysqld` exports, so loading the
   library made `INSTALL COMPONENT` and `UNINSTALL COMPONENT` write the server's own pointers.
   Linux builds now keep the placeholders local.
-- **`myvector_is_valid()` with a NULL dimension stopped the server, and on MySQL 9.0 and later
-  it returned 0 for every vector** (pending PR #351; remove this line if it does not merge).
-  <!-- pending-351 -->
+- **`myvector_is_valid(<vector>, NULL)` no longer stops the server** (#351). In v1.26.9 and
+  earlier a NULL dimension was read through a null pointer and `mysqld` stopped, on the plugin
+  and on the component; any account that can call the function could do it. It now returns 0.
+  This alone is a reason to upgrade. The same fix makes the function work on MySQL 9.0 and
+  later (9.7 and 26.10), where it returned 0 for every vector: it now returns 1 when the value
+  is a whole number of floats. On 8.0 and 8.4 it keeps checking the checksum. The dimension is
+  read as an integer whatever type is passed (`'3'` is 3).
 - **Findings of a security audit.** A NULL id or vector in a row read by `MYVECTOR_INDEX_BUILD`
   crashed the plugin; a malformed `MYVECTOR_IS_ANN(...)` threw inside the query rewrite;
   `myvector_construct()` on the plugin overflowed a buffer on an over-long number or an

@@ -40,12 +40,17 @@ workflow does not prove the 26.10 jobs passed. Open each run and read the 26.10 
   git tag -a v1.26.12-rc1 -m "Release candidate 1 for v1.26.12"
   git push origin v1.26.12-rc1
   ```
-- [ ] Accepted before pushing: the RC tag publishes like a final tag. `release.yml` matches
-  `v1.26.12-rc1`, creates a GitHub release and starts `docker-publish.yml`, which moves the
-  shared image tags (`latest`, `mysql8.0`, `mysql8.4`, `mysql9.7`, `mysql8.4-component`,
-  `mysql9.7-component`, `mysql26.10` and the exact-version tags) to the RC build, before the
-  soak. Neither workflow treats an `-rc` tag differently. If the shared tags must stay on
-  v1.26.9 during the soak, change the workflows first.
+- [ ] **Precondition: PR #352 is on `main`, in the commit that is tagged.** With it, a tag with
+  a suffix (`v1.26.12-rc1`) creates a GitHub prerelease and pushes its images under their own
+  tags (`mysql8.4-v1.26.12-rc1` and so on); `latest` and the public tags stay on v1.26.9.
+  Without it the RC tag publishes like a final release and moves them. Check before tagging:
+  ```bash
+  grep -n "prerelease:" .github/workflows/release.yml
+  grep -n "Choose the image tag suffix" .github/workflows/docker-publish.yml
+  grep -n "TAG_SUFFIX" scripts/smoke-published-images.sh
+  ```
+  Each command must print at least one line (two for `docker-publish.yml`: the plugin job and
+  the component job).
 
 ## 3) Build and CI gates
 
@@ -86,12 +91,31 @@ After the RC tag is pushed:
   for 8.4.8 and 9.7.0, and the release has `myvector-component-mysql8.4.8-linux-amd64.tar.gz`,
   `myvector-component-mysql9.7.0-linux-amd64.tar.gz` and `checksums.txt`. There is no 26.10
   archive: 26.10 is not in the release matrix (the release notes say so).
-- [ ] `docker-publish.yml` dispatched by `release.yml`: all jobs pass and these tags are pushed
-  to GHCR:
-  - plugin: `mysql8.0`, `mysql8.0.46`, `mysql8.4`, `mysql8.4.13`, `mysql9.7`, `mysql9.7.4`,
-    `latest`;
-  - component: `mysql8.4-component`, `mysql8.4.13-component`, `mysql9.7-component`,
-    `mysql9.7.4-component`, `mysql26.10`, `mysql26.10.0`.
+- [ ] The GitHub release of the RC is a prerelease, and v1.26.9 is still the latest release:
+  ```bash
+  gh release view v1.26.12-rc1 --json isPrerelease,tagName
+  gh release view --json tagName
+  ```
+  Expected: `"isPrerelease":true` from the first command, `"tagName":"v1.26.9"` from the second.
+- [ ] `docker-publish.yml` dispatched by `release.yml`: all jobs pass, the step
+  `Choose the image tag suffix` prints `Image tag suffix: '-v1.26.12-rc1'` in both jobs, the
+  step `Tag and push latest` is skipped, and these tags are pushed to GHCR:
+  - plugin: `mysql8.0-v1.26.12-rc1`, `mysql8.0.46-v1.26.12-rc1`, `mysql8.4-v1.26.12-rc1`,
+    `mysql8.4.13-v1.26.12-rc1`, `mysql9.7-v1.26.12-rc1`, `mysql9.7.4-v1.26.12-rc1`;
+  - component: `mysql8.4-component-v1.26.12-rc1`, `mysql8.4.13-component-v1.26.12-rc1`,
+    `mysql9.7-component-v1.26.12-rc1`, `mysql9.7.4-component-v1.26.12-rc1`,
+    `mysql26.10-v1.26.12-rc1`, `mysql26.10.0-v1.26.12-rc1`.
+- [ ] `latest` and the public tags did not move. Record their digests before the tag is pushed
+  and compare after the publish run has ended:
+  ```bash
+  for t in latest mysql8.0 mysql8.4 mysql9.7 mysql8.4-component mysql9.7-component; do
+    echo "$t $(docker buildx imagetools inspect "ghcr.io/askdba/myvector:$t" | grep -m1 Digest)"
+  done
+  ```
+  The six digests are the same before and after. `mysql26.10` and the exact-release tags of
+  this release (`mysql8.0.46`, `mysql8.4.13`, `mysql9.7.4`, `mysql26.10.0`, and the
+  `-component` ones) are first published by the final tag: after the RC they do not exist
+  unless an earlier publish made them.
 
 ## 4) Pre-release test gate
 
@@ -150,14 +174,17 @@ if [ -n "$failed" ]; then echo "FAILED:$failed"; false; else echo "all scripts p
 
 ## 6) Functional validation (after the images are published)
 
-- [ ] `./scripts/smoke-published-images.sh` passes for its six tags (`mysql8.0`, `mysql8.4`,
-  `mysql9.7`, `mysql8.4-component`, `mysql9.7-component`, `mysql26.10`).
-- [ ] `bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql8.4`
-- [ ] `bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql9.7`
-- [ ] `bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql26.10` (**blocking**)
-- [ ] `bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql26.10.0` (the release-named
-  tags are not in `smoke-published-images.sh`; check at least this one)
-- [ ] `./scripts/test-online-updates.sh ghcr.io/askdba/myvector:mysql8.4`
+The RC images carry the suffix `-v1.26.12-rc1`. A command without it tests v1.26.9.
+
+- [ ] `TAG_SUFFIX=-v1.26.12-rc1 ./scripts/smoke-published-images.sh` passes for its six tags
+  (`mysql8.0`, `mysql8.4`, `mysql9.7`, `mysql8.4-component`, `mysql9.7-component`,
+  `mysql26.10`, each with the suffix).
+- [ ] `bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql8.4-v1.26.12-rc1`
+- [ ] `bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql9.7-v1.26.12-rc1`
+- [ ] `bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql26.10-v1.26.12-rc1` (**blocking**)
+- [ ] `bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql26.10.0-v1.26.12-rc1` (the
+  release-named tags are not in `smoke-published-images.sh`; check at least this one)
+- [ ] `./scripts/test-online-updates.sh ghcr.io/askdba/myvector:mysql8.4-v1.26.12-rc1`
 - [ ] Component image exposes the full SQL surface (`sql/myvector_install_component.sql`),
   including the procedures added in this release:
   ```sql
@@ -252,4 +279,7 @@ python3 scripts/bench-concurrent-stress.py \
 ## 11) Post-RC
 
 Follow `release/POST_RC_DOCKER_SMOKE_PLAN.md` on the images published for `v1.26.12-rc1` and
-record the results in `RC1_STATUS_v1.26.12.md`. The final tag is decided after the RC soak.
+record the results in `RC1_STATUS_v1.26.12.md`. That plan is written for public tags: run its
+smoke with `TAG_SUFFIX=-v1.26.12-rc1 ./scripts/smoke-published-images.sh`, and add
+`-v1.26.12-rc1` to every image tag it names. `latest` and the public tags move at the final
+tag, which is decided after the RC soak.
