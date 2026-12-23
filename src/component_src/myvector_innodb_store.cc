@@ -445,6 +445,24 @@ std::string server_problem(Session& s, bool writes, bool logged = true) {
                    " is on (RFC-005 D13); use storage=file on this server";
         return "";
     }
+    /* Replicated mode has no Group Replication support yet (RFC-005 4.10: the
+     * primary's claim of writer_uuid after a primary change, the refusal in
+     * multi-primary mode). Without it the indexes of a group would stop being
+     * checkpointed at the first primary change, with nothing to say so; so a
+     * member of a group is refused here, for reads too, whatever its role. A
+     * server that has the plugin but has not started it is OFFLINE. */
+    std::string member;
+    if (!scalar(s,
+                "SELECT MEMBER_STATE FROM performance_schema.replication_group_members "
+                "WHERE MEMBER_ID = @@GLOBAL.server_uuid AND MEMBER_STATE <> 'OFFLINE' "
+                "LIMIT 1",
+                &member, &err))
+        return "this server's Group Replication state could not be read (" + err +
+               "); run sql/myvector_install_component.sql again";
+    if (!member.empty())
+        return "myvector_index_replication=ON is not supported on a Group Replication "
+               "member yet (this server is " + member + "); use storage=file here, or "
+               "set myvector_index_replication=OFF";
     if (!writes)
         return "";
     if (ro == "1" || sro == "1")

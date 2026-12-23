@@ -214,7 +214,7 @@ Moving an index back to files: on the primary, `CALL mysql.MYVECTOR_INDEX_MIGRAT
 
 An `online=Y` index is the exception: a replica cannot write it to its own files yet. It keeps answering from the primary's copy until that is removed; build the index on the replica (`MYVECTOR_INDEX_BUILD` there) before then. A replica that was not running or not replicating for the whole time does not load the index afterwards, whatever its kind, until it is built there.
 
-Not available in this mode yet: Group Replication.
+Not available in this mode yet: Group Replication. A server that is a member of a group (any state but `OFFLINE` in `performance_schema.replication_group_members`) refuses to build, load or checkpoint `storage=innodb` indexes while `myvector_index_replication = ON`, with `myvector_index_replication=ON is not supported on a Group Replication member yet`. On a group, use `storage=file`, or leave `myvector_index_replication` at `OFF`: each member then keeps its own index rows, and only a member that is not read-only (the primary) can hold `storage=innodb` indexes.
 
 ### Moving an index between files and InnoDB
 

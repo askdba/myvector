@@ -74,6 +74,10 @@
 #                                       stored copy is kept for a while, replicas
 #                                       write their own files, expiry, kill -9 and
 #                                       a takeover in between
+#   scripts/test-innodb-replicated-gr.py  replicated mode refuses a Group
+#                                       Replication member (RFC-005 4.10, not
+#                                       supported yet); standalone mode and
+#                                       storage=file are not affected
 #   scripts/test-knn-online.py          online (binlog) updates follow online=Y for
 #                                       KNN indexes too, and online=y is accepted
 #                                       for HNSW (#287)
@@ -177,7 +181,8 @@ jobs:
                    "test-knn-online.py" "test-innodb-migrate.py" \
                    "test-innodb-replicated.py" "test-innodb-takeover.py" \
                    "test-innodb-migrate-replicated.py" \
-                   "test-innodb-tofile-replicated.py"; do
+                   "test-innodb-tofile-replicated.py" \
+                   "test-innodb-replicated-gr.py"; do
             read -r -a T <<< "$t"
             echo "::group::${t} (${KIND} ${MYSQL_VERSION})"
             if python3 "scripts/${T[0]}" "${ARGS[@]}" "${T[@]:1}"; then
