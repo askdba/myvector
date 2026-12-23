@@ -156,6 +156,14 @@ jobs:
           "$BUILD_SCRIPT" "$MYSQL_TAG" "$OUT_DIR"
           ls -la "$OUT_DIR"
 
+      # The component must not export its service placeholders, and must
+      # export the UDFs the install script creates by SONAME (#301).
+      - name: Check exported symbols
+        if: matrix.kind == 'component'
+        env:
+          OUT_DIR: dist/${{ matrix.kind }}-${{ matrix.mysql-version }}
+        run: ./scripts/check-component-symbols.sh "$OUT_DIR/libmyvector_component.so"
+
       - name: Run test scripts
         env:
           KIND: ${{ matrix.kind }}

@@ -1,0 +1,16 @@
+# Linker version script for libmyvector_component.so (GNU ld, gold, lld).
+#
+# The service placeholders (mysql_service_<name>, defined by
+# REQUIRES_SERVICE_PLACEHOLDER and BEGIN_COMPONENT_REQUIRES) are local to the
+# library. mysqld exports globals with some of the same names
+# (mysql_service_mysql_runtime_error, mysql_service_mysql_current_thread_reader,
+# mysql_service_mysql_udf_metadata); an exported placeholder of that name would
+# resolve to mysqld's own pointer when the library is loaded (#301).
+#
+# Every other symbol keeps the visibility it was compiled with: the UDFs
+# created with CREATE FUNCTION ... SONAME and list_components are looked up by
+# name. scripts/check-component-symbols.sh checks both.
+{
+  local:
+    mysql_service_*;
+};
