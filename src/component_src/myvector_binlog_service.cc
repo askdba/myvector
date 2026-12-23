@@ -80,9 +80,12 @@ void myvector_table_op(const std::string& dbname,
                        const std::string& binlogfile,
                        const size_t& pos,
                        bool isDelete = false,
-                       const MyVectorGtid* gtid = nullptr);
+                       const MyVectorGtid* gtid = nullptr,
+                       bool replay = false);
 std::string myvector_find_earliest_binlog_file();
 bool myvector_find_earliest_checkpoint(std::string& binlogfile, size_t& binlogpos);
+bool isAfter(const std::string& binlogfile2, const size_t binlogpos2,
+             const std::string& binlogfile1, const size_t binlogpos1);
 
 typedef struct {
     std::string dbName_;
@@ -97,6 +100,9 @@ typedef struct {
     /// the transaction the row change belongs to, if its GTID was read; an
     /// index stored in InnoDB skips transactions it already includes
     std::shared_ptr<const MyVectorGtid> gtid_;
+    /// read a second time, after the stream was started again for a
+    /// follower's catch-up: only indexes that go by GTID look at it
+    bool replay_ = false;
 } VectorIndexUpdateItem;
 
 typedef struct {
@@ -558,6 +564,22 @@ bool fetch_server_uuid(MYSQL* mysql, std::string* server_uuid) {
     if (ok)
         *server_uuid = row[0];
     mysql_free_result(result);
+    return ok;
+}
+
+/* A global system variable's value, as text. */
+bool fetch_global(MYSQL* mysql, const char* name, std::string* out) {
+    const std::string q = std::string("SELECT @@GLOBAL.") + name;
+    if (mysql_real_query(mysql, q.c_str(), q.length()) != 0)
+        return false;
+    MYSQL_RES* res = mysql_store_result(mysql);
+    if (!res)
+        return false;
+    MYSQL_ROW row = mysql_fetch_row(res);
+    const bool ok = row != nullptr && row[0] != nullptr;
+    if (ok)
+        *out = row[0];
+    mysql_free_result(res);
     return ok;
 }
 
@@ -2390,6 +2412,12 @@ public:
             in_trx_ = false;
             item_gtid_ = nullptr;
         }
+        /* The new thread reads nothing a second time: an index loaded at its
+         * start needs every event after its own position. */
+        restream_wanted_.store(false);
+        restream_ = false;
+        replay_file_.clear();
+        replay_pos_ = 0;
         user_change_since_ckpt_ = true;
         /* A server copied from another one has that server's saved stream
          * position, and its listener does not start (preflight). The caller
@@ -2516,6 +2544,10 @@ private:
     void follower_loop_fn() {
         while (!stop_follower_.load()) {
             myvector_follow_stored_indexes(g_follower_wait_timeout_sec.load());
+            /* Catch-up (Phase 2c): an index was brought to a new checkpoint.
+             * Asked once for the whole poll, however many were. */
+            if (myvector_catchup_wanted())
+                restream_wanted_.store(true);
             for (int i = 0; i < 10 && !stop_follower_.load(); i++)
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
@@ -2686,11 +2718,51 @@ private:
      * point is the start of the newest binlog file whose Previous_gtids is a
      * subset of the base set. With no such file left the index can't be
      * brought up to date and is unloaded. */
-    void choose_gtid_start(MYSQL* hnd) {
+    void choose_gtid_start(MYSQL* hnd, bool again = false) {
         MyVectorGtidSet before;
         bool known = false, have_files = false, failed = false, start_gone = false;
         std::vector<std::pair<std::string, MyVectorGtidSet>> indexes;
+        /* Followers' catch-up (RFC-005 4.10): the indexes loaded so far get
+         * their start here (see maybe_restream(), which does this itself
+         * when the stream starts again). */
+        if (!again)
+            myvector_catchup_point(nullptr);
         myvector_gtid_indexes(&indexes);
+        /* Chosen again for followers only. An index this server writes has
+         * applied everything read so far and is not judged a second time:
+         * it applies what is read again once more, which changes nothing. */
+        if (again)
+            indexes.erase(std::remove_if(indexes.begin(), indexes.end(),
+                                         [](const std::pair<std::string, MyVectorGtidSet>& ix) {
+                                             return !myvector_index_follows(ix.first);
+                                         }),
+                          indexes.end());
+        /* A follower applies what replication brought, which is in this
+         * server's binary logs only with log_replica_updates. */
+        {
+            bool logged = true, asked = false;
+            for (auto it = indexes.begin(); it != indexes.end();) {
+                if (!myvector_index_follows(it->first)) {
+                    ++it;
+                    continue;
+                }
+                if (!asked) {
+                    asked = true;
+                    std::string lru;
+                    if (fetch_global(hnd, "log_replica_updates", &lru))
+                        logged = lru != "0" && lru != "OFF";
+                }
+                if (logged) {
+                    ++it;
+                    continue;
+                }
+                myvector_gtid_index_stale(it->first,
+                                          "log_replica_updates is OFF on this server: what "
+                                          "replication brings is not in its binary logs",
+                                          it->second);
+                it = indexes.erase(it);
+            }
+        }
         /* The lookups are SQL statements on a server that may still be
          * starting. One that fails says nothing about the binary logs, so try
          * again for a while before giving an index up. */
@@ -2812,7 +2884,93 @@ private:
         in_trx_ = false;
         item_gtid_ = nullptr;
         gtid_known_ = known;
-        last_gtid_checkpoint_ = std::chrono::steady_clock::now();
+        if (!again)
+            last_gtid_checkpoint_ = std::chrono::steady_clock::now();
+    }
+
+    /* Catch-up in memory on followers (RFC-005 4.10, Phase 2c). A follower's
+     * index applies the row changes of the transactions its checkpoint does
+     * not include. When it is brought to a new checkpoint, the listener has
+     * already read some of those, and their changes went with the old graph:
+     * the stream starts again, at a point chosen as at the first start
+     * (choose_gtid_start()), early enough for that checkpoint. What is read a
+     * second time is skipped by every index that has it: by its GTID set, or,
+     * for an index that goes by position, by the position the stream was at
+     * (replay_file_, replay_pos_).
+     *
+     * Between two transactions and with the queue empty, like a checkpoint.
+     * True if the caller is to close the stream and connect again. */
+    std::atomic<bool> restream_wanted_{false};
+    bool restream_ = false;  ///< the next connection chooses its start again
+    std::string replay_file_;
+    size_t replay_pos_ = 0;
+    bool maybe_restream() {
+        if (!restream_wanted_.load() || in_trx_)
+            return false;
+        restream_wanted_.store(false);
+        gqueue_.wait_until_empty();
+        std::string file;
+        size_t pos = 0;
+        {
+            std::lock_guard<std::mutex> lock(binlog_stream_mutex_);
+            file = currentBinlogFile;
+            pos = currentBinlogPos;
+        }
+        if (file.empty() || pos == 0)
+            return false;
+        {
+            std::lock_guard<std::mutex> l(gtid_mutex_);
+            start_gtids_ = applied_;
+            start_gtids_valid_ = gtid_known_ && !applied_incomplete_;
+        }
+        /* An index that waits for this keeps its checkpoint's set, and the
+         * start is chosen for it. Every other follower has applied what was
+         * read so far, and skips it from here on. */
+        std::vector<std::string> waiting;
+        myvector_catchup_point(&start_gtids_, &waiting);
+        /* A follower runs no build that would register its column for row
+         * events, and the listener looks a table up only when it first sees
+         * it: before the column was an online vector column, perhaps, or
+         * when only another column of the table was. Looked up again. */
+        for (const std::string& vecid : waiting) {
+            const size_t dot = vecid.rfind('.');
+            const size_t dot0 = vecid.find('.');
+            if (dot == std::string::npos || dot0 == dot)
+                continue;
+            const std::string key = vecid.substr(0, dot), col = vecid.substr(dot + 1);
+            {
+                std::lock_guard<std::mutex> lk(binlog_stream_mutex_);
+                auto kit = g_OnlineVectorIndexes.find(key);
+                if (kit != g_OnlineVectorIndexes.end() &&
+                    std::any_of(kit->second.begin(), kit->second.end(),
+                                [&](const VectorIndexColumnInfo& c) {
+                                    return c.vectorColumn == col;
+                                }))
+                    continue;
+            }
+            auto found = discoverOnlineColumns(key.substr(0, dot0), key.substr(dot0 + 1));
+            if (found.empty())
+                continue;
+            g_NonOnlineTables.erase(key);
+            std::lock_guard<std::mutex> lk(binlog_stream_mutex_);
+            auto& cols = g_OnlineVectorIndexes[key];
+            for (auto vc : found)
+                if (std::none_of(cols.begin(), cols.end(), [&](const VectorIndexColumnInfo& c) {
+                        return c.vectorColumn == vc.vectorColumn;
+                    })) {
+                    vc.generation = ++g_registrationGen;
+                    cols.push_back(vc);
+                }
+        }
+        start_binlog_file_ = file;
+        start_binlog_pos_ = pos;
+        /* Still inside an earlier replay: that one's end is the later. */
+        if (replay_file_.empty() || isAfter(file, pos, replay_file_, replay_pos_)) {
+            replay_file_ = file;
+            replay_pos_ = pos;
+        }
+        restream_ = true;
+        return true;
     }
 
     /* Checkpoint the online indexes stored in InnoDB when the interval has
@@ -3111,7 +3269,8 @@ private:
                                       item->binlogFile_,
                                       item->binlogPos_,
                                       item->delete_,
-                                      item->gtid_.get());
+                                      item->gtid_.get(),
+                                      item->replay_);
                     delete item;
                     queue.mark_processed();
                 }
@@ -3252,6 +3411,8 @@ private:
                     start_gtids_valid_ = false;  // they were for the other position
                 }
                 choose_gtid_start(&mysql);
+            } else if (restream_) {
+                choose_gtid_start(&mysql, /* again = */ true);
             }
 
             std::string startbinlog = start_binlog_file_.empty()
@@ -3278,11 +3439,12 @@ private:
                 currentBinlogFile = startbinlog;
                 currentBinlogPos = rpl.start_position;
             }
-            if (!reconnecting)
+            if (!reconnecting || restream_)
                 set_gtid_phase(gtid_known_ ? GtidListenerState::kStreaming
                                            : GtidListenerState::kUnknown);
 
             reconnecting = false;
+            restream_ = false;
 
             /* Whether the events now being sent carry a 4-byte CRC32 trailer.
              * @source_binlog_checksum='NONE' only covers events the dump thread
@@ -3295,6 +3457,10 @@ private:
             while (!shutdown_binlog_thread_.load()) {
                 maybe_checkpoint_gtid_indexes();
                 maybe_serve_migrations();
+                if (maybe_restream()) {
+                    reconnecting = true;
+                    break;
+                }
                 int fetch_rc = mysql_binlog_fetch(&mysql, &rpl);
                 if (fetch_rc != 0) {
                     if (shutdown_binlog_thread_.load()) {
@@ -3596,6 +3762,14 @@ private:
                         continue;
                     std::string binlog_file = currentBinlogFile;
                     size_t binlog_pos = currentBinlogPos;
+                    /* Read before, if the stream was started again and has
+                     * not come to where it was (see maybe_restream()). */
+                    bool replay = false;
+                    if (!replay_file_.empty()) {
+                        replay = !isAfter(binlog_file, binlog_pos, replay_file_, replay_pos_);
+                        if (!replay)
+                            replay_file_.clear();
+                    }
                     // One parseRowsEvent call per vector column on this table.
                     for (const auto& ci : kit->second) {
                         std::vector<VectorIndexUpdateItem*> updates;
@@ -3612,6 +3786,7 @@ private:
                                        updates);
                         for (auto item : updates) {
                             item->gtid_ = item_gtid_;
+                            item->replay_ = replay;
                             gqueue_.enqueue(item);
                         }
                     }

@@ -338,6 +338,15 @@ public:
     virtual void markStale(const std::string& /* why */,
                            const MyVectorGtidSet& /* observed */) {}
 
+    /* Catch-up in memory on a follower (RFC-005 4.10, Phase 2c).
+     * catchupWanted: its graph is a checkpoint the binlog listener has not
+     * started its stream for yet.
+     * catchupPoint: the listener is choosing where its stream starts, with
+     * its queue empty; applied is what it has read so far (nullptr at its
+     * first start). True if the index was waiting for it. */
+    virtual bool catchupWanted() { return false; }
+    virtual bool catchupPoint(const MyVectorGtidSet* /* applied */) { return false; }
+
     virtual void getLastUpdateCoordinates(std::string& /* file */,
                                           size_t& /* pos */) {}
 
@@ -554,9 +563,18 @@ std::string myvector_replica_warning(const char* vecid, const char* options);
 
 /* The loaded indexes that follow the binlog by GTID, with their base sets. */
 void myvector_gtid_indexes(std::vector<std::pair<std::string, MyVectorGtidSet>>* out);
-/* The index named db.table.column can't be brought up to date: unload it. */
+/* The index named db.table.column can't be brought up to date: unload it.
+ * (A follower's index stays, without the changes after its checkpoint.) */
 void myvector_gtid_index_stale(const std::string& vecid, const std::string& why,
                                const MyVectorGtidSet& observed);
+/* Catch-up on followers (RFC-005 4.10, Phase 2c): whether db.table.column is
+ * an index another server writes; whether one of them waits for the listener
+ * to start its stream again; and the listener's word that it is about to
+ * (see AbstractVectorIndex::catchupPoint). */
+bool myvector_index_follows(const std::string& vecid);
+bool myvector_catchup_wanted();
+void myvector_catchup_point(const MyVectorGtidSet* applied,
+                            std::vector<std::string>* waiting = nullptr);
 /* Checkpoint the index if it follows the binlog by GTID (see
  * AbstractVectorIndex::checkpointGtids). */
 void myvector_checkpoint_index_gtids(const std::string& vecid, const MyVectorGtidSet& applied,

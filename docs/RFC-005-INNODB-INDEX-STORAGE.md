@@ -810,6 +810,32 @@ The real fix is **catch-up in memory** (Phase 2c):
    had inserted locally. Its graph then equals the primary's exactly.
 3. It restarts its stream from the new `ckpt_gtids` and continues.
 
+**As implemented (Phase 2c).** (1) Catch-up is for `online=Y` indexes; an index
+that is not online follows the primary's builds and refreshes as before.
+(2) A server has one listener stream for all its indexes, so "its stream" is that
+one. When a follower's index is brought to a new checkpoint, the listener, between
+two transactions and with its queue empty, closes the stream and chooses its start
+again as in *Resume and promotion*: the newest binlog file whose `Previous_gtids`
+is in the index's `ckpt_gtids`. One restart serves every index that a poll brought
+to a new checkpoint. The other followers' indexes have applied everything read so
+far: their skip sets take those transactions in, so they skip what is read a second
+time. File-backed online indexes skip it by position. (3) While a checkpoint is
+read to be applied, the index applies nothing, so that the dirty sets it was read
+with stay true; what it skips then is read again after the restart. (4) Between a
+checkpoint's arrival and the end of the second read, the changes after that
+checkpoint are missing from the graph: for that moment a search can miss rows it
+returned before. (5) It needs `log_replica_updates = ON` and a retained binlog file
+that starts inside `ckpt_gtids`. Without them the index follows the checkpoints
+only, and `MYVECTOR_INDEX_STATUS` says why (`Catch-up : off`). A transaction that
+the replica logged itself and that no checkpoint includes (an errant transaction)
+rules out every later file, as it does for a takeover. (6) If the chunks changed
+on the follower and the checkpoint's chunks together exceed
+`myvector_checkpoint_buffer_bytes`, the index is reloaded whole, as for a large
+checkpoint. (7) Takeover is as before: the new writer loads the stored checkpoint
+and resumes from `ckpt_gtids`, and what the follower had applied in memory goes
+with its graph. An online index that answers from the copy its writer keeps after
+a move to files (4.11) goes on catching up on top of that copy.
+
 #### Resume and promotion
 
 This applies in standalone mode too (from Phase 1): every `storage=innodb` index
@@ -1052,7 +1078,7 @@ guards against future layout changes.
 | Backups | Not included | Included |
 | GTID mode | Not required | Required (D11) |
 | Replicas, standalone mode | Build their own index | Build their own index, in their own rows |
-| Replicas, replicated mode | n/a | Follow the primary's graph; current as of its last checkpoint until catch-up (Phase 2c) |
+| Replicas, replicated mode | n/a | Follow the primary's graph; online indexes also apply the changes after its last checkpoint in memory (catch-up, Phase 2c), the others are current as of the last build or refresh |
 | Promotion, replicated mode | n/a | GR: automatic. Async: `MYVECTOR_INDEX_TAKEOVER` |
 | Redo and binlog volume | Small | Size them (§4.3.1) |
 | Disk space during a build | ~1× | ~2× until the old generation is deleted |
@@ -1199,7 +1225,8 @@ guards against future layout changes.
 3. **Phase 2b (replicated mode):** `myvector_index_replication`, `writer_uuid`
    compare-and-set, GR claim, `MYVECTOR_INDEX_TAKEOVER`, follower polling. Shipped
    together.
-4. **Phase 2c:** catch-up in memory on followers (§4.10).
+4. **Phase 2c:** catch-up in memory on followers (§4.10). Implemented for
+   `online=Y` indexes.
 5. **Phase 3:** write-volume and performance measurements, chunk-size defaults,
    docs. Decide whether `innodb` becomes the default for new indexes, and whether to
    port it to the plugin build.
@@ -1216,7 +1243,7 @@ guards against future layout changes.
 | D4 | SQL path | In-process command service with an internal locked account, short-lived sessions (§4.5). *Revised: was a client connection* |
 | D5 | Chunk sizes | Start at 4 MB (vectors) and 256 KB (links), clamped to `max_allowed_packet / 2`; tune in Phase 3 |
 | D6 | Schema name | Fixed: `myvector` |
-| D7 | Replica freshness | Keep 300 s and document the lag; catch-up in memory follows in Phase 2c (§4.10) |
+| D7 | Replica freshness | Keep 300 s; followers catch up in memory between checkpoints (Phase 2c, §4.10), and lag by the interval only where catch-up is off |
 | D8 | Promotion | GTID-based resume and skip check; ships with replicated mode (§4.10) |
 | D9 | Large checkpoints | Versioned chunks, transactions ≤ 64 MB, compare-and-set publish of `index_meta` last, snapshot reads (§4.4) |
 | D10 | Writer role | `writer_uuid` compare-and-set on every write. GR primary claims automatically; async promotion uses `MYVECTOR_INDEX_TAKEOVER`; multi-primary GR unsupported in replicated mode (§4.10). *Revised: was read_only and channel heuristics* |

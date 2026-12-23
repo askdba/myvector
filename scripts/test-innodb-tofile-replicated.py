@@ -17,7 +17,8 @@ stored in InnoDB in replicated mode at the start.
   T4. A replica restarted during the retention period keeps its files; one
       that was stopped before the move and started during it writes them.
   T5. An online=Y index: P serves it from its files and applies changes;
-      the replicas keep answering from the stored copy and say why; a build
+      the replicas keep answering from the stored copy, with the later
+      changes applied in memory, and say why; a build
       on R1 gives it an online index on its own files, and leaves the row.
   T6. A round trip: back to InnoDB during the period. The replicas follow
       the new generation and their files are gone. A replica that did not
@@ -338,6 +339,10 @@ def main():
         on.delete(30)
         wait_for(lambda: index_rows(P, on) == table_rows(P, on), 60)
         okp, dp = mg.matches_table(P, on)
+        # The copy is the graph; the changes after it are applied to it in
+        # memory from R1's own binlog (catch-up, Phase 2c).
+        caught_up(P, R1)
+        wait_for(lambda: index_rows(R1, on) == table_rows(P, on), 60)
         st1 = status(R1, on)
         b1 = ann(R1, on, probe_vectors())
         record("T5 online=Y: P serves it from its files and applies later changes",
@@ -346,7 +351,8 @@ def main():
                f"{out.strip()!r}; storage {storage(P, on)}; {dp}")
         record("T5 the replicas keep answering from the stored copy and say what to do",
                storage(R1, on) == "innodb" and storage(R2, on) == "innodb"
-               and b1 is not None and index_rows(R1, on) == ROWS
+               and b1 is not None and index_rows(R1, on) == table_rows(P, on)
+               and "Catch-up : on" in st1
                and "MYVECTOR_INDEX_BUILD" in st1 and not files(R1, on),
                f"R1: storage {storage(R1, on)}, {index_rows(R1, on)} rows, searches "
                f"{'answer' if b1 is not None else 'fail'}; status: "

@@ -225,15 +225,22 @@ public:
         std::vector<std::pair<size_t, std::string>> upper;           ///< by node
         Position at;  ///< the position the delta leads to
         size_t bytes = 0;
+        std::string gtids;  ///< the transactions that checkpoint includes
     };
     /* Ok; Unchanged: nothing published after `from`; NotReady: replication
      * has not brought all of the last checkpoint's rows yet (*err says how
      * many); TooLarge: more than max_bytes, load the index whole; Reload: not
      * the generation at `from` any more, or not active; Failed: a row fails
-     * its CRC; Unavailable: it could not be read. */
+     * its CRC; Unavailable: it could not be read.
+     * local: nodes the follower changed in memory since `from` (catch-up,
+     * 4.10). The chunks and upper rows holding them are read as well, in
+     * their newest version up to the published checkpoint, so that applying
+     * the delta leaves nothing of those changes. Its upper_nodes must name
+     * only nodes that have upper levels (each has a row). Reload also if one
+     * of these is not stored. */
     enum class DeltaStatus { Ok, Unchanged, NotReady, TooLarge, Reload, Failed, Unavailable };
     virtual DeltaStatus loadDelta(const std::string& name, const Position& from,
-                                  size_t max_bytes, StoredDelta* out,
+                                  size_t max_bytes, const Delta& local, StoredDelta* out,
                                   std::string* err) = 0;
 
     /* *problem: "" if this server can follow indexes another server writes,

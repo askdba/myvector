@@ -78,6 +78,11 @@
 #                                       Replication member (RFC-005 4.10, not
 #                                       supported yet); standalone mode and
 #                                       storage=file are not affected
+#   scripts/test-innodb-catchup.py     catch-up in memory on followers (RFC-005
+#                                       Phase 2c): a replica's index has the rows
+#                                       written after the primary's last
+#                                       checkpoint, across a new checkpoint, a
+#                                       restart and a takeover
 #   scripts/test-knn-online.py          online (binlog) updates follow online=Y for
 #                                       KNN indexes too, and online=y is accepted
 #                                       for HNSW (#287)
@@ -182,7 +187,8 @@ jobs:
                    "test-innodb-replicated.py" "test-innodb-takeover.py" \
                    "test-innodb-migrate-replicated.py" \
                    "test-innodb-tofile-replicated.py" \
-                   "test-innodb-replicated-gr.py"; do
+                   "test-innodb-replicated-gr.py" \
+                   "test-innodb-catchup.py"; do
             read -r -a T <<< "$t"
             echo "::group::${t} (${KIND} ${MYSQL_VERSION})"
             if python3 "scripts/${T[0]}" "${ARGS[@]}" "${T[@]:1}"; then
