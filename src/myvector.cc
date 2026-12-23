@@ -6373,6 +6373,8 @@ PLUGIN_EXPORT bool myvector_is_valid_init(UDF_INIT* initid,
                "Usage : myvector_is_valid(<vector>,<dim>)");
         return true;
     }
+    /* The dimension is read as an integer below, whatever type was passed. */
+    args->arg_type[1] = INT_RESULT;
     return false;
 }
 
@@ -6381,6 +6383,10 @@ PLUGIN_EXPORT long long myvector_is_valid(UDF_INIT*,
                                           UDF_ARGS* args,
                                           unsigned char*,
                                           unsigned char*) {
+    /* A NULL dimension matches no vector */
+    if (!args->args[1]) {
+        return 0;
+    }
     long long dim = *((long long*)args->args[1]);
 
     /* A NULL vector OR a zero-dimension vector is not valid */
@@ -6395,6 +6401,16 @@ PLUGIN_EXPORT long long myvector_is_valid(UDF_INIT*,
         return 0;
     }
 
+#if MYSQL_VERSION_ID >= 90000
+    /* A native VECTOR value is the floats alone: there is no metadata and no
+       checksum after them (MYVECTOR_COLUMN_EXTRA_LEN is 0), so the length is
+       all there is to check. Reading the last float as a checksum made every
+       vector invalid here. */
+    if (args->lengths[0] % sizeof(FP32) != 0) {
+        return 0;
+    }
+    return 1;
+#else
     ha_checksum cksum1;
     char* raw = args->args[0];
 
@@ -6411,6 +6427,7 @@ PLUGIN_EXPORT long long myvector_is_valid(UDF_INIT*,
     }
 
     return 1;  // success
+#endif
 }
 
 PLUGIN_EXPORT void myvector_is_valid_deinit(UDF_INIT*) {}
