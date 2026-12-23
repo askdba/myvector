@@ -214,7 +214,10 @@ Moving an index back to files: on the primary, `CALL mysql.MYVECTOR_INDEX_MIGRAT
 
 An `online=Y` index is the exception: a replica cannot write it to its own files yet. It keeps answering from the primary's copy until that is removed; build the index on the replica (`MYVECTOR_INDEX_BUILD` there) before then. A replica that was not running or not replicating for the whole time does not load the index afterwards, whatever its kind, until it is built there.
 
-Not available in this mode yet: Group Replication.
+Not available in this mode yet: Group Replication. A server that is a member of a group (any state but `OFFLINE` in `performance_schema.replication_group_members`) refuses to build, load, checkpoint or drop `storage=innodb` indexes while `myvector_index_replication = ON`, with `myvector_index_replication=ON does not support Group Replication yet`. On a group:
+
+- New indexes: use `storage=file`. Or leave `myvector_index_replication` at `OFF` on every member: each member then keeps its own index rows, and only a member that is not read-only (the primary) can hold `storage=innodb` indexes.
+- An index already stored in replicated mode: move it to files (`CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`) **before** the servers form a group. Inside the group its stored rows can't be changed or removed, so neither a rebuild with `storage=file` nor `myvector_index_replication = OFF` gives the index back. Don't take one member out of a running group to do the move there: the move is written to that server's binary log only, and a member with transactions the group does not have can't join again by distributed recovery (it would have to be cloned from another member). If a group already has such indexes, stop Group Replication on every member, do the move on the server that writes the index, and form the group again from that server.
 
 ### Moving an index between files and InnoDB
 

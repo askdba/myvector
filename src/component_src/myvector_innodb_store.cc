@@ -425,6 +425,12 @@ bool session_setup(Session& s, std::string* err) {
            s.exec("SET SESSION innodb_lock_wait_timeout = 120", err);
 }
 
+/* How server_problem()'s refusal of a Group Replication member begins: a
+ * rule, not a failure to read the storage (load_in() tells them apart). Short
+ * enough for MYVECTOR_INDEX_LOAD to print whole. */
+const char kGroupRefusal[] =
+    "myvector_index_replication=ON does not support Group Replication yet";
+
 /* writes: the caller is about to write index rows. In standalone mode every
  * use of a stored index does (a load makes this server its writer), so a
  * read-only server is refused outright; in replicated mode a read-only server
@@ -445,6 +451,23 @@ std::string server_problem(Session& s, bool writes, bool logged = true) {
                    " is on (RFC-005 D13); use storage=file on this server";
         return "";
     }
+    /* Replicated mode has no Group Replication support yet (RFC-005 4.10: the
+     * primary's claim of writer_uuid after a primary change, the refusal in
+     * multi-primary mode). Without it the indexes of a group would stop being
+     * checkpointed at the first primary change, with nothing to say so; so a
+     * member of a group is refused here, for reads too, whatever its role. A
+     * server that has the plugin but has not started it is OFFLINE. */
+    std::string member;
+    if (!scalar(s,
+                "SELECT MEMBER_STATE FROM performance_schema.replication_group_members "
+                "WHERE MEMBER_ID = @@GLOBAL.server_uuid AND MEMBER_STATE <> 'OFFLINE' "
+                "LIMIT 1",
+                &member, &err))
+        return "this server's Group Replication state could not be read (" + err +
+               "); run sql/myvector_install_component.sql again";
+    if (!member.empty())
+        return std::string(kGroupRefusal) + " (this member is " + member +
+               "); use storage=file for new indexes (see docs/usage.md)";
     if (!writes)
         return "";
     if (ro == "1" || sro == "1")
@@ -1967,7 +1990,10 @@ private:
         std::string problem = server_problem(s, !g_replicated);
         if (!problem.empty()) {
             *e = problem;
-            return LoadStatus::Unavailable;
+            /* The stored index is sound and so is the one in memory. */
+            return problem.compare(0, sizeof(kGroupRefusal) - 1, kGroupRefusal) == 0
+                       ? LoadStatus::Refused
+                       : LoadStatus::Unavailable;
         }
         // One snapshot for every read below (REPEATABLE READ, set above).
         if (!s.exec("START TRANSACTION WITH CONSISTENT SNAPSHOT", e))
