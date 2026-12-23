@@ -21,6 +21,8 @@ jobs:
     # (refs/tags/v*). The version-tag guard stops a branch / non-version-tag
     # dispatch from overwriting the mutable public plugin tags
     # (mysql8.0/8.4/9.7/latest). A dry_run dispatch builds and tests without pushing.
+    # A release-candidate tag (v1.26.12-rc1) publishes under its own tags only;
+    # see "Choose the image tag suffix".
     if: >-
       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.dry_run)
@@ -186,6 +188,25 @@ jobs:
               bash scripts/smoke-readme.sh "myvector-smoke:${{ matrix.mysql-version }}-${arch}"
           done
 
+      # A tag with a suffix (v1.26.12-rc1) is a release candidate. Its images
+      # get that tag as a suffix (mysql8.4-v1.26.12-rc1) and the public tags
+      # (mysqlX.Y, mysqlX.Y-component, mysql26.10, latest) stay on the last
+      # final release.
+      - name: Choose the image tag suffix
+        id: tags
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          suffix=""
+          if [ "$REF_TYPE" = tag ]; then
+            case "$REF_NAME" in
+              v*-*) suffix="-$REF_NAME" ;;
+            esac
+          fi
+          echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
+          echo "Image tag suffix: '${suffix}'"
+
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -202,13 +223,13 @@ jobs:
           # Never push on a dry_run dispatch — build only, to prove the pipeline.
           push: ${{ !inputs.dry_run }}
           tags: |
-            ghcr.io/${{ github.repository }}:mysql${{ matrix.mysql-version }}
-            ghcr.io/${{ github.repository }}:mysql${{ matrix.mysql-release }}
+            ghcr.io/${{ github.repository }}:mysql${{ matrix.mysql-version }}${{ steps.tags.outputs.suffix }}
+            ghcr.io/${{ github.repository }}:mysql${{ matrix.mysql-release }}${{ steps.tags.outputs.suffix }}
           build-args: |
             MYSQL_VERSION=${{ matrix.mysql-release }}
 
       - name: Tag and push latest
-        if: matrix.mysql-version == '8.0'
+        if: matrix.mysql-version == '8.0' && steps.tags.outputs.suffix == ''
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -313,6 +334,25 @@ jobs:
               bash scripts/smoke-readme.sh "myvector-component-smoke:${{ matrix.mysql-version }}-${arch}"
           done
 
+      # A tag with a suffix (v1.26.12-rc1) is a release candidate. Its images
+      # get that tag as a suffix (mysql8.4-v1.26.12-rc1) and the public tags
+      # (mysqlX.Y, mysqlX.Y-component, mysql26.10, latest) stay on the last
+      # final release.
+      - name: Choose the image tag suffix
+        id: tags
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          suffix=""
+          if [ "$REF_TYPE" = tag ]; then
+            case "$REF_NAME" in
+              v*-*) suffix="-$REF_NAME" ;;
+            esac
+          fi
+          echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
+          echo "Image tag suffix: '${suffix}'"
+
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -329,7 +369,7 @@ jobs:
           # Never push on a dry_run dispatch — build only, to prove the pipeline.
           push: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
           tags: |
-            ghcr.io/${{ github.repository }}:${{ matrix.image-tag }}
-            ghcr.io/${{ github.repository }}:${{ matrix.release-image-tag }}
+            ghcr.io/${{ github.repository }}:${{ matrix.image-tag }}${{ steps.tags.outputs.suffix }}
+            ghcr.io/${{ github.repository }}:${{ matrix.release-image-tag }}${{ steps.tags.outputs.suffix }}
           build-args: |
             MYSQL_VERSION=${{ matrix.mysql-release }}
