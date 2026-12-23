@@ -968,6 +968,32 @@ run_lifecycle_reload_persistence() {
   cleanup_container
 }
 
+# 0 if the binlog listener thread is running: it opens a new dump connection within
+# $1 seconds. One look at the processlist cannot tell (#264). A running listener
+# reconnects every few seconds when idle (its 1s read timeout races the server's 1s
+# heartbeat), and has no dump session for up to 200ms when a binlog event is written
+# just then. A stopped listener's last dump session stays in the processlist for a
+# second or two, until the server writes to it. So this ends the dump sessions that
+# are older than its own first session and waits for a newer one.
+listener_reconnects() {
+  local FLOOR NEWER ID
+  local DEADLINE=$(( $(date +%s) + $1 ))
+  FLOOR=$(mq -N -e "SELECT CONNECTION_ID();" 2>/dev/null | LC_ALL=C tr -d '[:space:]')
+  [[ -n "$FLOOR" ]] || return 1
+  while :; do
+    NEWER=$(mq -N -e "SELECT COUNT(*) FROM information_schema.processlist
+                      WHERE COMMAND LIKE 'Binlog Dump%' AND ID > ${FLOOR};" 2>/dev/null | LC_ALL=C tr -d '[:space:]')
+    [[ "${NEWER:-0}" -gt 0 ]] && return 0
+    [[ $(date +%s) -ge $DEADLINE ]] && return 1
+    # Inside the loop: a connection opened before FLOOR may reach Binlog Dump later.
+    for ID in $(mq -N -e "SELECT ID FROM information_schema.processlist
+                          WHERE COMMAND LIKE 'Binlog Dump%' AND ID < ${FLOOR};" 2>/dev/null); do
+      mq -e "KILL ${ID};" 2>/dev/null || true
+    done
+    sleep 0.2
+  done
+}
+
 run_lifecycle_binlog_cleanup() {
   local VER="$1" COMP_DIR="$2"
   echo "  [Lifecycle 3.4] MYVECTOR_BINLOG_STOP ends the listener's sessions; UNINSTALL then succeeds ($VER)"
@@ -993,15 +1019,14 @@ run_lifecycle_binlog_cleanup() {
   # Stopping the listener turns off online updates for every index: a user without
   # CONNECTION_ADMIN must be refused, and the listener must keep running.
   mq -e "CREATE USER IF NOT EXISTS lc_plain@'%' IDENTIFIED BY 'lc_plain_pw';" 2>/dev/null
-  local DENY_OUT DENY_LEFT
+  local DENY_OUT DENY_ALIVE=yes
   DENY_OUT=$(docker exec -e MYSQL_PWD=lc_plain_pw "$CONTAINER" \
     mysql -ulc_plain -h 127.0.0.1 -e "SELECT myvector_binlog_stop();" 2>&1 || true)
-  DENY_LEFT=$(mq -N -e "SHOW PROCESSLIST;" 2>/dev/null \
-    | { grep -iE "binlog|slave|replica" || true; } | wc -l | LC_ALL=C tr -d '[:space:]')
-  if echo "$DENY_OUT" | grep -q "requires the CONNECTION_ADMIN privilege" && [[ "$DENY_LEFT" -gt 0 ]]; then
+  listener_reconnects 15 || DENY_ALIVE=no
+  if echo "$DENY_OUT" | grep -q "requires the CONNECTION_ADMIN privilege" && [[ "$DENY_ALIVE" == yes ]]; then
     pass "myvector_binlog_stop() refused without CONNECTION_ADMIN; listener still running"
   else
-    fail "myvector_binlog_stop() without CONNECTION_ADMIN: '${DENY_OUT}', binlog sessions left: ${DENY_LEFT}"
+    fail "myvector_binlog_stop() without CONNECTION_ADMIN: '${DENY_OUT}', listener still running: ${DENY_ALIVE} (no new dump connection within 15s means it stopped)"
   fi
 
   # The listener's server session holds a reference to the component's
