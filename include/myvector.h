@@ -277,6 +277,14 @@ public:
     /* getBaseGtids - false if the index has no base set (not built or loaded). */
     virtual bool getBaseGtids(MyVectorGtidSet* /* out */) { return false; }
 
+    /* setBuiltGtids / getBuiltGtids - for an index that does not follow the
+     * binlog by GTID: the server's executed set when the index was last built
+     * or refreshed (text form; "" or unparsable is "not known"). It is kept
+     * with an index stored in InnoDB, so a reloaded index can still tell a
+     * DROP of its table that came after its build from one before (#333). */
+    virtual void setBuiltGtids(const std::string& /* text */) {}
+    virtual bool getBuiltGtids(MyVectorGtidSet* /* out */) { return false; }
+
     /* onlineInsert / onlineDelete - apply a row change from the binlog. With a
      * GTID, a usesGtids() index applies it only if that transaction is not in
      * its base set; the decision is made under the same lock a load or build

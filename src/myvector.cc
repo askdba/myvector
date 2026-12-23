@@ -850,6 +850,8 @@ public:
     bool usesGtids() override { return m_incrUpdates && isInnoDB(); }
     bool setBaseGtids(const std::string& text) override;
     bool getBaseGtids(MyVectorGtidSet* out) override;
+    void setBuiltGtids(const std::string& text) override;
+    bool getBuiltGtids(MyVectorGtidSet* out) override;
     bool onlineInsert(const MyVectorGtid* gtid, VectorPtr vec, int dim,
                       KeyTypeInteger id) override;
     bool onlineDelete(const MyVectorGtid* gtid, KeyTypeInteger id) override;
@@ -1078,6 +1080,11 @@ private:
     std::mutex m_gtidMutex;
     MyVectorGtidSet m_baseGtids;
     bool m_baseKnown{false};
+    /* An index that is not usesGtids(): the executed set at its last build or
+     * refresh, or the one stored with it in InnoDB (#333). Under m_gtidMutex. */
+    MyVectorGtidSet m_builtGtids;
+    bool m_builtKnown{false};
+    std::string builtGtidsText();
     bool skipsGtid(const MyVectorGtid* gtid);
     /* m_writeGate - online row changes hold it shared, a save or checkpoint
      * into InnoDB exclusively, so the rows written are one state of the graph.
@@ -1247,6 +1254,8 @@ bool HNSWMemoryIndex::initGraph() {
         std::lock_guard<std::mutex> l(m_gtidMutex);
         m_baseGtids.clear();
         m_baseKnown = false;
+        m_builtGtids.clear();
+        m_builtKnown = false;
     }
     m_storePos = IndexStore::Position();
     m_needFullSave = false;
@@ -1266,6 +1275,19 @@ void HNSWMemoryIndex::getCheckPointString(string& ckstr) {
         getLastUpdateCoordinates(binlogFile, binlogPos);
         ss << "Checkpoint:binlog:" << binlogFile << ":" << binlogPos;
     } else {
+        /* The position of the last build or refresh, so an index reloaded
+         * from these files still knows it (#333). Before the timestamp, which
+         * stays the text after the last ':' as earlier versions read it. Left
+         * out if there is none, or if the name could push the status record
+         * past its 256 bytes. */
+        string binlogFile;
+        size_t binlogPos = 0;
+
+        getLastUpdateCoordinates(binlogFile, binlogPos);
+        if (!binlogFile.empty() && binlogFile != "zzzzzz.bin" &&
+            binlogFile.length() <= 100 &&
+            binlogFile.find_first_of(",;=|") == string::npos)
+            ss << "Built:binlog:" << binlogFile << ":" << binlogPos << ";";
         ss << "Checkpoint:timestamp:" << getUpdateTs();
     }
     ckstr = ss.str();
@@ -1860,6 +1882,18 @@ bool HNSWMemoryIndex::loadFromFiles(const string& path, bool requireSaved) {
             ts = atol(ckid.substr(ckid.rfind(":") + 1).c_str());
             MYVEC_LOG_DEBUG("load index checkpoint ts = %lu.", ts);
             setUpdateTs(ts);
+            /* Built:binlog:<file>:<pos>;Checkpoint:timestamp:<ts> (#333) */
+            static const string kBuilt = "Built:binlog:";
+            size_t b = ckid.find(kBuilt);
+            size_t e = (b == string::npos) ? string::npos : ckid.find(';', b);
+            if (e != string::npos) {
+                string built = ckid.substr(b + kBuilt.length(), e - (b + kBuilt.length()));
+                size_t c = built.rfind(':');
+                if (c != string::npos && c > 0 && c + 1 < built.length() &&
+                    built.find_first_not_of("0123456789", c + 1) == string::npos)
+                    setLastUpdateCoordinates(built.substr(0, c),
+                                             strtoull(built.c_str() + c + 1, nullptr, 10));
+            }
         } else if (ckid.find("Checkpoint:binlog") != string::npos) {
             // ckptid=Checkpoint:binlog:binlog.000516:6761
             size_t p1 = ckid.rfind(":");
@@ -2190,7 +2224,7 @@ bool HNSWMemoryIndex::saveToStore() {
      * same generation again. */
     if (m_storedOnce && !m_isDirty)
         return true;
-    return saveToStoreAs("");
+    return saveToStoreAs(builtGtidsText());
 }
 
 /* How many groups of `size` consecutive node ids the sorted ids fall in. */
@@ -2361,6 +2395,20 @@ bool HNSWMemoryIndex::installFromStore(StoreRead* r, bool requireSaved) {
             std::lock_guard<std::mutex> l(m_gtidMutex);
             m_baseGtids = base;
             m_baseKnown = usesGtids() && !pos.follower;
+            /* An index that does not follow the binlog by GTID was stored
+             * with the executed set of its build (#333); "" before that. */
+            m_builtKnown = !usesGtids() && !r->gtids.empty() &&
+                           m_builtGtids.parse(r->gtids) && !m_builtGtids.empty();
+            if (!m_builtKnown)
+                m_builtGtids.clear();
+        }
+        /* The stored set is this graph's; a position left in memory by an
+         * earlier build of this index here is another graph's, and the DROP
+         * check would go by it first. */
+        if (!usesGtids() && !r->gtids.empty()) {
+            MyVectorGtidSet stored;
+            if (getBuiltGtids(&stored))
+                setLastUpdateCoordinates("zzzzzz.bin", 99999999999);
         }
         return true;
     }
@@ -3397,6 +3445,8 @@ HNSWMemoryIndex::Switch HNSWMemoryIndex::switchBackend(bool to_innodb,
                 return Switch::kLater;
             }
             gtids = at->applied.toString();
+        } else {
+            gtids = builtGtidsText();
         }
         m_innodb = true;
         if (!saveToStoreAs(gtids, /* from_file = */ true)) {
@@ -3737,6 +3787,30 @@ bool HNSWMemoryIndex::setBaseGtids(const std::string& text) {
     m_baseGtids = set;
     m_baseKnown = true;
     return true;
+}
+
+void HNSWMemoryIndex::setBuiltGtids(const std::string& text) {
+    MyVectorGtidSet set;
+    bool known = !text.empty() && set.parse(text) && !set.empty();
+    std::lock_guard<std::mutex> l(m_gtidMutex);
+    m_builtKnown = known;
+    if (known)
+        m_builtGtids = std::move(set);
+    else
+        m_builtGtids.clear();
+}
+
+bool HNSWMemoryIndex::getBuiltGtids(MyVectorGtidSet* out) {
+    std::lock_guard<std::mutex> l(m_gtidMutex);
+    if (!m_builtKnown)
+        return false;
+    *out = m_builtGtids;
+    return true;
+}
+
+std::string HNSWMemoryIndex::builtGtidsText() {
+    std::lock_guard<std::mutex> l(m_gtidMutex);
+    return m_builtKnown ? m_builtGtids.toString() : std::string();
 }
 
 bool HNSWMemoryIndex::getBaseGtids(MyVectorGtidSet* out) {
@@ -6570,7 +6644,9 @@ std::vector<string> myvector_evict_dropped(const string& db,
      *   includes: built before the DROP unless that set includes it (#320).
      * - Any other index, online or not, records the binlog position of its
      *   build (BuildMyVectorIndexSQL); one never built keeps the "never"
-     *   sentinel and is left alone. Evict by that position, not by online=Y:
+     *   sentinel and is left alone. A reloaded index has the position from its
+     *   files, or from InnoDB the executed set of its build (#333). Evict by
+     *   that position, not by online=Y:
      *   a non-online index of a dropped table would otherwise stay searchable
      *   under a recreated table's name (#288 review). */
     auto builtBeforeDrop = [&](AbstractVectorIndex* vi) {
@@ -6584,6 +6660,14 @@ std::vector<string> myvector_evict_dropped(const string& db,
         string builtFile;
         size_t builtPos = 0;
         vi->getLastUpdateCoordinates(builtFile, builtPos);
+        if (builtFile == "zzzzzz.bin") {
+            /* No position: never built, or reloaded from InnoDB, which keeps
+             * the executed set of the build instead (#333). Without that set,
+             * or for a DROP with no GTID, the index stays. */
+            MyVectorGtidSet built;
+            return vi->getBuiltGtids(&built) && gtid != nullptr && gtid->valid() &&
+                   !built.contains(*gtid);
+        }
         return isAfter(binlogfile, binlogpos, builtFile, builtPos);
     };
     std::vector<string> dropped;
