@@ -137,6 +137,9 @@ jobs:
       run: |
         ./scripts/build-component.sh "${{ matrix.mysql-tag }}" "$(pwd)/mysql-server"
 
+    - name: Check exported symbols (no service placeholders, SONAME UDFs present)
+      run: ./scripts/check-component-symbols.sh build/component/libmyvector_component.so
+
     - name: Upload Component Artifact
       uses: actions/upload-artifact@v4
       with:
@@ -161,6 +164,9 @@ jobs:
     - name: Build component inside mysql:9.7 LTS container
       run: chmod +x scripts/build-component-9.7-docker.sh && ./scripts/build-component-9.7-docker.sh mysql-9.7.0
 
+    - name: Check exported symbols (no service placeholders, SONAME UDFs present)
+      run: ./scripts/check-component-symbols.sh build/component/libmyvector_component.so
+
     - name: Upload Component Artifact
       uses: actions/upload-artifact@v4
       with:
@@ -183,6 +189,9 @@ jobs:
 
     - name: Build component inside mysql:26.10 container
       run: chmod +x scripts/build-component-26.10-docker.sh && ./scripts/build-component-26.10-docker.sh mysql-26.10.0
+
+    - name: Check exported symbols (no service placeholders, SONAME UDFs present)
+      run: ./scripts/check-component-symbols.sh build/component/libmyvector_component.so
 
     - name: Upload Component Artifact
       uses: actions/upload-artifact@v4

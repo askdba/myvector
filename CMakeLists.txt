@@ -156,6 +156,22 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     " -static-libstdc++ -static-libgcc")
 endif()
 
+# Keep the service placeholders (mysql_service_<name>) out of the dynamic symbol
+# table: mysqld exports globals with some of the same names, and an exported
+# placeholder would resolve to mysqld's pointer when the library is loaded
+# (#301). Hidden visibility for the whole target is not an option: the UDFs
+# created with CREATE FUNCTION ... SONAME are looked up by name. The macOS
+# linker has no version scripts, and its two-level namespace does not resolve
+# a library's own symbols to the executable's.
+if(UNIX AND NOT APPLE)
+  set(MYVECTOR_COMPONENT_VERSION_SCRIPT
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/component_src/myvector_component.ver")
+  set_property(TARGET myvector_component APPEND_STRING PROPERTY LINK_FLAGS
+    " -Wl,--version-script=\"${MYVECTOR_COMPONENT_VERSION_SCRIPT}\"")
+  set_property(TARGET myvector_component APPEND PROPERTY LINK_DEPENDS
+    "${MYVECTOR_COMPONENT_VERSION_SCRIPT}")
+endif()
+
 # Install: shared library and component manifest
 install(TARGETS myvector_component
   LIBRARY DESTINATION lib/plugin
