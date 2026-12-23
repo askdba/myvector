@@ -161,6 +161,9 @@ jobs:
             artifacts/**/*.tar.gz
             artifacts/checksums.txt
           generate_release_notes: true
+          # A tag with a suffix (v1.26.12-rc1) is a release candidate: a
+          # prerelease, which GitHub never shows as the latest release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
 
   # Start the Docker image publish. docker-publish.yml used to listen for this workflow
   # via workflow_run, but that trigger has never fired for a release tag, so images had
