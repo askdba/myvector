@@ -220,8 +220,8 @@ A failover, step by step:
 3. **`CALL mysql.MYVECTOR_INDEX_TAKEOVER();`** on it, and read the result, one line for each index:
     - `resumed from generation G, checkpoint N`: an online index. The row changes made on the old primary after that checkpoint are applied from this server's binary log.
     - `writer, not online (...)`: this server builds and refreshes the index from now on.
-    - `needs MYVECTOR_INDEX_BUILD: ...`: searches on the index fail with "not loaded" until it is built here.
-    - `not resumed yet: the binlog listener is still starting ...`: the index is not lost. The listener loads it by itself (a large index takes longer to load than the call waits); look at `MYVECTOR_INDEX_STATUS` after a while.
+    - `needs MYVECTOR_INDEX_BUILD: ...`: the index has to be built on this server. In most cases it is not loaded, and searches on it fail with "not loaded" until it is built. One case is different: with `online index updates are off on this server` the index is loaded and answers searches, but nothing applies new row changes to it. Look at `MYVECTOR_BINLOG_STATUS` and the error log before sending searches to it.
+    - `not resumed yet: the binlog listener is still starting ...`: the index is not lost. The listener loads it by itself (a large index takes longer to load than the call waits); look at `MYVECTOR_INDEX_STATUS` after a while. If the line ends with `Its last load failed: ...`, waiting may not help: the listener may already have passed this index. Read that error, and `MYVECTOR_INDEX_STATUS` and the error log; if the index stays not loaded, build it with `MYVECTOR_INDEX_BUILD`.
 
     The last line is `This server now writes the index rows (N taken over). ...`. Calling the procedure a second time is harmless: it reports `(0 taken over)` and the same indexes. The call restarts the binlog listener, which reads the connection settings in `myvector.cnf` again; it does not put in force an edited value of a setting that is read when the component starts (`myvector_index_replication`, `myvector_follower_wait_timeout`, `myvector_migration_retain_seconds`, the chunk sizes). Those wait for a server restart, after a takeover too.
 
@@ -241,7 +241,7 @@ An `online=Y` index is the exception: a replica cannot write it to its own files
 Not available in this mode yet: Group Replication. A server that is a member of a group (any state but `OFFLINE` in `performance_schema.replication_group_members`) refuses to build, load, checkpoint or drop `storage=innodb` indexes while `myvector_index_replication = ON`, with `myvector_index_replication=ON does not support Group Replication yet`. On a group:
 
 - New indexes: use `storage=file`. Or leave `myvector_index_replication` at `OFF` on every member: each member then keeps its own index rows, and only a member that is not read-only (the primary) can hold `storage=innodb` indexes.
-- An index already stored in replicated mode: move it to files on the primary (`CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`) **before** Group Replication is started, and start it only when every replica has the index in its own files. A replica has it when `MYVECTOR_INDEX_STATUS` there shows `Storage : file` and no `Replication :` line for the index; for an `online=Y` index that takes a `MYVECTOR_INDEX_BUILD` on the replica (see "Moving an index back to files" above). Inside the group its stored rows can't be changed or removed, so neither a rebuild with `storage=file` nor `myvector_index_replication = OFF` gives the index back. Don't take one member out of a running group to do the move there: the move is written to that server's binary log only, and a member with transactions the group does not have can't join again by distributed recovery (it would have to be cloned from another member).
+- An index already stored in replicated mode: move it to files on the primary (`CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`) **before** Group Replication is started, and start it only when every replica has the index in its own files. A replica has it when `MYVECTOR_INDEX_STATUS` there shows `Storage : file`, no `Replication :` line and no `Not loaded :` line for the index (a replica that missed a move shows `Storage : file` too, with `Not loaded :`, and needs `MYVECTOR_INDEX_BUILD`); for an `online=Y` index that takes a `MYVECTOR_INDEX_BUILD` on the replica (see "Moving an index back to files" above). Inside the group its stored rows can't be changed or removed, so neither a rebuild with `storage=file` nor `myvector_index_replication = OFF` gives the index back. Don't take one member out of a running group to do the move there: the move is written to that server's binary log only, and a member with transactions the group does not have can't join again by distributed recovery (it would have to be cloned from another member).
 - A group that was formed with such indexes: there is no tested procedure for it in this release. On its members those indexes cannot be used.
 
 ### Moving an index between files and InnoDB
@@ -480,7 +480,11 @@ ERROR 1644 (45000): Other sessions may block UNINSTALL COMPONENT (#155): 412. Se
 ```
 
 If there are none, it stops the binlog listener (`MYVECTOR_BINLOG_STOP()`) and the script
-goes on. End the listed sessions and run the script again. Or, if you are sure, let
+goes on. That first check does not count a replica's `Binlog Dump` session; a second check,
+after the listener is stopped, does, because such a session blocks `UNINSTALL COMPONENT` too.
+So on a server with a replica connected the script stops with the same error after the
+listener is stopped, and online index updates stay off until the server is restarted. Stop
+replication on the replicas (`STOP REPLICA`) before running the script. End the listed sessions and run the script again. Or, if you are sure, let
 MyVector end them:
 
 ```sql

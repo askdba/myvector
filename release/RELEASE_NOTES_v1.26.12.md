@@ -44,6 +44,8 @@ succeed silently are now errors, and some indexes must be rebuilt.
   last checkpoint and the transactions after it are applied from the binary log. A checkpoint
   pauses online updates only while it copies what changed (up to
   `myvector_checkpoint_buffer_bytes`, default 1 GB), then writes the copy while updates continue.
+  When the changes do not fit in that buffer, online updates wait until the checkpoint is
+  written, and the error log says so.
 - **`CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'innodb' | 'file')`** moves an existing
   index between files and InnoDB without a rebuild. It can be repeated after an error or a crash
   and continues from the step it reached. `MYVECTOR_INDEX_STATUS` shows a `Migration :` line
@@ -60,7 +62,9 @@ succeed silently are now errors, and some indexes must be rebuilt.
     `MYVECTOR_INDEX_BUILD`.
   - `MYVECTOR_INDEX_MIGRATE` works in this mode in both directions, run on the primary. After a
     move to `file` the copy in InnoDB is kept for `myvector_migration_retain_seconds` (default
-    86400) while each replica writes the index to its own files.
+    86400) while each replica writes the index to its own files. An `online=Y` index is the
+    exception: a replica does not write it to its own files and needs `MYVECTOR_INDEX_BUILD`
+    before the retained copy is removed.
   - Without replicated mode, building or moving an index to `storage=innodb` while replicas are
     connected gives a warning.
 - **Chunk sizes can be set**: `myvector_index_vec_chunk_bytes` (default 4194304) and
@@ -303,6 +307,9 @@ Install, uninstall and loading:
   a statement since the install is connected (this is how MySQL treats the service the rewrite
   uses). Use `sql/myvector_uninstall_component.sql`, which stops with an error naming those
   sessions before it drops anything, or call `MYVECTOR_PREPARE_UNINSTALL(1)` to KILL them.
+  A connected replica counts as such a session, and it is found only after the binlog listener
+  has been stopped: when the script stops for that reason, online index updates stay off until
+  the server is restarted. Stop replication on the replicas before running the script.
 
 ### Installing and upgrading the SQL objects
 
@@ -356,12 +363,17 @@ The full list is in [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md). For this re
   under asynchronous replication, in the `integration-scripts` workflow. Use it where an index
   can be rebuilt if something goes wrong.
 - **Group Replication is not supported in replicated mode.** A server that is a member of a
-  group refuses every use of a `storage=innodb` index while `myvector_index_replication = ON`,
-  with `myvector_index_replication=ON does not support Group Replication yet`. On a group, use
+  group refuses to build, load, checkpoint, migrate or drop a `storage=innodb` index while
+  `myvector_index_replication = ON`, with
+  `myvector_index_replication=ON does not support Group Replication yet`. Searches are not
+  checked: an index that was loaded before the server joined a group can still answer from
+  memory, without being saved or brought up to date, so do not take a search that answers as a
+  sign that the setup works. On a group, use
   `storage=file`, or leave the setting `OFF`. An index already stored in replicated mode has to
   be moved to files with `MYVECTOR_INDEX_MIGRATE(..., 'file')` before Group Replication is
   started, and every replica must have the index in its own files by then
-  (`Storage : file` and no `Replication :` line in its `MYVECTOR_INDEX_STATUS`). For a group
+  (`Storage : file`, no `Replication :` line and no `Not loaded :` line in its
+  `MYVECTOR_INDEX_STATUS`). For a group
   that was formed with such indexes there is no tested procedure in this release: on its
   members those indexes cannot be used. The guard is tested on a group of one member only. See
   `docs/usage.md`.

@@ -40,6 +40,12 @@ workflow does not prove the 26.10 jobs passed. Open each run and read the 26.10 
   git tag -a v1.26.12-rc1 -m "Release candidate 1 for v1.26.12"
   git push origin v1.26.12-rc1
   ```
+- [ ] Accepted before pushing: the RC tag publishes like a final tag. `release.yml` matches
+  `v1.26.12-rc1`, creates a GitHub release and starts `docker-publish.yml`, which moves the
+  shared image tags (`latest`, `mysql8.0`, `mysql8.4`, `mysql9.7`, `mysql8.4-component`,
+  `mysql9.7-component`, `mysql26.10` and the exact-version tags) to the RC build, before the
+  soak. Neither workflow treats an `-rc` tag differently. If the shared tags must stay on
+  v1.26.9 during the soak, change the workflows first.
 
 ## 3) Build and CI gates
 
@@ -110,6 +116,14 @@ run explicitly. Both invocations are required for this RC.
   (binlog connection killed), 3.9 (build during a listener backlog), 3.10 (other sessions
   block UNINSTALL).
 - [ ] Exit 0 on both invocations.
+- [ ] Read the `SKIP:` lines of Phase 3 on every version; the script exits 0 with skips. Three
+  of them mean the subtest did not test what it is there for, and the run is then repeated
+  until the `PASS` line appears, or the gap is recorded as not passed:
+  - 3.9: `SKIP: build during a binlog backlog: ... (overlap not reached)`. The build did not
+    meet the listener's backlog, so #187 was not exercised.
+  - 3.4: `SKIP: binlog cleanup: no binlog listener in PROCESSLIST before UNINSTALL`. The
+    UNINSTALL check of section 6 did not run.
+  - 3.10: `SKIP: 3.10: no binlog listener running, so 'listener left running' was not checked`.
 
 ## 5) Integration scripts on 26.10 (blocking)
 
@@ -117,14 +131,17 @@ The workflow in section 3 is the gate. Run the RFC-005 scripts by hand as well o
 artifact built in section 4 if the workflow's 26.10 job was retried or flaky:
 
 ```bash
+failed=""
 for t in test-innodb-storage.py test-innodb-online.py test-innodb-migrate.py \
          test-innodb-replicated.py test-innodb-takeover.py \
-         test-innodb-migrate-replicated.py test-innodb-tofile-replicated.py; do
-  python3 "scripts/$t" --component-dir dist/component-26.10 --image mysql:26.10 || echo "FAILED: $t"
+         test-innodb-migrate-replicated.py test-innodb-tofile-replicated.py \
+         test-innodb-replicated-gr.py; do
+  python3 "scripts/$t" --component-dir dist/component-26.10 --image mysql:26.10 || failed="$failed $t"
 done
+if [ -n "$failed" ]; then echo "FAILED:$failed"; false; else echo "all scripts passed"; fi
 ```
 
-- [ ] Every script ends with `ALL PASSED`.
+- [ ] Every script ends with `ALL PASSED`, and the last line printed is `all scripts passed`.
 - [ ] Optional soak of the failover path:
   ```bash
   python3 scripts/test-innodb-takeover.py --component-dir dist/component-8.4 \
@@ -179,7 +196,7 @@ workflow makes on the RC tag.
   this run establishes it:
   ```bash
   python3 scripts/myvectorbench.py \
-      --mysql-version 26.10 --build-path component \
+      --mysql-version 26.10 --build-path component --ann-gate \
       --artifact-dir dist/component-26.10 \
       --output results/rc1-bench-component-26.10.json
   ```

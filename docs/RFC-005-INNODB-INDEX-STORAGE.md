@@ -1250,16 +1250,21 @@ Known limitations, to be revisited:
 - **As of v1.26.12, replicated mode supports no Group Replication at all.** The
   primary's automatic claim of `writer_uuid` (§4.10) is not built, so after a change
   of primary no member would checkpoint the indexes. A guard therefore refuses every
-  use of a `storage=innodb` index, reads included, while
+  operation on the stored rows of a `storage=innodb` index (build, load,
+  checkpoint, migrate, drop) while
   `myvector_index_replication = ON` on a server whose row in
   `performance_schema.replication_group_members` is in any state but `OFFLINE`, with
-  `myvector_index_replication=ON does not support Group Replication yet`. Standalone
+  `myvector_index_replication=ON does not support Group Replication yet`. A search
+  does not go through the guard: an index that was in memory before the server joined
+  a group can still answer from that graph, which nothing saves or brings up to date.
+  Standalone
   mode and file-backed indexes are not affected. An index already stored in replicated
   mode has to be moved to files before the servers form a group (`docs/usage.md`).
 - Replicated mode is experimental in v1.26.12: asynchronous replication only, tested
   with one primary and one or two replicas.
-- A follower's index is as old as the writer's last checkpoint (D7) until catch-up in
-  memory (Phase 2c) is built. <!-- phase-2c -->
+- A follower's index is as old as the last checkpoint of the writer that replication
+  has delivered to it and it has applied (D7), so replication delay adds to its age,
+  until catch-up in memory (Phase 2c) is built. <!-- phase-2c -->
 - In replicated mode a follower cannot write an `online=Y` index to its own files
   when the index is moved back to `file` (§4.11); it has to be built there.
 - Loading from InnoDB is much slower than from files (18 times at 1M × 768), mostly
@@ -1314,7 +1319,7 @@ the revision-2 design, and what the open decisions came to:
 | **D5:** start at 4 MB and 256 KB, tune in Phase 3 | Defaults kept. Both are settings (`myvector_index_vec_chunk_bytes`, `myvector_index_lnk_chunk_bytes`, 64 to 268435456), fixed for an index when it is built. Phase 3 recommended 1 MB vector chunks from one run at 1M × 768; the D2 runs at 900,000 × 128 showed no gain, so nothing was changed |
 | **D7:** 300 s, may be reopened | Kept at 300 s: for scattered updates a checkpoint costs about the same whatever it accumulated |
 | **D12:** copy dirty chunks under the pause, write after it | Built after Phase 3 measured pauses of 53 to 117 s at 1M rows with the first implementation, which wrote on the listener thread. A per-index thread writes the copy; a write set larger than `myvector_checkpoint_buffer_bytes` is still written with updates paused |
-| `myvector_checkpoint_txn_bytes` setting (§4.4) | Not a setting: transactions are limited to a fixed 64 MB |
+| `myvector_checkpoint_txn_bytes` setting (§4.4) | Not a setting: rows are batched into transactions of about 64 MB (a fixed value). A single row write larger than that is a transaction of its own, so a chunk size set above 64 MB gives larger transactions |
 | Chunks written one statement each (§4.4 step 2) | Multi-row `INSERT`s of about 1 MB of statement text; a larger chunk goes alone. `ckpt_chunks` counts rows |
 | `myvector_index_storage_default`, and `storage=file` written into the comment at creation (§4.1) | Not built. A column with no `storage=` option is file-backed; the comment is changed only by `MYVECTOR_INDEX_MIGRATE` |
 | Build reads `@@gtid_executed` before its snapshot and holds back inserts of new keys during a replay window (§4.6 step 3) | The build reads the executed set under the table lock it already takes, so there is no window to replay and no held inserts |
