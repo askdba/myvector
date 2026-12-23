@@ -14,9 +14,13 @@ One server, which becomes a group of one (bootstrap). Checks:
   G2. The member ONLINE: a build of a storage=innodb index is refused, the
       error names Group Replication, and no index row is written.
   G3. ... a load of an index stored before is refused the same way.
+  G3b. ... an index stored before the server joined can't be built again
+      with storage=file either: its stored row is replicated mode's.
   G4. ... a storage=file index is not affected.
   G5. Group Replication stopped: the stored index loads again and the refused
       build succeeds.
+  G5b. The way out for such an index: MYVECTOR_INDEX_MIGRATE to 'file' while
+      the server is out of the group; back in the group it is searched.
   G6. myvector_index_replication = OFF (standalone mode) on an ONLINE member:
       a storage=innodb index builds; the check is replicated mode's only.
 
@@ -46,7 +50,7 @@ ROWS = 200
 
 def main():
     ap = argparse.ArgumentParser()
-    mode = ap.add_mutually_exclusive_group()
+    mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--component-dir")
     mode.add_argument("--plugin-dir")
     ap.add_argument("--image", default="mysql:8.4")
@@ -110,6 +114,9 @@ def main():
         a = repl.Table(N, "t_a", ",storage=innodb")
         a.insert(ROWS)
         state = member_state()
+        d = repl.Table(N, "t_d", ",storage=innodb")
+        d.insert(ROWS)
+        outd = d.build()
         out = a.build()
         record("G1 plugin installed, not started: replicated mode works",
                state in ("OFFLINE", "(no row)") and "SUCCESS" in out and has_row(a),
@@ -125,8 +132,25 @@ def main():
                and not has_row(b),
                f"member {state}; {out[:220]}; stored: {has_row(b)}")
         out = load(a)
-        record("G3 ONLINE member: a load of a stored index is refused",
-               "SUCCESS" not in out and "Group Replication" in out, out[:220])
+        record("G3 ONLINE member: a load of a stored index is refused, with the whole "
+               "message",
+               "SUCCESS" not in out and "Group Replication" in out
+               and "docs/usage.md)" in out and "could not be read" not in out,
+               out[:260])
+        # An index stored before the server joined: its stored row can't be
+        # given up here either, so storage=file in the comment is no way out
+        # while the server is in the group (G5b is).
+        N.sql("ALTER TABLE t_d MODIFY v VARBINARY(96) NULL COMMENT "
+              f"'MYVECTOR COLUMN type=hnsw,dim={repl.DIM},size={repl.SIZE},idcol=id,"
+              "dist=L2,storage=file';")
+        out = d.build()
+        N.sql("ALTER TABLE t_d MODIFY v VARBINARY(96) NULL COMMENT "
+              f"'MYVECTOR COLUMN type=hnsw,dim={repl.DIM},size={repl.SIZE},idcol=id,"
+              "dist=L2,storage=innodb';")
+        record("G3b ONLINE member: a stored index is not rebuilt with storage=file",
+               "SUCCESS" in outd and "SUCCESS" not in out and "Group Replication" in out
+               and has_row(d),
+               f"innodb build: {outd[:40]}; file build: {out[:200]}; stored row: {has_row(d)}")
         f = repl.Table(N, "t_f", "")
         f.insert(ROWS)
         out = f.build()
@@ -138,6 +162,19 @@ def main():
         record("G5 group left: the stored index loads and the refused build succeeds",
                state == "OFFLINE" and "SUCCESS" in outl and "SUCCESS" in outb and has_row(b),
                f"member {state}; load: {outl[:60]}; build: {outb[:60]}")
+
+        # The way out for a stored index: moved to files outside the group.
+        rc, outm, errm = N.run(f"CALL mysql.MYVECTOR_INDEX_MIGRATE('{d.idx}', 'file');")
+        state = start_group()
+        rc, found, err = N.run(
+            "SELECT myvector_ann_set('vtest.t_d.v','id',(SELECT v FROM t_d WHERE id = 7),"
+            "'nn=1');")
+        record("G5b a stored index moved to files outside the group is searched in it",
+               "SUCCESS" in outm and state == "ONLINE"
+               and found.strip().strip("[]").split(",")[0].strip() == "7",
+               f"migrate: {(outm or errm)[:120]}; member {state}; search: "
+               f"{found[:40]}{err[:120]}")
+        stop_group()
 
         # ---- G6: standalone mode is not affected ----
         N.set_config(myvector_index_replication="OFF")
