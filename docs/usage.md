@@ -223,7 +223,7 @@ A failover, step by step:
     - `needs MYVECTOR_INDEX_BUILD: ...`: searches on the index fail with "not loaded" until it is built here.
     - `not resumed yet: the binlog listener is still starting ...`: the index is not lost. The listener loads it by itself (a large index takes longer to load than the call waits); look at `MYVECTOR_INDEX_STATUS` after a while.
 
-    The last line is `This server now writes the index rows (N taken over). ...`. Calling the procedure a second time is harmless: it reports `(0 taken over)` and the same indexes.
+    The last line is `This server now writes the index rows (N taken over). ...`. Calling the procedure a second time is harmless: it reports `(0 taken over)` and the same indexes. The call restarts the binlog listener, which reads the connection settings in `myvector.cnf` again; it does not put in force an edited value of a setting that is read when the component starts (`myvector_index_replication`, `myvector_follower_wait_timeout`, `myvector_migration_retain_seconds`, the chunk sizes). Those wait for a server restart, after a takeover too.
 
 4. **Send the application's writes to the new primary.**
 5. **Point the other replicas at the new primary** (`CHANGE REPLICATION SOURCE TO ...`, `START REPLICA`). When the takeover reaches a replica through replication, it goes on following the same index under its new writer, without a restart; its error log says `Index <name>: <server_uuid> writes it now (it was <server_uuid>); this server follows on.` The old primary, when it comes back, stays read-only and becomes a replica of the new primary in the same way. It gives up the changes it applied after its last checkpoint and loads the new primary's index (`... writes it now; this server follows, and gives up what it applied since its last checkpoint.`).
@@ -236,7 +236,7 @@ A failover, step by step:
 
 Moving an index back to files: on the primary, `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`. The primary writes the index to its own files and keeps the copy in InnoDB for `myvector_migration_retain_seconds` (default one day; see [Configuration](CONFIGURATION.md)). In that time each replica writes the index to its own files and switches to them, without a restart. Then the primary removes the copy. `MYVECTOR_INDEX_STATUS` on the primary shows until when it is kept.
 
-An `online=Y` index is the exception: a replica cannot write it to its own files yet. It keeps answering from the primary's copy until that is removed; build the index on the replica (`MYVECTOR_INDEX_BUILD` there) before then. A replica that was not running or not replicating for the whole time does not load the index afterwards, whatever its kind, until it is built there.
+An `online=Y` index is the exception: a replica cannot write it to its own files yet. It keeps answering from the primary's copy until that is removed; build the index on the replica (`MYVECTOR_INDEX_BUILD` there) before then. A replica that was not running or not replicating for the whole time does not load the index afterwards, whatever its kind, until it is built there. That also happens to a replica that is running with an older copy: if it was not replicating while the index went to InnoDB and back to files, the files and the graph it has are from before that, and once it replicates again and finds the stored copy already removed it stops answering from them. Searches on the index then fail there, and `MYVECTOR_INDEX_STATUS` says to run `MYVECTOR_INDEX_BUILD`.
 
 Not available in this mode yet: Group Replication. A server that is a member of a group (any state but `OFFLINE` in `performance_schema.replication_group_members`) refuses to build, load, checkpoint or drop `storage=innodb` indexes while `myvector_index_replication = ON`, with `myvector_index_replication=ON does not support Group Replication yet`. On a group:
 
@@ -248,7 +248,7 @@ Not available in this mode yet: Group Replication. A server that is a member of 
 
 `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'innodb')` moves an existing index into InnoDB without rebuilding it; `'file'` moves it back. The procedure saves the index to the new storage, changes `storage=` in the column comment with an `ALTER TABLE` run as the caller, and then removes the old copy. Searches continue while it runs. Online updates wait while the index is saved, about as long as a build's save takes.
 
-The caller needs the `ALTER` privilege on the table. Moving to InnoDB has the requirements listed above. For an online index the binlog listener must be running.
+The caller needs the `ALTER` privilege on the table. Moving to InnoDB has the requirements listed above. For an online index the binlog listener must be running. While a build of the index is running, a move is refused (`a build of this index is running on this server; try again when it has ended`), with or without replicated mode.
 
 If the procedure or the server stops part-way, call the procedure again with the same arguments; it continues from the step it reached. After a restart the index is loaded from the copy that is complete.
 

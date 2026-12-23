@@ -376,6 +376,20 @@ The full list is in [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md). For this re
 - **Moving an `online=Y` index back to files in replicated mode**: a replica cannot write such
   an index to its own files. It answers from the primary's copy until that is removed, and the
   index has to be built on each replica before then.
+- **A replica that misses a move loses the index until it is built there.** A replica that was
+  not running or not replicating while an index was moved to files, for longer than
+  `myvector_migration_retain_seconds`, does not load it afterwards. One that still has an older
+  copy in memory and in its files (the index went to InnoDB and back to files meanwhile) stops
+  answering from it at run time: searches fail and `MYVECTOR_INDEX_STATUS` says to run
+  `MYVECTOR_INDEX_BUILD`.
+- **`MYVECTOR_INDEX_MIGRATE` is refused while a build of the index is running**
+  (`a build of this index is running on this server; try again when it has ended`), in
+  standalone mode too. Call it again when the build has ended.
+- **`MYVECTOR_INDEX_TAKEOVER` does not apply edited start-only settings.**
+  `myvector_index_replication`, `myvector_follower_wait_timeout`,
+  `myvector_migration_retain_seconds` and the chunk sizes are read from `myvector.cnf` when the
+  component starts; a value edited since then is not in force after a takeover, only after a
+  server restart.
 - **Loading is slow**: at 1,000,000 × 768 a load took 36.8 s (2.0 s from files) and a clean
   restart 211 s (5.6 s). Scattered vector updates make checkpoints large: 1,000 of them rewrote
   2.5 GB there. Size `innodb_redo_log_capacity` and the buffer pool for it (`docs/usage.md`,
