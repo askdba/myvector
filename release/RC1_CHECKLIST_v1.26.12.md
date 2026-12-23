@@ -1,0 +1,238 @@
+# RC1 Checklist - v1.26.12
+
+Target RC: `v1.26.12-rc1`
+Previous release: `v1.26.9`
+RC1 tag planned: 2026-12-25. The final `v1.26.12` tag follows the RC soak and is not part of this checklist.
+Policy: minor line. Indexes stored in InnoDB (RFC-005, component only; replicated mode
+experimental), filtered search, the query rewrite on component builds, online-update and crash
+fixes, and MySQL 26.10 Innovation support (component only) in place of 26.7.
+26.10 is a **blocking** gate for this RC, as 26.7 was for v1.26.9: any 26.10 failure = No-Go.
+
+CI treats 26.10 as non-blocking (`continue-on-error` on `build-component-26-10` and
+`test-component-26-10` in `ci.yml`, `blocking: false` in `pre-release-gate.yml`), so a green
+workflow does not prove the 26.10 jobs passed. Open each run and read the 26.10 job's own result.
+
+## 1) RC1 scope lock
+
+- [ ] Confirm release scope is `v1.26.9..HEAD` on `main`:
+  ```bash
+  git fetch origin --tags
+  git log v1.26.9..origin/main --no-merges --oneline | wc -l
+  ```
+- [ ] RFC-005 scope is as decided: Phases 0, 1a, 1b, 2, 2b and the Phase 3 measurements;
+  replicated mode labelled experimental; Group Replication refused in replicated mode (PR #346); `storage=file` the default; no plugin port.
+- [ ] RFC-005 Phase 2c (catch-up in memory on followers) is in or out. If it is in, update the
+  sentences marked with the `phase-2c` HTML comment in `release/RELEASE_NOTES_v1.26.12.md` and
+  `docs/RFC-005-INNODB-INDEX-STORAGE.md`.
+- [ ] No open PR that is meant for this release is unmerged (`gh pr list --base main`).
+- [ ] The behaviour changes in `release/RELEASE_NOTES_v1.26.12.md` ("Upgrade notes / behaviour
+  changes") are accepted for a minor release.
+- [ ] Hard freeze active (only blocker fixes allowed).
+
+## 2) Branch and tag prep
+
+- [ ] Verify `main` is clean and CI is green.
+- [ ] `CHANGELOG.md` keeps the heading `## [Unreleased]` for the RC; it is dated at the final tag.
+- [ ] `release/RELEASE_NOTES_v1.26.12.md` keeps "Release date: TBD" for the RC.
+- [ ] Record HEAD commit SHA in `RC1_STATUS_v1.26.12.md`.
+- [ ] Create and push RC tag (**only after sections 3-5 pass and Go/No-Go is recorded**):
+  ```bash
+  git tag -a v1.26.12-rc1 -m "Release candidate 1 for v1.26.12"
+  git push origin v1.26.12-rc1
+  ```
+
+## 3) Build and CI gates
+
+On the RC1 commit on `main`:
+
+```bash
+gh run list --branch main --workflow ci.yml --limit 1
+gh run list --branch main --workflow integration-scripts.yml --limit 1
+gh run list --branch main --workflow pre-release-gate.yml --limit 1
+```
+
+The last two run only for commits that touch their paths. If the newest run is not for the RC1
+commit, start one:
+
+```bash
+gh workflow run integration-scripts.yml --ref main
+gh workflow run pre-release-gate.yml --ref main
+```
+
+- [ ] **MyVector CI** green, and the jobs `build-component-26-10` and `test-component-26-10`
+  each succeeded (**blocking**; they are `continue-on-error`, so check them by name).
+- [ ] **Integration scripts** green for all four jobs: `scripts (plugin 8.4)`,
+  `scripts (component 8.4)`, `scripts (component 9.7)`, `scripts (component 26.10)`
+  (**blocking**). This is the gate for RFC-005: it runs `test-innodb-storage.py`,
+  `test-innodb-online.py`, `test-innodb-migrate.py`, `test-innodb-replicated.py`,
+  `test-innodb-takeover.py`, `test-innodb-migrate-replicated.py`,
+  `test-innodb-tofile-replicated.py` and `test-innodb-replicated-gr.py`, next to the older
+  scripts.
+- [ ] **Pre-release gate** green, and the job `gate (26.10)` succeeded (**blocking**; it is
+  non-blocking in the workflow).
+- [ ] `unit-tests` job of MyVector CI green (`tests/test_myvector_options.cc`,
+  `tests/test_myvector_gtid.cc`).
+- [ ] No lint failures (**Lint Code Base**).
+
+After the RC tag is pushed:
+
+- [ ] `release.yml` triggered by the `v1.26.12-rc1` tag: `Build Component (out-of-tree)` passes
+  for 8.4.8 and 9.7.0, and the release has `myvector-component-mysql8.4.8-linux-amd64.tar.gz`,
+  `myvector-component-mysql9.7.0-linux-amd64.tar.gz` and `checksums.txt`. There is no 26.10
+  archive: 26.10 is not in the release matrix (the release notes say so).
+- [ ] `docker-publish.yml` dispatched by `release.yml`: all jobs pass and these tags are pushed
+  to GHCR:
+  - plugin: `mysql8.0`, `mysql8.0.46`, `mysql8.4`, `mysql8.4.13`, `mysql9.7`, `mysql9.7.4`,
+    `latest`;
+  - component: `mysql8.4-component`, `mysql8.4.13-component`, `mysql9.7-component`,
+    `mysql9.7.4-component`, `mysql26.10`, `mysql26.10.0`.
+
+## 4) Pre-release test gate
+
+`pre-release-test.sh` with no argument runs **8.4 and 9.7 only**; 26.10 is opt-in and must be
+run explicitly. Both invocations are required for this RC.
+
+```bash
+./scripts/build-component-8.4-docker.sh   mysql-8.4.8   dist/component-8.4
+./scripts/build-component-9.7-docker.sh   mysql-9.7.0   dist/component-9.7
+./scripts/build-component-26.10-docker.sh mysql-26.10.0 dist/component-26.10
+./scripts/pre-release-test.sh          # 8.4 + 9.7
+./scripts/pre-release-test.sh 26.10    # 26.10 (BLOCKING)
+```
+
+- [ ] Phase 1 (smoke): PASS on 8.4, 9.7, 26.10
+- [ ] Phase 2 (RFC-004 + edge cases): PASS on 8.4, 9.7, 26.10
+- [ ] Phase 3 (lifecycle regression): PASS on 8.4
+- [ ] Phase 3 (lifecycle regression): PASS on 9.7
+- [ ] Phase 3 (lifecycle regression): PASS on 26.10 (**blocking**)
+- [ ] Phase 3 subtests 3.1-3.10 all executed on every version; none aborted. New since
+  v1.26.9: 3.6 (online updates resume after a restart), 3.7 (online DELETE and UPDATE), 3.8
+  (binlog connection killed), 3.9 (build during a listener backlog), 3.10 (other sessions
+  block UNINSTALL).
+- [ ] Exit 0 on both invocations.
+
+## 5) Integration scripts on 26.10 (blocking)
+
+The workflow in section 3 is the gate. Run the RFC-005 scripts by hand as well on the 26.10
+artifact built in section 4 if the workflow's 26.10 job was retried or flaky:
+
+```bash
+for t in test-innodb-storage.py test-innodb-online.py test-innodb-migrate.py \
+         test-innodb-replicated.py test-innodb-takeover.py \
+         test-innodb-migrate-replicated.py test-innodb-tofile-replicated.py; do
+  python3 "scripts/$t" --component-dir dist/component-26.10 --image mysql:26.10 || echo "FAILED: $t"
+done
+```
+
+- [ ] Every script ends with `ALL PASSED`.
+- [ ] Optional soak of the failover path:
+  ```bash
+  python3 scripts/test-innodb-takeover.py --component-dir dist/component-8.4 \
+      --image mysql:8.4 --soak 600
+  ```
+
+## 6) Functional validation (after the images are published)
+
+- [ ] `./scripts/smoke-published-images.sh` passes for its six tags (`mysql8.0`, `mysql8.4`,
+  `mysql9.7`, `mysql8.4-component`, `mysql9.7-component`, `mysql26.10`).
+- [ ] `bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql8.4`
+- [ ] `bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql9.7`
+- [ ] `bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql26.10` (**blocking**)
+- [ ] `bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql26.10.0` (the release-named
+  tags are not in `smoke-published-images.sh`; check at least this one)
+- [ ] `./scripts/test-online-updates.sh ghcr.io/askdba/myvector:mysql8.4`
+- [ ] Component image exposes the full SQL surface (`sql/myvector_install_component.sql`),
+  including the procedures added in this release:
+  ```sql
+  SELECT ROUTINE_NAME FROM information_schema.ROUTINES
+   WHERE ROUTINE_SCHEMA = 'mysql'
+     AND ROUTINE_NAME IN ('MYVECTOR_ANN_FILTERED', 'MYVECTOR_INDEX_MIGRATE',
+                          'MYVECTOR_INDEX_TAKEOVER', 'MYVECTOR_BINLOG_STOP',
+                          'MYVECTOR_UNINSTALL_CHECK', 'MYVECTOR_PREPARE_UNINSTALL');  -- 6 rows
+  SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'myvector';  -- 4
+  ```
+- [ ] `sql/myvector_uninstall_component.sql` completes with no ERROR 3538 or 3540 on 8.4, 9.7,
+  26.10 when no other session is connected (covered by Phase 3 subtests 3.1, 3.4 and 3.10).
+- [ ] Reinstall after uninstall works (Phase 3 subtest 3.3; `test-innodb-storage.py` check 7
+  for an index stored in InnoDB).
+
+## 7) Benchmark gate (against the v1.26.9 baselines)
+
+The baselines are the `baseline.json` files on the `benchmarks` branch (`8.4/plugin`,
+`8.4/component`, `9.7/component`, `26.7/component`), promoted from `main` at `d597399` on
+GitHub runners; `release/BENCHMARK_v1.26.9.md` describes them. Only results from the same
+runner type are comparable, so the comparison that counts is the one the `myvectorbench`
+workflow makes on the RC tag.
+
+- [ ] `myvectorbench` workflow run for the `v1.26.12-rc1` tag: the compare step passes for
+  plugin 8.4, component 8.4 and component 9.7, OR each exceeded threshold is explained.
+  ```bash
+  gh run list --workflow myvectorbench.yml --limit 3
+  ```
+  Expected differences from the baselines, none of them a regression: component KNN is faster
+  (#214), the harness no longer pays a `docker exec` per query (#148), index build is faster
+  and recall higher (vectorized distances, more links per node), and component cells have the
+  query rewrite since #156, so they can report ANN QPS and recall, which their baselines lack.
+- [ ] **26.10 is not in the workflow**: `myvectorbench.yml` (both the workflow and the config
+  file) still lists 26.7, built with `scripts/build-component-26.7-docker.sh`. Run 26.10 by
+  hand on the artifact from section 4 and record the result; there is no 26.10 baseline, so
+  this run establishes it:
+  ```bash
+  python3 scripts/myvectorbench.py \
+      --mysql-version 26.10 --build-path component \
+      --artifact-dir dist/component-26.10 \
+      --output results/rc1-bench-component-26.10.json
+  ```
+- [ ] Local comparison for 8.4 and 9.7 (informational: another machine than the baselines'):
+  ```bash
+  git fetch origin benchmarks
+  git show FETCH_HEAD:8.4/component/baseline.json > results/baseline-component-8.4.json
+  python3 scripts/myvectorbench.py \
+      --mysql-version 8.4 --build-path component \
+      --artifact-dir dist/component-8.4 \
+      --output results/rc1-bench-component-8.4.json
+  python3 scripts/myvectorbench-compare.py \
+      results/baseline-component-8.4.json results/rc1-bench-component-8.4.json
+  ```
+  Repeat with `9.7`. `myvectorbench-compare.py` exits 1 when a threshold of `myvectorbench.yml`
+  is exceeded and warns when the two results come from different machines.
+- [ ] recall@10 on plugin 8.4 is not below the baseline's 0.978 by more than 0.05.
+- [ ] Record results in `RC1_STATUS_v1.26.12.md`, and whether the baselines are to be promoted
+  after the release.
+
+## 8) Concurrent stress gate (optional for RC1)
+
+```bash
+python3 scripts/bench-concurrent-stress.py \
+    --mysql-version 26.10 --build component \
+    --artifact-dir dist/component-26.10 \
+    --threads-knn 50 --threads-write 50 --threads-ann 20 \
+    --duration 60 --output results/rc1-stress-26.10.json
+```
+
+- [ ] `passed=true` in output JSON.
+
+## 9) Documentation and release notes gates
+
+- [ ] `release/RELEASE_NOTES_v1.26.12.md` reviewed and accurate; its "Upgrade notes / behaviour
+  changes" and "Known limitations" sections match what was merged last (PR #346, Phase 2c).
+- [ ] `CHANGELOG.md`, section `[Unreleased]`, reviewed.
+- [ ] `docs/DOCKER_IMAGES.md` tag table matches published tags.
+- [ ] `docs/RFC-005-INNODB-INDEX-STORAGE.md` status line and revision 3 match what ships.
+- [ ] `docs/usage.md` replicated-mode section carries the "experimental" notice.
+- [ ] No stale version references in README or docs (`grep -rn '26\.7' README.md docs/ mkdocs.yml`;
+  the remaining hits should be statements about what was verified on 26.7.0, and the benchmark
+  pages).
+- [ ] `release/POST_RC_DOCKER_SMOKE_PLAN.md` still names `mysql26.7`; read `mysql26.10` there.
+
+## 10) RC1 decision
+
+- [ ] Blocker count = 0 (including 26.10).
+- [ ] Go/No-Go review completed.
+- [ ] RC tag pushed (step 2).
+- [ ] Results recorded in `RC1_STATUS_v1.26.12.md`.
+
+## 11) Post-RC
+
+Follow `release/POST_RC_DOCKER_SMOKE_PLAN.md` on the images published for `v1.26.12-rc1` and
+record the results in `RC1_STATUS_v1.26.12.md`. The final tag is decided after the RC soak.

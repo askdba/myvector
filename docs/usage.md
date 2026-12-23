@@ -193,6 +193,9 @@ Backups: the index rows are in the `myvector` schema, not in the application's d
 
 ### Replicas: replicated mode
 
+!!! warning "Experimental in v1.26.12"
+    Replicated mode is tested with asynchronous replication, one primary and one or two replicas. Group Replication is refused (see the end of this section). Use it where an index can be rebuilt with `MYVECTOR_INDEX_BUILD` if something goes wrong, and keep `storage=file` otherwise.
+
 By default every server keeps its own copy of a `storage=innodb` index and writes it, which a read-only replica cannot do. With `myvector_index_replication = ON` in `myvector.cnf` on **every** server of the topology, the index rows are replicated instead: the primary builds and checkpoints, and replicas load the primary's index and follow its checkpoints, also when they are read-only. A replica's index is as new as the last checkpoint of the primary that replication has delivered (`myvector_checkpoint_interval`, plus the replica's delay).
 
 Requirements, on top of those above: `binlog_format = ROW`; on replicas `replica_preserve_commit_order = ON` if `replica_parallel_workers` is above 1, and no replication filter on the `myvector` schema. `MYVECTOR_INDEX_STATUS` shows `Replication : writer` or `follower of <server_uuid>`, and why a replica is not following if it is not.
@@ -210,6 +213,27 @@ The caller needs `REPLICATION_SLAVE_ADMIN`.
 
 **Stop the old primary or make it read-only first.** Two servers that both write the index rows cannot be told apart from inside the database. The call lists every index: online ones that resumed, those that are not online (`writer, not online`: this server builds and refreshes them from now on), and those that need `MYVECTOR_INDEX_BUILD` because the changes since their last checkpoint are no longer in this server's binary logs. To be able to resume, a replica that may be promoted needs `log_replica_updates = ON` and binary logs kept for longer than the checkpoint interval plus its replication delay. An old primary that rejoins as a replica follows the new one by itself. On a server copied from another one, online indexes stored in files (`storage=file`) have to be built again as well: their saved binlog position is the other server's.
 
+A failover, step by step:
+
+1. **Fence the old primary.** Stop it, or `SET GLOBAL super_read_only = ON` on it if it still runs.
+2. **Promote a replica.** Once it has applied what it received from the old primary: `STOP REPLICA; RESET REPLICA ALL;`, then `SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF;`. The takeover is refused, and changes nothing, on a read-only server (`this server is read-only (...): it can't write index rows`) and while a replication channel is still configured (`a replication channel is configured here: run STOP REPLICA and RESET REPLICA ALL first`).
+3. **`CALL mysql.MYVECTOR_INDEX_TAKEOVER();`** on it, and read the result, one line for each index:
+    - `resumed from generation G, checkpoint N`: an online index. The row changes made on the old primary after that checkpoint are applied from this server's binary log.
+    - `writer, not online (...)`: this server builds and refreshes the index from now on.
+    - `needs MYVECTOR_INDEX_BUILD: ...`: searches on the index fail with "not loaded" until it is built here.
+    - `not resumed yet: the binlog listener is still starting ...`: the index is not lost. The listener loads it by itself (a large index takes longer to load than the call waits); look at `MYVECTOR_INDEX_STATUS` after a while.
+
+    The last line is `This server now writes the index rows (N taken over). ...`. Calling the procedure a second time is harmless: it reports `(0 taken over)` and the same indexes.
+
+4. **Send the application's writes to the new primary.**
+5. **Point the other replicas at the new primary** (`CHANGE REPLICATION SOURCE TO ...`, `START REPLICA`). When the takeover reaches a replica through replication, it goes on following the same index under its new writer, without a restart; its error log says `Index <name>: <server_uuid> writes it now (it was <server_uuid>); this server follows on.` The old primary, when it comes back, stays read-only and becomes a replica of the new primary in the same way. It gives up the changes it applied after its last checkpoint and loads the new primary's index (`... writes it now; this server follows, and gives up what it applied since its last checkpoint.`).
+6. **Check.** On the new primary, `CALL mysql.MYVECTOR_INDEX_STATUS('db.table.column')` shows `Replication : writer` for every `storage=innodb` index. On each replica it shows `Replication : follower of <the new primary's server_uuid>` and `Following : generation G, checkpoint N`; `N` rises as the new primary checkpoints its own writes. On every server this names the new primary for every index:
+
+    ```sql
+    SELECT CONVERT(index_name USING utf8mb4) AS index_name, writer_uuid, ckpt_seq, ckpt_time
+      FROM myvector.index_meta WHERE state = 'active';
+    ```
+
 Moving an index back to files: on the primary, `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`. The primary writes the index to its own files and keeps the copy in InnoDB for `myvector_migration_retain_seconds` (default one day; see [Configuration](CONFIGURATION.md)). In that time each replica writes the index to its own files and switches to them, without a restart. Then the primary removes the copy. `MYVECTOR_INDEX_STATUS` on the primary shows until when it is kept.
 
 An `online=Y` index is the exception: a replica cannot write it to its own files yet. It keeps answering from the primary's copy until that is removed; build the index on the replica (`MYVECTOR_INDEX_BUILD` there) before then. A replica that was not running or not replicating for the whole time does not load the index afterwards, whatever its kind, until it is built there.
@@ -217,7 +241,8 @@ An `online=Y` index is the exception: a replica cannot write it to its own files
 Not available in this mode yet: Group Replication. A server that is a member of a group (any state but `OFFLINE` in `performance_schema.replication_group_members`) refuses to build, load, checkpoint or drop `storage=innodb` indexes while `myvector_index_replication = ON`, with `myvector_index_replication=ON does not support Group Replication yet`. On a group:
 
 - New indexes: use `storage=file`. Or leave `myvector_index_replication` at `OFF` on every member: each member then keeps its own index rows, and only a member that is not read-only (the primary) can hold `storage=innodb` indexes.
-- An index already stored in replicated mode: move it to files (`CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`) **before** the servers form a group. Inside the group its stored rows can't be changed or removed, so neither a rebuild with `storage=file` nor `myvector_index_replication = OFF` gives the index back. Don't take one member out of a running group to do the move there: the move is written to that server's binary log only, and a member with transactions the group does not have can't join again by distributed recovery (it would have to be cloned from another member). If a group already has such indexes, stop Group Replication on every member, do the move on the server that writes the index, and form the group again from that server.
+- An index already stored in replicated mode: move it to files on the primary (`CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`) **before** Group Replication is started, and start it only when every replica has the index in its own files. A replica has it when `MYVECTOR_INDEX_STATUS` there shows `Storage : file` and no `Replication :` line for the index; for an `online=Y` index that takes a `MYVECTOR_INDEX_BUILD` on the replica (see "Moving an index back to files" above). Inside the group its stored rows can't be changed or removed, so neither a rebuild with `storage=file` nor `myvector_index_replication = OFF` gives the index back. Don't take one member out of a running group to do the move there: the move is written to that server's binary log only, and a member with transactions the group does not have can't join again by distributed recovery (it would have to be cloned from another member).
+- A group that was formed with such indexes: there is no tested procedure for it in this release. On its members those indexes cannot be used.
 
 ### Moving an index between files and InnoDB
 
