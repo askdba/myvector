@@ -159,6 +159,13 @@ Crashes and memory safety:
   `mysqld` (#187).
 - **`myvector_ann_set()` with `nn=10000` over keys of 12 digits or more** wrote past its result
   buffer on the plugin (SIGSEGV) and cut the JSON short on the component.
+- **The component no longer exports its service placeholders** (#301). Three of its
+  `mysql_service_<name>` pointers had the names of globals `mysqld` exports, so loading the
+  library made `INSTALL COMPONENT` and `UNINSTALL COMPONENT` write the server's own pointers.
+  Linux builds now keep the placeholders local.
+- **`myvector_is_valid()` with a NULL dimension stopped the server, and on MySQL 9.0 and later
+  it returned 0 for every vector** (pending PR #351; remove this line if it does not merge).
+  <!-- pending-351 -->
 - **Findings of a security audit.** A NULL id or vector in a row read by `MYVECTOR_INDEX_BUILD`
   crashed the plugin; a malformed `MYVECTOR_IS_ANN(...)` threw inside the query rewrite;
   `myvector_construct()` on the plugin overflowed a buffer on an over-long number or an
