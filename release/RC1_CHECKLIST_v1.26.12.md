@@ -45,7 +45,8 @@ workflow does not prove the 26.10 jobs passed. Open each run and read the 26.10 
   git tag -a v1.26.12-rc1 -m "Release candidate 1 for v1.26.12" <recorded SHA>
   git push origin v1.26.12-rc1
   ```
-- [ ] **Precondition: PR #352 is on `main`, in the commit that is tagged.** With it, a tag with
+- [ ] **Precondition: PR #352 is in the commit that is tagged.** It is on `main` as `5aa1e57`
+  (`git merge-base --is-ancestor 5aa1e57 <recorded SHA> && echo yes` prints `yes`). With it, a tag with
   a suffix (`v1.26.12-rc1`) creates a GitHub prerelease and pushes its images under their own
   tags (`mysql8.4-v1.26.12-rc1` and so on); `latest` and the public tags stay on v1.26.9.
   Without it the RC tag publishes like a final release and moves them. Check before tagging:
@@ -282,7 +283,6 @@ python3 scripts/bench-concurrent-stress.py \
 - [ ] No stale version references in README or docs (`grep -rn '26\.7' README.md docs/ mkdocs.yml`;
   the remaining hits should be statements about what was verified on 26.7.0, and the benchmark
   pages).
-- [ ] `release/POST_RC_DOCKER_SMOKE_PLAN.md` still names `mysql26.7`; read `mysql26.10` there.
 
 ## 10) RC1 decision
 
@@ -294,7 +294,6 @@ python3 scripts/bench-concurrent-stress.py \
 ## 11) Post-RC
 
 Follow `release/POST_RC_DOCKER_SMOKE_PLAN.md` on the images published for `v1.26.12-rc1` and
-record the results in `RC1_STATUS_v1.26.12.md`. That plan is written for public tags: run its
-smoke with `TAG_SUFFIX=-v1.26.12-rc1 ./scripts/smoke-published-images.sh`, and add
-`-v1.26.12-rc1` to every image tag it names. `latest` and the public tags move at the final
-tag, which is decided after the RC soak.
+record the results in `RC1_STATUS_v1.26.12.md`. Use its release-candidate commands: the smoke
+with `TAG_SUFFIX=-v1.26.12-rc1`, and `-v1.26.12-rc1` at the end of every image tag. `latest`
+and the public tags move at the final tag, which is decided after the RC soak.
