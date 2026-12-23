@@ -54,8 +54,9 @@ succeed silently are now errors, and some indexes must be rebuilt.
   on every server of a topology, the rows of `storage=innodb` indexes are written to the binlog:
   the primary builds and checkpoints, and replicas load the primary's index and apply each of
   its checkpoints, also when they are read-only. Asynchronous replication only. A replica's index
-  is as new as the primary's last checkpoint that replication has delivered, so with the default
-  interval up to 300 seconds, plus the replica's delay, behind its table. <!-- phase-2c -->
+  is as new as the primary's last checkpoint that replication has delivered. The primary starts
+  a checkpoint every 300 seconds by default; that is the interval, not a limit on how far a
+  replica's index is behind its table. <!-- phase-2c -->
   - **`CALL mysql.MYVECTOR_INDEX_TAKEOVER()`** makes a server the writer of every
     `storage=innodb` index after a failover, or on a server restored or cloned from the primary.
     It reports for each index whether it resumed from its last checkpoint or needs
@@ -172,7 +173,7 @@ Crashes and memory safety:
   and on the component; any account that can call the function could do it. It now returns 0.
   This alone is a reason to upgrade. The same fix makes the function work on MySQL 9.0 and
   later (9.7 and 26.10), where it returned 0 for every vector: it now returns 1 when the value
-  is a whole number of floats. On 8.0 and 8.4 it keeps checking the checksum. The dimension is
+  has the given dimension and is a whole number of floats. On 8.0 and 8.4 it keeps checking the checksum. The dimension is
   read as an integer whatever type is passed (`'3'` is 3).
 - **Findings of a security audit.** A NULL id or vector in a row read by `MYVECTOR_INDEX_BUILD`
   crashed the plugin; a malformed `MYVECTOR_IS_ANN(...)` threw inside the query rewrite;
@@ -314,6 +315,13 @@ Install, uninstall and loading:
   A connected replica counts as such a session, and it is found only after the binlog listener
   has been stopped: when the script stops for that reason, online index updates stay off until
   the server is restarted. Stop replication on the replicas before running the script.
+- **Component: uninstalling v1.26.9 for the upgrade.** `sql/myvector_uninstall_component.sql`
+  of this release starts with `CALL MYVECTOR_PREPARE_UNINSTALL(0)`, a procedure that a v1.26.9
+  installation does not have, so on such a server it stops at its first statement and removes
+  nothing. Uninstall a v1.26.9 component with the `sql/myvector_uninstall_component.sql` of
+  v1.26.9, then replace the library and run this release's
+  `sql/myvector_install_component.sql`. From this release on, use the script of the installed
+  release in the same way.
 
 ### Installing and upgrading the SQL objects
 
@@ -383,8 +391,10 @@ The full list is in [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md). For this re
   `docs/usage.md`.
 - **Replica freshness in replicated mode.** A replica's index holds what the primary's last
   checkpoint held: rows written since are in the replica's table but not in its ANN results
-  until the next checkpoint arrives (`myvector_checkpoint_interval`, default 300 s, plus the
-  replica's delay). A replica's own file-backed online index follows each row.
+  until the next checkpoint arrives. `myvector_checkpoint_interval` (default 300 s) is how often
+  the primary starts one, not a bound: a checkpoint waits for the end of a running transaction
+  and for queued row changes, takes time to write, and reaches the replica after its
+  replication delay. A replica's own file-backed online index follows each row.
   <!-- phase-2c -->
 - **Read-only servers in standalone mode** (RFC-005 D13). Without replicated mode every server
   writes its own index rows, so a server with `read_only` or `super_read_only` on refuses to

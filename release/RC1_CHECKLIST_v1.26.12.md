@@ -34,10 +34,15 @@ workflow does not prove the 26.10 jobs passed. Open each run and read the 26.10 
 - [ ] Verify `main` is clean and CI is green.
 - [ ] `CHANGELOG.md` keeps the heading `## [Unreleased]` for the RC; it is dated at the final tag.
 - [ ] `release/RELEASE_NOTES_v1.26.12.md` keeps "Release date: TBD" for the RC.
-- [ ] Record HEAD commit SHA in `RC1_STATUS_v1.26.12.md`.
-- [ ] Create and push RC tag (**only after sections 3-5 pass and Go/No-Go is recorded**):
+- [ ] Record the commit SHA of `main` that the gates run on in `RC1_STATUS_v1.26.12.md`.
+- [ ] Create and push RC tag (**only after the pre-tag checks of section 3 and sections 4-5
+  pass and Go/No-Go is recorded**; the checks under "After the RC tag is pushed" in section 3,
+  and sections 6 and 7, come after the tag). Tag the recorded commit, not whatever is checked
+  out:
   ```bash
-  git tag -a v1.26.12-rc1 -m "Release candidate 1 for v1.26.12"
+  git fetch origin
+  git rev-parse origin/main        # must print the recorded SHA
+  git tag -a v1.26.12-rc1 -m "Release candidate 1 for v1.26.12" <recorded SHA>
   git push origin v1.26.12-rc1
   ```
 - [ ] **Precondition: PR #352 is on `main`, in the commit that is tagged.** With it, a tag with
@@ -140,9 +145,11 @@ run explicitly. Both invocations are required for this RC.
   (binlog connection killed), 3.9 (build during a listener backlog), 3.10 (other sessions
   block UNINSTALL).
 - [ ] Exit 0 on both invocations.
-- [ ] Read the `SKIP:` lines of Phase 3 on every version; the script exits 0 with skips. Three
+- [ ] Read the `SKIP:` lines of Phase 3 on every version; the script exits 0 with skips. Four
   of them mean the subtest did not test what it is there for, and the run is then repeated
   until the `PASS` line appears, or the gap is recorded as not passed:
+  - 3.5: `SKIP: in-flight UDF: UNINSTALL succeeded on MySQL <version>, no refusal to verify`.
+    That a refused UNINSTALL leaves the UDFs usable was not checked on that version.
   - 3.9: `SKIP: build during a binlog backlog: ... (overlap not reached)`. The build did not
     meet the listener's backlog, so #187 was not exercised.
   - 3.4: `SKIP: binlog cleanup: no binlog listener in PROCESSLIST before UNINSTALL`. The
@@ -197,6 +204,10 @@ The RC images carry the suffix `-v1.26.12-rc1`. A command without it tests v1.26
   ```
 - [ ] `sql/myvector_uninstall_component.sql` completes with no ERROR 3538 or 3540 on 8.4, 9.7,
   26.10 when no other session is connected (covered by Phase 3 subtests 3.1, 3.4 and 3.10).
+- [ ] Upgrade from v1.26.9 on a component server, as the release notes describe it: uninstall
+  with the v1.26.9 `sql/myvector_uninstall_component.sql`, replace the library, run
+  `sql/myvector_install_component.sql` of the RC, load an index built on v1.26.9 and search it.
+  No script in the repository does this; it is a manual check.
 - [ ] Reinstall after uninstall works (Phase 3 subtest 3.3; `test-innodb-storage.py` check 7
   for an index stored in InnoDB).
 
@@ -213,6 +224,10 @@ workflow makes on the RC tag.
   ```bash
   gh run list --workflow myvectorbench.yml --limit 3
   ```
+- [ ] In the component results of that run, `knn_ann_qps` is above 0 and `knn_ann_p50_ms` is
+  not null. The workflow does not pass `--ann-gate`: with the query rewrite inactive a cell
+  reports 0 and null there, and the compare step skips a metric that is null, so it can pass
+  without any ANN measurement.
   Expected differences from the baselines, none of them a regression: component KNN is faster
   (#214), the harness no longer pays a `docker exec` per query (#148), index build is faster
   and recall higher (vectorized distances, more links per node), and component cells have the
