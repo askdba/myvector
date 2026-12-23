@@ -5,6 +5,9 @@
 #   ./scripts/smoke-published-images.sh
 #   REGISTRY_IMAGE=ghcr.io/org/other ./scripts/smoke-published-images.sh
 #
+# Images of a release candidate carry its tag as a suffix (mysql8.4-v1.26.12-rc1):
+#   TAG_SUFFIX=-v1.26.12-rc1 ./scripts/smoke-published-images.sh
+#
 # Optional heavier load (Stanford subset):
 #   MYVECTOR_SMOKE_STANFORD=1 ./scripts/smoke-published-images.sh
 #
@@ -16,17 +19,18 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
 REGISTRY_IMAGE="${REGISTRY_IMAGE:-ghcr.io/askdba/myvector}"
+TAG_SUFFIX="${TAG_SUFFIX:-}"
 TAGS=(mysql8.0 mysql8.4 mysql9.7 mysql8.4-component mysql9.7-component mysql26.10)
 
 MYSQL_ROOT_PASSWORD="${MYSQL_ROOT_PASSWORD:-myvector}"
 MYSQL_DATABASE="${MYSQL_DATABASE:-vectordb}"
 export MYSQL_ROOT_PASSWORD MYSQL_DATABASE
 
-echo "=== Smoke published images: ${REGISTRY_IMAGE}:{${TAGS[*]}} ==="
+echo "=== Smoke published images: ${REGISTRY_IMAGE}:{${TAGS[*]}}${TAG_SUFFIX} ==="
 echo ""
 
 for tag in "${TAGS[@]}"; do
-	full="${REGISTRY_IMAGE}:${tag}"
+	full="${REGISTRY_IMAGE}:${tag}${TAG_SUFFIX}"
 	echo ">>> Pull ${full}"
 	docker pull "${full}"
 	echo ">>> Smoke ${full}"
