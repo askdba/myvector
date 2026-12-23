@@ -76,7 +76,10 @@ def main():
         return r[0][0] if r else "(no row)"
 
     def start_group():
-        N.sql(f"SET GLOBAL group_replication_group_name = '{GROUP}';"
+        # XCom, named: the default is MYSQL from 26.10 on, which wants the
+        # server's own port and credentials for it.
+        N.sql("SET GLOBAL group_replication_communication_stack = 'XCOM';"
+              f"SET GLOBAL group_replication_group_name = '{GROUP}';"
               "SET GLOBAL group_replication_local_address = '127.0.0.1:33061';"
               "SET GLOBAL group_replication_group_seeds = '127.0.0.1:33061';"
               "SET GLOBAL group_replication_bootstrap_group = ON;"
