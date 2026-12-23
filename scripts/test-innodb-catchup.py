@@ -446,17 +446,29 @@ def main():
             except Exception as e:
                 errors.append(repr(e)[:200])
 
+        searches = [0]
+
         def searcher():
-            while not stop[0]:
-                if ann(B, t1, probe_vectors(3)[:5]) is None:
-                    failed_searches[0] += 1
-                time.sleep(0.5)
+            try:
+                while not stop[0]:
+                    if ann(B, t1, probe_vectors(3)[:5]) is None:
+                        failed_searches[0] += 1
+                    searches[0] += 1
+                    time.sleep(0.5)
+            except Exception as e:
+                errors.append(repr(e)[:200])
 
         threads = [threading.Thread(target=load, args=(t,)) for t in (t1, t2, t3)]
         threads.append(threading.Thread(target=searcher))
         for th in threads:
             th.start()
-        time.sleep(25)
+        # At least 25 s, and until B has applied three checkpoints under
+        # the load (a slow machine takes longer over each).
+        began = time.time()
+        while time.time() - began < 25 or \
+                (applied(B, t1) - deltas < 3 and time.time() - began < 120):
+            time.sleep(1)
+        wrote = int(time.time() - began)
         stop[0] = True
         for th in threads:
             th.join()
@@ -477,12 +489,12 @@ def main():
         caught_up(A, B)
         record("C5 checkpoints arriving under a write load: B ends with A's graphs",
                ok1 and ok2 and ok3 and not errors and failed_searches[0] == 0
-               and applied(B, t1) - deltas >= 3 and whole_loads(B, t1) == loads
+               and searches[0] > 0 and applied(B, t1) - deltas >= 3 and whole_loads(B, t1) == loads
                and "could not be applied" not in log and replica_ok(B)[0],
-               f"25 s of writes, A's checkpoint {seq0} -> {at(A, t1)}; "
+               f"{wrote} s of writes, A's checkpoint {seq0} -> {at(A, t1)}; "
                f"{applied(B, t1) - deltas} checkpoints applied on B, "
-               f"{whole_loads(B, t1) - loads} whole loads, {failed_searches[0]} failed "
-               f"searches; {d1} | {d2} | {d3} {errors[:1]}")
+               f"{whole_loads(B, t1) - loads} whole loads, {failed_searches[0]} of "
+               f"{searches[0]} searches failed; {d1} | {d2} | {d3} {errors[:1]}")
 
         # ---- C6: a replication filter on another table ----
         checkpoints(A, NEVER)

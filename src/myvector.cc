@@ -4021,8 +4021,27 @@ bool HNSWMemoryIndex::catchupWanted() {
  * or nullptr at its first start. An index that waits for this keeps its base
  * set, and the start is chosen for it (true). Every other follower has
  * applied the row changes of those transactions: its base set takes them in,
- * so that it skips them if the stream starts before them. */
+ * so that it skips them if the stream starts before them.
+ *
+ * So has an index this server writes. A checkpoint of it that is still being
+ * written would put an older set in place when it is published, and the
+ * index would then apply some of what is read again but not all of it:
+ * the checkpoint is finished first. */
 bool HNSWMemoryIndex::catchupPoint(const MyVectorGtidSet* applied) {
+    if (!usesGtids())
+        return false;
+    {
+        std::unique_lock<std::shared_mutex> g(m_graphLock);
+        if (!m_follower) {
+            if (applied == nullptr)
+                return false;
+            finishCheckpointLocked();
+            std::lock_guard<std::mutex> l(m_gtidMutex);
+            if (m_baseKnown)
+                m_baseGtids.unionWith(*applied);
+            return false;
+        }
+    }
     std::shared_lock<std::shared_mutex> g(m_graphLock);
     if (!m_follower || !usesGtids())
         return false;

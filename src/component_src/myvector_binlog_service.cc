@@ -2924,43 +2924,43 @@ private:
             start_gtids_valid_ = gtid_known_ && !applied_incomplete_;
         }
         /* An index that waits for this keeps its checkpoint's set, and the
-         * start is chosen for it. Every other follower has applied what was
-         * read so far, and skips it from here on. */
+         * start is chosen for it. Every other index that goes by GTID has
+         * applied what was read so far, and skips it from here on. */
         std::vector<std::string> waiting;
         myvector_catchup_point(&start_gtids_, &waiting);
         /* A follower runs no build that would register its column for row
          * events, and the listener looks a table up only when it first sees
          * it: before the column was an online vector column, perhaps, or
-         * when only another column of the table was. Looked up again. */
+         * when only another column of the table was. A follower's index
+         * also stays open when its table is dropped, with its registration,
+         * and the table may come back with its columns elsewhere. So the
+         * table is looked up again for each index that starts here. */
         for (const std::string& vecid : waiting) {
             const size_t dot = vecid.rfind('.');
             const size_t dot0 = vecid.find('.');
             if (dot == std::string::npos || dot0 == dot)
                 continue;
-            const std::string key = vecid.substr(0, dot), col = vecid.substr(dot + 1);
-            {
-                std::lock_guard<std::mutex> lk(binlog_stream_mutex_);
-                auto kit = g_OnlineVectorIndexes.find(key);
-                if (kit != g_OnlineVectorIndexes.end() &&
-                    std::any_of(kit->second.begin(), kit->second.end(),
-                                [&](const VectorIndexColumnInfo& c) {
-                                    return c.vectorColumn == col;
-                                }))
-                    continue;
-            }
+            const std::string key = vecid.substr(0, dot);
             auto found = discoverOnlineColumns(key.substr(0, dot0), key.substr(dot0 + 1));
             if (found.empty())
-                continue;
+                continue;  // not read, or not online: what is registered stays
             g_NonOnlineTables.erase(key);
             std::lock_guard<std::mutex> lk(binlog_stream_mutex_);
             auto& cols = g_OnlineVectorIndexes[key];
-            for (auto vc : found)
-                if (std::none_of(cols.begin(), cols.end(), [&](const VectorIndexColumnInfo& c) {
-                        return c.vectorColumn == vc.vectorColumn;
-                    })) {
+            for (auto vc : found) {
+                auto it = std::find_if(cols.begin(), cols.end(),
+                                       [&](const VectorIndexColumnInfo& c) {
+                                           return c.vectorColumn == vc.vectorColumn;
+                                       });
+                if (it == cols.end()) {
                     vc.generation = ++g_registrationGen;
                     cols.push_back(vc);
+                } else if (it->idColumnPosition != vc.idColumnPosition ||
+                           it->vecColumnPosition != vc.vecColumnPosition) {
+                    vc.generation = ++g_registrationGen;
+                    *it = vc;
                 }
+            }
         }
         start_binlog_file_ = file;
         start_binlog_pos_ = pos;
