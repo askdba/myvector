@@ -345,7 +345,9 @@ Install, uninstall and loading:
   on every server. An index stored in InnoDB before the setting was turned on is not converted:
   drop it on each replica, then build it again on the primary.
 - **Before downgrading** to a version without `storage=innodb`, move every such index back with
-  `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`.
+  `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`. In replicated mode a replica
+  does not write files for an `online=Y` index: run `MYVECTOR_INDEX_BUILD` for it on each
+  replica before that replica is downgraded.
 
 ### Artifacts and images
 
@@ -388,7 +390,7 @@ The full list is in [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md). For this re
   sign that the setup works. On a group, use
   `storage=file`, or leave the setting `OFF`. An index already stored in replicated mode has to
   be moved to files with `MYVECTOR_INDEX_MIGRATE(..., 'file')` before Group Replication is
-  started, and every replica must have the index in its own files by then
+  started, and every replica must have applied the move and have the index in its own files by then
   (`Storage : file`, no `Replication :` line and no `Not loaded :` line in its
   `MYVECTOR_INDEX_STATUS`). For a group
   that was formed with such indexes there is no tested procedure in this release: on its

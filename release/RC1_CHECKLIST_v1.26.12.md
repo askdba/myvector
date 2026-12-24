@@ -128,6 +128,10 @@ After the RC tag is pushed:
 `pre-release-test.sh` with no argument runs **8.4 and 9.7 only**; 26.10 is opt-in and must be
 run explicitly. Both invocations are required for this RC.
 
+Build and test the commit that will be tagged: check out the SHA recorded in section 2, with a
+clean tree (`git status --short` prints nothing), and build the components again from it. A gate
+run on another checkout says nothing about the tag.
+
 ```bash
 ./scripts/build-component-8.4-docker.sh   mysql-8.4.8   dist/component-8.4
 ./scripts/build-component-9.7-docker.sh   mysql-9.7.0   dist/component-9.7

@@ -88,7 +88,7 @@ For a final release:
 ./scripts/smoke-published-images.sh
 ```
 
-Optional: heavier Stanford subset load per image:
+Optional: heavier Stanford subset load (the script runs it on the `mysql8.0` and `mysql8.4` plugin images only):
 
 ```bash
 MYVECTOR_SMOKE_STANFORD=1 ./scripts/smoke-published-images.sh
