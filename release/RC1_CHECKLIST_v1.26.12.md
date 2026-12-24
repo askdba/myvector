@@ -42,7 +42,7 @@ workflow does not prove the 26.10 jobs passed. Open each run and read the 26.10 
   contains: it is the tag itself, and goes into the status file with the post-tag update.
 - [ ] Create and push RC tag (**only after the pre-tag checks of section 3 and sections 4-5
   pass and Go/No-Go is recorded**; the checks under "After the RC tag is pushed" in section 3,
-  and sections 6 and 7, come after the tag). Tag the recorded commit, not whatever is checked
+  and sections 6 and 7, come after the tag). Tag the head of `main` as fetched, not whatever is checked
   out:
   ```bash
   git fetch origin
