@@ -372,8 +372,9 @@ Install, uninstall and loading:
   drop it on each replica, then build it again on the primary.
 - **Before downgrading** to a version without `storage=innodb`, move every such index back with
   `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`. In replicated mode each replica
-  writes its own files after that; check with `MYVECTOR_INDEX_STATUS` on every replica that
-  it shows `Storage : file` before the replica is downgraded. An `online=Y` index on a
+  writes its own files after that. Once a replica has applied the primary's transactions up
+  to the move, check with `MYVECTOR_INDEX_STATUS` there that the index shows `Storage : file`
+  and no `Not loaded :` line; downgrade the replica only then. An `online=Y` index on a
   replica where catch-up is off is not written: run `MYVECTOR_INDEX_BUILD` for it there.
 
 ### Artifacts and images
