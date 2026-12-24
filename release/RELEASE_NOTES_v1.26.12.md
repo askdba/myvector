@@ -321,8 +321,12 @@ Install, uninstall and loading:
   1. Run the `sql/myvector_uninstall_component.sql` **of v1.26.9**. This release's script starts
      with `CALL MYVECTOR_PREPARE_UNINSTALL(0)`, a procedure v1.26.9 does not have, and stops at
      its first statement there. In the test the v1.26.9 script ended without an error. If its
-     `UNINSTALL COMPONENT` fails with ERROR 3540 instead (issue #189), go on with the next
-     steps: the restart loads the new library either way.
+     `UNINSTALL COMPONENT` fails with ERROR 3540 instead (issue #189), the component is still
+     registered: do not go on. Restart the server with the v1.26.9 library still in place and
+     run `UNINSTALL COMPONENT 'file://myvector';`. v1.26.9 does not start its binlog listener
+     when the server starts, and in a test the statement succeeded after a restart. Check that
+     `SELECT COUNT(*) FROM mysql.component WHERE component_urn = 'file://myvector'` returns 0
+     before step 2.
   2. Replace the library (`myvector.so` and `myvector.json` in the plugin directory).
   3. **Restart the server.** Without a restart the server keeps running the v1.26.9 code:
      after the uninstall the old library was still loaded, a following `INSTALL COMPONENT` used
@@ -337,7 +341,8 @@ Install, uninstall and loading:
      v1.26.9 without `online=Y` loaded and answered.
 
   From this release on, uninstall with the script of the installed release. Not tested: MySQL
-  9.7, x86_64, a replica, and step 1 ending in ERROR 3540.
+  9.7, x86_64, a replica, and a step 1 that does end in ERROR 3540 (the uninstall after a restart
+  was tested on a server whose script had not failed).
 
 ### Installing and upgrading the SQL objects
 
