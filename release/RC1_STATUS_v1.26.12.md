@@ -1,33 +1,36 @@
 # RC1 Status - v1.26.12
 
 RC tag: `v1.26.12-rc1` — **not pushed yet**; this file records the state before the tag.
-Source under test: `811bc26` (`main` after PR #350). The commits after it change documents only
-(`git diff --stat 811bc26 <tag commit>` lists `CHANGELOG.md` and files under `release/`); the
-tag goes on the last of them.
+Source under test: `b207d65` (`main` after PR #360, the last code change). The commits after it
+change documents only (`git diff --stat b207d65 <tag commit>` lists `CHANGELOG.md` and files
+under `release/`); the tag goes on the last of them. The gates had passed on `811bc26` (after
+PR #350) before; they were run again on `b207d65`, and the figures below are from that run.
+The upgrade test and the benchmarks were not repeated: PR #360 changes only what a replica in
+replicated mode does after an index is moved to files.
 Final release tag: `v1.26.12`
 Date: 2026-12-24
 
 Gate policy: MySQL 26.10 is **blocking** for this RC.
 
-## Local pre-release gate (artifacts built from `811bc26`, aarch64, Docker)
+## Local pre-release gate (artifacts built from `b207d65`, aarch64, Docker)
 
 - Component builds for mysql-8.4.8, mysql-9.7.0 and mysql-26.10.0: all built.
   `scripts/check-component-symbols.sh` passes on each (no `mysql_service_` placeholder exported).
 - `./scripts/pre-release-test.sh` (8.4 + 9.7): **109 passed, 0 failed, 11 skipped**, exit 0.
-- `./scripts/pre-release-test.sh 26.10`: **54 passed, 0 failed, 6 skipped**, exit 0.
+- `./scripts/pre-release-test.sh 26.10`: **55 passed, 0 failed, 5 skipped**, exit 0.
 - Skips on 8.4 and 9.7 are the standing ones: `myvector_max_vector_dim` (plugin-only variable,
   and its DDL check on 8.4), two `myvector_construct` parser notes, crash injection (needs a
   debug build). No lifecycle check (3.4, 3.5, 3.9, 3.10) was skipped there.
-- One more skip on 26.10: "build during a binlog backlog: no crash, 20000 rows, but the listener
-  had drained before the build (overlap not reached)". The check ran on 8.4 and 9.7.
+- 26.10 has the same standing skips and no lifecycle skip. (In the run on `811bc26` its "build
+  during a binlog backlog" check did not reach the overlap and was skipped; this time it ran.)
 
-## CI on `811bc26`
+## CI on `b207d65`
 
 | Workflow | Result |
 |----------|--------|
-| MyVector CI ([run 51522378805](https://github.com/askdba/myvector/actions/runs/51522378805)) | success: plugin builds and tests 8.0 / 8.4 / 9.7, component builds and tests 8.4 / 9.7 / 26.10, unit tests, lint |
-| Pre-release gate ([run 51522378739](https://github.com/askdba/myvector/actions/runs/51522378739)) | success: 8.4, 9.7, 26.10 |
-| Integration scripts ([run 51522378707](https://github.com/askdba/myvector/actions/runs/51522378707)) | success: plugin 8.4, component 8.4 / 9.7 / 26.10 |
+| MyVector CI ([run 51645286865](https://github.com/askdba/myvector/actions/runs/51645286865)) | success: plugin builds and tests 8.0 / 8.4 / 9.7, component builds and tests 8.4 / 9.7 / 26.10, unit tests, lint |
+| Pre-release gate ([run 51645286882](https://github.com/askdba/myvector/actions/runs/51645286882)) | success: 8.4, 9.7, 26.10 |
+| Integration scripts ([run 51645286828](https://github.com/askdba/myvector/actions/runs/51645286828)) | success: plugin 8.4, component 8.4 / 9.7 / 26.10 |
 
 The 26.10 jobs are still marked non-blocking in `ci.yml` and `pre-release-gate.yml`; they were
 checked by name and passed.
