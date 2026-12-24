@@ -209,12 +209,14 @@ The RC images carry the suffix `-v1.26.12-rc1`. A command without it tests v1.26
   ```
 - [ ] `sql/myvector_uninstall_component.sql` completes with no ERROR 3538 or 3540 on 8.4, 9.7,
   26.10 when no other session is connected (covered by Phase 3 subtests 3.1, 3.4 and 3.10).
-- [ ] Upgrade from v1.26.9 on a component server, as the release notes describe it: uninstall
-  with the v1.26.9 `sql/myvector_uninstall_component.sql`, replace the library, run
-  `sql/myvector_install_component.sql` of the RC, load an index built on v1.26.9 and search it.
-  Run it once with an `online=Y` index, so that the v1.26.9 binlog listener is running: the
-  v1.26.9 `UNINSTALL COMPONENT` is expected to fail with ERROR 3540 then (#189). Record what
-  gets the upgrade through, and put it in the release notes before the final tag.
+- [ ] Upgrade from v1.26.9 on a component server, by the steps in the release notes ("Component:
+  upgrading a v1.26.9 installation"): the v1.26.9 uninstall script, the new library, a server
+  restart, the RC's install script, `MYVECTOR_INDEX_BUILD` for each `online=Y` index,
+  `MYVECTOR_INDEX_LOAD` for the others; then search each index. Run it with an `online=Y` index
+  so that the v1.26.9 binlog listener is running. It was run once before the RC on MySQL 8.4.11
+  (arm64) with a build of `main`; run it again with the RC's own library. Check after the
+  restart that `myvector_binlog_stop` is in `performance_schema.user_defined_functions`: if it
+  is not, the server still runs the v1.26.9 library.
   No script in the repository does this; it is a manual check.
 - [ ] Reinstall after uninstall works (Phase 3 subtest 3.3; `test-innodb-storage.py` check 7
   for an index stored in InnoDB).
