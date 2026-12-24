@@ -1,9 +1,9 @@
 # RFC-005: Storing HNSW Indexes in InnoDB
 
 **Author:** MyVector Engineering  
-**Status:** Draft, revision 2  
+**Status:** Revision 3. As of v1.26.12, implemented for component builds: Phases 0, 1a, 1b, 2 and 2b, and the Phase 3 measurements. Replicated mode (Phase 2b) is experimental. Not implemented: Group Replication in replicated mode (a guard refuses it, §10), Phase 2c (catch-up in memory on followers) <!-- phase-2c -->, and the plugin port. §11 lists where the implementation differs from the revision-2 design.  
 **Target Version:** Component builds (MySQL 8.4, 9.7, 26.10) first; plugin decided in Phase 3  
-**Last Updated:** 2026-11-03  
+**Last Updated:** 2026-12-23  
 
 Revision 2 rewrites the first draft (merged in #218) after a max-effort review found
 design flaws in it: a checkpoint feedback loop, replicas colliding with replicated
@@ -1204,6 +1204,14 @@ guards against future layout changes.
    docs. Decide whether `innodb` becomes the default for new indexes, and whether to
    port it to the plugin build.
 
+**As of v1.26.12:** steps 0 to 3 and the measurements of step 5 are implemented, in
+component builds. Step 4 (Phase 2c) is not. <!-- phase-2c --> The Group Replication
+part of step 3 (the primary's automatic claim, the refusal of multi-primary mode) is
+not built either; replicated mode refuses a member of a group instead (§10). The
+measurements are in [RFC-005-PHASE3-MEASUREMENTS.md](RFC-005-PHASE3-MEASUREMENTS.md)
+and [RFC-005-D2-LINK-LAYOUT.md](RFC-005-D2-LINK-LAYOUT.md). The two decisions step 5
+asks for are D14 and D15 in §9.
+
 ---
 
 ## 9. Decisions
@@ -1223,6 +1231,12 @@ guards against future layout changes.
 | D11 | GTID mode | Required for every `storage=innodb` index (§1.2) |
 | D12 | Online-update stalls | Copy dirty chunks to a buffer under the pause, write after it (§4.4) |
 | D13 | Read-only servers, standalone mode | Unsupported until replicated mode: a read-only server refuses `storage=innodb` indexes with a clear error (§4.8) |
+| D14 | Default storage for new indexes (Phase 3 closing decision) | `storage=file` stays the default in v1.26.12. `innodb` restarts 38 times slower at 1M rows, writes several times the index per checkpoint under scattered updates and needs a buffer pool sized for it ([measurements](RFC-005-PHASE3-MEASUREMENTS.md)); revisit after the load path is improved |
+| D15 | Plugin port (Phase 3 closing decision) | `storage=innodb` is not ported to the plugin build in v1.26.12; the plugin refuses it with a clear error |
+
+Outcomes of the decisions Phase 3 left open (details in §11, revision 3): **D2** keep
+link chunks and the 256 KB default; **D5** keep 4 MB and 256 KB, both settable; **D7**
+keep 300 s; **D12** implemented as decided.
 
 ## 10. Open Questions and Known Limitations
 
@@ -1233,6 +1247,31 @@ Known limitations, to be revisited:
 
 - Update-heavy indexes write far more with `innodb` than with `file` (§4.3).
 - Replicated mode doesn't support multi-primary Group Replication.
+- **As of v1.26.12, replicated mode supports no Group Replication at all.** The
+  primary's automatic claim of `writer_uuid` (§4.10) is not built, so after a change
+  of primary no member would checkpoint the indexes. A guard therefore refuses every
+  operation on the stored rows of a `storage=innodb` index (build, load,
+  checkpoint, migrate, drop) while
+  `myvector_index_replication = ON` on a server whose row in
+  `performance_schema.replication_group_members` is in any state but `OFFLINE`, with
+  `myvector_index_replication=ON does not support Group Replication yet`. A search
+  does not go through the guard: an index that was in memory before the server joined
+  a group can still answer from that graph, which nothing saves or brings up to date.
+  Standalone
+  mode and file-backed indexes are not affected. An index already stored in replicated
+  mode has to be moved to files before the servers form a group (`docs/usage.md`).
+- Replicated mode is experimental in v1.26.12: asynchronous replication only, tested
+  with one primary and one or two replicas.
+- A follower's index is as old as the last checkpoint of the writer that replication
+  has delivered to it and it has applied (D7), so replication delay adds to its age,
+  until catch-up in memory (Phase 2c) is built. <!-- phase-2c -->
+- In replicated mode a follower cannot write an `online=Y` index to its own files
+  when the index is moved back to `file` (§4.11); it has to be built there.
+- Loading from InnoDB is much slower than from files (18 times at 1M × 768), mostly
+  because every chunk is read as `HEX(col)` on one session.
+- The listener cannot read compressed transactions
+  (`binlog_transaction_compression`); an InnoDB-stored index never records one as
+  included.
 - In standalone mode, read-only servers (usually replicas) can't hold
   `storage=innodb` indexes, so Phase 1–2 suits topologies without read-only
   replicas (D13).
@@ -1268,3 +1307,30 @@ found 15 verified issues. Main changes:
 
 Also corrected: M vs M0 in neighbor counts, the checkpoint id's location (§3), the
 stale code citations, and the claim that only online updates need `myvector.cnf`.
+
+**Revision 3** (2026-12-23, v1.26.12): the status of the RFC after implementation.
+The design sections are unchanged apart from the "As implemented" paragraphs added to
+§4.10 and §4.11 while Phases 2 and 2b were built. Where what was built differs from
+the revision-2 design, and what the open decisions came to:
+
+| Revision-2 design | As built in v1.26.12 |
+|---|---|
+| **D2:** keep 256 KB link chunks unless Phase 3 calls for finer ones | Kept. Phase 3 found that a checkpoint rewrites all or nearly all link chunks and reopened D2; the follow-up on real data (sift, nytimes, fashion-mnist; [RFC-005-D2-LINK-LAYOUT.md](RFC-005-D2-LINK-LAYOUT.md)) found no group size between 16 and 2,048 nodes that helps, and that one node per row writes fewer bytes for small changes but saves 53% slower, reloads 71% slower and makes larger checkpoints slower. One node per row is available (`myvector_index_lnk_chunk_bytes=64`), not the default |
+| **D5:** start at 4 MB and 256 KB, tune in Phase 3 | Defaults kept. Both are settings (`myvector_index_vec_chunk_bytes`, `myvector_index_lnk_chunk_bytes`, 64 to 268435456), fixed for an index when it is built. Phase 3 recommended 1 MB vector chunks from one run at 1M × 768; the D2 runs at 900,000 × 128 showed no gain, so nothing was changed |
+| **D7:** 300 s, may be reopened | Kept at 300 s: for scattered updates a checkpoint costs about the same whatever it accumulated |
+| **D12:** copy dirty chunks under the pause, write after it | Built after Phase 3 measured pauses of 53 to 117 s at 1M rows with the first implementation, which wrote on the listener thread. A per-index thread writes the copy; a write set larger than `myvector_checkpoint_buffer_bytes` is still written with updates paused |
+| `myvector_checkpoint_txn_bytes` setting (§4.4) | Not a setting: rows are batched into transactions of about 64 MB (a fixed value). A single row write larger than that is a transaction of its own, so a chunk size set above 64 MB gives larger transactions |
+| Chunks written one statement each (§4.4 step 2) | Multi-row `INSERT`s of about 1 MB of statement text; a larger chunk goes alone. `ckpt_chunks` counts rows |
+| `myvector_index_storage_default`, and `storage=file` written into the comment at creation (§4.1) | Not built. A column with no `storage=` option is file-backed; the comment is changed only by `MYVECTOR_INDEX_MIGRATE` |
+| Build reads `@@gtid_executed` before its snapshot and holds back inserts of new keys during a replay window (§4.6 step 3) | The build reads the executed set under the table lock it already takes, so there is no window to replay and no held inserts |
+| Every write is a compare-and-set `UPDATE ... WHERE writer_uuid = @@server_uuid` (§4.10) | Every writing transaction first takes a shared lock on the `index_meta` row with that condition, in standalone mode too. `format_version` records the mode that wrote a generation (1 standalone, 2 replicated); a server refuses rows of the other mode, and there is no conversion |
+| `MYVECTOR_INDEX_TAKEOVER` refuses when the transactions after `ckpt_gtids` are not in the local binlog (§4.10) | It always makes the server the writer and reports each index as resumed or as needing `MYVECTOR_INDEX_BUILD`: a refusal would leave no server that may rebuild. It is refused while a replication channel is configured, on a read-only server, and without `REPLICATION_SLAVE_ADMIN` |
+| Group Replication: the primary claims automatically; multi-primary mode refused (§4.10, D10) | Not built. Replicated mode refuses any member of a group (§10) |
+| A follower applies each checkpoint's chunks in memory (§4.10) | It does when the checkpoint fits in `myvector_checkpoint_buffer_bytes`, and reloads the index otherwise |
+| innodb → file: a binlog scan finds the exported index's resume position; followers export the writer's graph (§4.11) | An online index changes backend where the listener is between two transactions, which gives the position without a scan. A follower exports an index that is not `online=Y`; an `online=Y` index has to be built on it |
+| §5: the purged-GTID check | Phase 1b compared binlog files' `Previous_gtids` only; `gtid_purged` was added after the Phase 3 clone experiment loaded an index with changes missing ([#329](https://github.com/askdba/myvector/issues/329)) |
+| Phase 2c: catch-up in memory on followers | Not built <!-- phase-2c --> |
+| Phase 3: decide the default storage and the plugin port | `storage=file` stays the default (D14); no plugin port (D15) |
+
+Phase 3 also found five bugs, four of them in code older than this RFC (#322, #325,
+#327, #255, #329); all are fixed in v1.26.12.
