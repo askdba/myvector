@@ -47,7 +47,11 @@ See docs/DEV_TEST_ENVIRONMENT.md for a from-scratch host setup.
 
 **Smoke test (Docker images from GHCR — do this after any release tag):**
 ```bash
+# Final release tag (v1.26.12): the public tags
 ./scripts/smoke-published-images.sh
+# Release-candidate tag (v1.26.12-rc1): its images are <image tag>-<git tag>, so pass the
+# suffix. Without it this tests the previous final release.
+TAG_SUFFIX=-v1.26.12-rc1 ./scripts/smoke-published-images.sh
 # Heavier variant with Stanford dataset:
 MYVECTOR_SMOKE_STANFORD=1 ./scripts/smoke-published-images.sh
 ```
