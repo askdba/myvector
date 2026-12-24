@@ -53,10 +53,12 @@ succeed silently are now errors, and some indexes must be rebuilt.
 - **Replicated mode (experimental).** With `myvector_index_replication = ON` in `myvector.cnf`
   on every server of a topology, the rows of `storage=innodb` indexes are written to the binlog:
   the primary builds and checkpoints, and replicas load the primary's index and apply each of
-  its checkpoints, also when they are read-only. Asynchronous replication only. A replica's index
-  is as new as the primary's last checkpoint that replication has delivered. The primary starts
-  a checkpoint every 300 seconds by default; that is the interval, not a limit on how far a
-  replica's index is behind its table. <!-- phase-2c -->
+  its checkpoints, also when they are read-only. Asynchronous replication only. An `online=Y`
+  index on a replica also applies the row changes after the primary's last checkpoint, in
+  memory, from the replica's own binary log (catch-up, RFC-005 Phase 2c): a search there sees
+  a row about as soon as the replica has it. Nothing of that is stored, and a replica still
+  writes no index rows. `MYVECTOR_INDEX_STATUS` shows `Catch-up : on`, or `off` with the
+  reason. See "Replica freshness" under Known limitations for when it does not apply.
   - **`CALL mysql.MYVECTOR_INDEX_TAKEOVER()`** makes a server the writer of every
     `storage=innodb` index after a failover, or on a server restored or cloned from the primary.
     It reports for each index whether it resumed from its last checkpoint or needs
@@ -412,13 +414,33 @@ The full list is in [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md). For this re
   that was formed with such indexes there is no tested procedure in this release: on its
   members those indexes cannot be used. The guard is tested on a group of one member only. See
   `docs/usage.md`.
-- **Replica freshness in replicated mode.** A replica's index holds what the primary's last
-  checkpoint held: rows written since are in the replica's table but not in its ANN results
-  until the next checkpoint arrives. `myvector_checkpoint_interval` (default 300 s) is how often
-  the primary starts one, not a bound: a checkpoint waits for the end of a running transaction
-  and for queued row changes, takes time to write, and reaches the replica after its
-  replication delay. A replica's own file-backed online index follows each row.
-  <!-- phase-2c -->
+- **Replica freshness in replicated mode.** An `online=Y` index on a replica applies the rows
+  written after the primary's last checkpoint from the replica's own binary log (catch-up).
+  Its limits:
+  - After each checkpoint the replica reads its binary log again from the start of the file
+    that holds the checkpoint's last transactions. The rows written since the
+    checkpoint are missing from searches there at first and come back as the read reaches
+    them. Until the read is through, the server's other online indexes (file-backed ones,
+    and ones it writes) receive nothing new.
+    If the read takes longer than `myvector_checkpoint_interval`, the next checkpoint starts
+    it again and the index stays behind; a smaller `max_binlog_size` shortens the read.
+    `Catch-up : on` says that the listener applies the changes, not that it has reached the
+    end of the log.
+  - It needs `log_replica_updates = ON` (the default), the listener's connection settings on
+    the replica, and a retained binary log file that starts inside the checkpoint's
+    transactions. A transaction the replica committed itself that no checkpoint includes
+    rules out every later file. Without these the status shows `Catch-up : off` with the
+    reason (or stays at `starting` when no listener runs), and the index holds what the
+    primary's last checkpoint held: rows written since are in the replica's table but not in
+    its ANN results until the next checkpoint arrives. `myvector_checkpoint_interval`
+    (default 300 s) is how often the primary starts one, not a bound.
+  - An index that is not online has no catch-up: it is as new as the primary's last build or
+    refresh.
+  - Tested with one primary and one replica on 8.4, 9.7 and 26.10
+    (`scripts/test-innodb-catchup.py`): changes after a checkpoint, a replica restart,
+    checkpoints under a write load, parallel appliers, a replication filter on another table,
+    `log_replica_updates = OFF`, a takeover. Not tested: large binary log files, binary logs
+    purged under a running replica, multi-source replication.
 - **Read-only servers in standalone mode** (RFC-005 D13). Without replicated mode every server
   writes its own index rows, so a server with `read_only` or `super_read_only` on refuses to
   build, load or checkpoint a `storage=innodb` index. The column comment replicates, so a
@@ -430,7 +452,7 @@ The full list is in [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md). For this re
   index only with `log_replica_updates = ON` and binary logs kept since the last checkpoint;
   otherwise the takeover reports that the index needs `MYVECTOR_INDEX_BUILD`.
 - **Moving an `online=Y` index back to files in replicated mode**: a replica cannot write such
-  an index to its own files. It answers from the primary's copy until that is removed, and the
+  an index to its own files. It answers from the primary's copy, with later changes applied in memory, until that is removed, and the
   index has to be built on each replica before then.
 - **A replica that misses a move loses the index until it is built there.** A replica that was
   not running or not replicating while an index was moved to files, for longer than

@@ -1,7 +1,7 @@
 # RFC-005: Storing HNSW Indexes in InnoDB
 
 **Author:** MyVector Engineering  
-**Status:** Revision 3. As of v1.26.12, implemented for component builds: Phases 0, 1a, 1b, 2 and 2b, and the Phase 3 measurements. Replicated mode (Phase 2b) is experimental. Not implemented: Group Replication in replicated mode (a guard refuses it, §10), Phase 2c (catch-up in memory on followers) <!-- phase-2c -->, and the plugin port. §11 lists where the implementation differs from the revision-2 design.  
+**Status:** Revision 3. As of v1.26.12, implemented for component builds: Phases 0, 1a, 1b, 2, 2b and 2c, and the Phase 3 measurements. Replicated mode (Phases 2b and 2c) is experimental. Not implemented: Group Replication in replicated mode (a guard refuses it, §10) and the plugin port. §11 lists where the implementation differs from the revision-2 design.  
 **Target Version:** Component builds (MySQL 8.4, 9.7, 26.10) first; plugin decided in Phase 3  
 **Last Updated:** 2026-12-23  
 
@@ -810,6 +810,32 @@ The real fix is **catch-up in memory** (Phase 2c):
    had inserted locally. Its graph then equals the primary's exactly.
 3. It restarts its stream from the new `ckpt_gtids` and continues.
 
+**As implemented (Phase 2c).** (1) Catch-up is for `online=Y` indexes; an index
+that is not online follows the primary's builds and refreshes as before.
+(2) A server has one listener stream for all its indexes, so "its stream" is that
+one. When a follower's index is brought to a new checkpoint, the listener, between
+two transactions and with its queue empty, closes the stream and chooses its start
+again as in *Resume and promotion*: the newest binlog file whose `Previous_gtids`
+is in the index's `ckpt_gtids`. One restart serves every index that a poll brought
+to a new checkpoint. The other followers' indexes have applied everything read so
+far: their skip sets take those transactions in, so they skip what is read a second
+time. File-backed online indexes skip it by position. (3) While a checkpoint is
+read to be applied, the index applies nothing, so that the dirty sets it was read
+with stay true; what it skips then is read again after the restart. (4) Between a
+checkpoint's arrival and the end of the second read, the changes after that
+checkpoint are missing from the graph: for that moment a search can miss rows it
+returned before. (5) It needs `log_replica_updates = ON` and a retained binlog file
+that starts inside `ckpt_gtids`. Without them the index follows the checkpoints
+only, and `MYVECTOR_INDEX_STATUS` says why (`Catch-up : off`). A transaction that
+the replica logged itself and that no checkpoint includes (an errant transaction)
+rules out every later file, as it does for a takeover. (6) If the chunks changed
+on the follower and the checkpoint's chunks together exceed
+`myvector_checkpoint_buffer_bytes`, the index is reloaded whole, as for a large
+checkpoint. (7) Takeover is as before: the new writer loads the stored checkpoint
+and resumes from `ckpt_gtids`, and what the follower had applied in memory goes
+with its graph. An online index that answers from the copy its writer keeps after
+a move to files (4.11) goes on catching up on top of that copy.
+
 #### Resume and promotion
 
 This applies in standalone mode too (from Phase 1): every `storage=innodb` index
@@ -1052,7 +1078,7 @@ guards against future layout changes.
 | Backups | Not included | Included |
 | GTID mode | Not required | Required (D11) |
 | Replicas, standalone mode | Build their own index | Build their own index, in their own rows |
-| Replicas, replicated mode | n/a | Follow the primary's graph; current as of its last checkpoint until catch-up (Phase 2c) |
+| Replicas, replicated mode | n/a | Follow the primary's graph; online indexes also apply the changes after its last checkpoint in memory (catch-up, Phase 2c), the others are current as of the last build or refresh |
 | Promotion, replicated mode | n/a | GR: automatic. Async: `MYVECTOR_INDEX_TAKEOVER` |
 | Redo and binlog volume | Small | Size them (§4.3.1) |
 | Disk space during a build | ~1× | ~2× until the old generation is deleted |
@@ -1199,13 +1225,15 @@ guards against future layout changes.
 3. **Phase 2b (replicated mode):** `myvector_index_replication`, `writer_uuid`
    compare-and-set, GR claim, `MYVECTOR_INDEX_TAKEOVER`, follower polling. Shipped
    together.
-4. **Phase 2c:** catch-up in memory on followers (§4.10).
+4. **Phase 2c:** catch-up in memory on followers (§4.10). Implemented for
+   `online=Y` indexes.
 5. **Phase 3:** write-volume and performance measurements, chunk-size defaults,
    docs. Decide whether `innodb` becomes the default for new indexes, and whether to
    port it to the plugin build.
 
-**As of v1.26.12:** steps 0 to 3 and the measurements of step 5 are implemented, in
-component builds. Step 4 (Phase 2c) is not. <!-- phase-2c --> The Group Replication
+**As of v1.26.12:** steps 0 to 4 and the measurements of step 5 are implemented, in
+component builds. Step 4 (Phase 2c) is for `online=Y` indexes, as §4.10 describes
+under "As implemented". The Group Replication
 part of step 3 (the primary's automatic claim, the refusal of multi-primary mode) is
 not built either; replicated mode refuses a member of a group instead (§10). The
 measurements are in [RFC-005-PHASE3-MEASUREMENTS.md](RFC-005-PHASE3-MEASUREMENTS.md)
@@ -1224,7 +1252,7 @@ asks for are D14 and D15 in §9.
 | D4 | SQL path | In-process command service with an internal locked account, short-lived sessions (§4.5). *Revised: was a client connection* |
 | D5 | Chunk sizes | Start at 4 MB (vectors) and 256 KB (links), clamped to `max_allowed_packet / 2`; tune in Phase 3 |
 | D6 | Schema name | Fixed: `myvector` |
-| D7 | Replica freshness | Keep 300 s and document the lag; catch-up in memory follows in Phase 2c (§4.10) |
+| D7 | Replica freshness | Keep 300 s; followers catch up in memory between checkpoints (Phase 2c, §4.10), and lag by the interval only where catch-up is off |
 | D8 | Promotion | GTID-based resume and skip check; ships with replicated mode (§4.10) |
 | D9 | Large checkpoints | Versioned chunks, transactions ≤ 64 MB, compare-and-set publish of `index_meta` last, snapshot reads (§4.4) |
 | D10 | Writer role | `writer_uuid` compare-and-set on every write. GR primary claims automatically; async promotion uses `MYVECTOR_INDEX_TAKEOVER`; multi-primary GR unsupported in replicated mode (§4.10). *Revised: was read_only and channel heuristics* |
@@ -1262,9 +1290,16 @@ Known limitations, to be revisited:
   mode has to be moved to files before the servers form a group (`docs/usage.md`).
 - Replicated mode is experimental in v1.26.12: asynchronous replication only, tested
   with one primary and one or two replicas.
-- A follower's index is as old as the last checkpoint of the writer that replication
-  has delivered to it and it has applied (D7), so replication delay adds to its age,
-  until catch-up in memory (Phase 2c) is built. <!-- phase-2c -->
+- A follower's `online=Y` index applies the changes after the writer's last checkpoint
+  from the follower's own binlog, in memory (Phase 2c). After each checkpoint it reads
+  that binlog again from the start of a file, and until that read is through its
+  searches miss the rows written since the checkpoint; if the read takes longer than
+  the checkpoint interval it does not get through. Without `log_replica_updates`, or
+  without a retained binlog file that starts inside the checkpoint's set, there is no
+  catch-up, `MYVECTOR_INDEX_STATUS` says why, and the index is as old as the last
+  checkpoint that replication has delivered and the follower has applied (D7). That is
+  also the age of a follower's index that is not online, counted from the last build
+  or refresh.
 - In replicated mode a follower cannot write an `online=Y` index to its own files
   when the index is moved back to `file` (§4.11); it has to be built there.
 - Loading from InnoDB is much slower than from files (18 times at 1M × 768), mostly
@@ -1329,7 +1364,7 @@ the revision-2 design, and what the open decisions came to:
 | A follower applies each checkpoint's chunks in memory (§4.10) | It does when the checkpoint fits in `myvector_checkpoint_buffer_bytes`, and reloads the index otherwise |
 | innodb → file: a binlog scan finds the exported index's resume position; followers export the writer's graph (§4.11) | An online index changes backend where the listener is between two transactions, which gives the position without a scan. A follower exports an index that is not `online=Y`; an `online=Y` index has to be built on it |
 | §5: the purged-GTID check | Phase 1b compared binlog files' `Previous_gtids` only; `gtid_purged` was added after the Phase 3 clone experiment loaded an index with changes missing ([#329](https://github.com/askdba/myvector/issues/329)) |
-| Phase 2c: catch-up in memory on followers | Not built <!-- phase-2c --> |
+| Phase 2c: the follower restarts "its stream" from the new `ckpt_gtids` (§4.10) | Built for `online=Y` indexes. A server has one stream for all its indexes: it is closed between two transactions and its start chosen again, and the indexes that did not get a new checkpoint skip what is read a second time (by GTID set, file-backed ones by position). A follower applies nothing between a new checkpoint and that restart |
 | Phase 3: decide the default storage and the plugin port | `storage=file` stays the default (D14); no plugin port (D15) |
 
 Phase 3 also found five bugs, four of them in code older than this RFC (#322, #325,

@@ -195,6 +195,13 @@
      * changed since the checkpoint the graph is at. The caller holds the
      * graph exclusively.
      *
+     * base_count is the node count of the checkpoint the graph is at. A
+     * follower that applies row changes of its own on top of a checkpoint
+     * (catch-up, Phase 2c) has more nodes than that: they are dropped here,
+     * and the caller has put into vectors, links and upper the stored chunks
+     * and rows of every earlier node it changed, so that the graph is the
+     * writer's again.
+     *
      * Throws std::runtime_error (or bad_alloc). *changed says whether the
      * graph was touched by then: if not, it is still the earlier checkpoint;
      * if so, it is neither and must be replaced. Everything that can be
@@ -202,7 +209,7 @@
     typedef std::vector<std::pair<size_t, std::string>> StoredRows;
     void applyStoredDelta(const std::string &header, size_t expected_count,
                           const StoredRows &vectors, const StoredRows &links,
-                          const StoredRows &upper, bool *changed) {
+                          const StoredRows &upper, size_t base_count, bool *changed) {
         *changed = false;
         if (header.size() != kHeaderBytes)
             throw std::runtime_error("checkpoint header has the wrong size");
@@ -224,7 +231,10 @@
         getPOD(header, pos, h_M);
         getPOD(header, pos, h_mult);
         getPOD(header, pos, h_efc);
-        const size_t old = cur_element_count;
+        const size_t local = cur_element_count;  // with the nodes added here since
+        if (base_count > local)
+            throw std::runtime_error("graph has fewer nodes than its checkpoint");
+        const size_t old = base_count;
         /* A generation's shape never changes, and it only gains nodes. */
         if (h_size != size_data_per_element_ || h_maxM != maxM_ || h_maxM0 != maxM0_ ||
             h_M != M_ || h_mult != mult_)
@@ -273,7 +283,12 @@
         if (cur > max_elements_)
             resizeIndex(std::max(h_max, cur));  // leaves the graph as it was if it throws
         *changed = true;
-        for (size_t i = old; i < cur; i++) {
+        /* Nodes this server added are not the checkpoint's: free their upper
+         * levels. The checkpoint's own new nodes take the same ids. */
+        for (size_t i = old; i < local; i++)
+            if (element_levels_[i] > 0)
+                free(linkLists_[i]);
+        for (size_t i = old; i < std::max(cur, local); i++) {
             element_levels_[i] = 0;
             linkLists_[i] = nullptr;
         }
