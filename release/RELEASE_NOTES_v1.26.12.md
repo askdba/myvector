@@ -317,18 +317,36 @@ Install, uninstall and loading:
   A connected replica counts as such a session, and it is found only after the binlog listener
   has been stopped: when the script stops for that reason, online index updates stay off until
   the server is restarted. Stop replication on the replicas before running the script.
-- **Component: uninstalling v1.26.9 for the upgrade.** `sql/myvector_uninstall_component.sql`
-  of this release starts with `CALL MYVECTOR_PREPARE_UNINSTALL(0)`, a procedure that a v1.26.9
-  installation does not have, so on such a server it stops at its first statement and removes
-  nothing. Uninstall a v1.26.9 component with the `sql/myvector_uninstall_component.sql` of
-  v1.26.9, then replace the library and run this release's
-  `sql/myvector_install_component.sql`. From this release on, use the script of the installed
-  release in the same way. The v1.26.9 script does not stop the binlog listener, and on
-  v1.26.9 `UNINSTALL COMPONENT` fails with ERROR 3540 while the listener runs (issue #189,
-  fixed in this release). By then the script has dropped the procedures, the `myvector_columns`
-  view and three functions; the component and the indexes are still there, and this release's
-  install script creates those objects again. v1.26.9 has no call that stops the listener, and
-  this sequence has not been run on a server with a running listener: try it on a copy first.
+- **Component: upgrading a v1.26.9 installation.** The steps, as run once on the published
+  v1.26.9 image (`mysql8.4-component`, MySQL 8.4.11, arm64) with an online index and its binlog
+  listener running:
+  1. Run the `sql/myvector_uninstall_component.sql` **of v1.26.9**. This release's script starts
+     with `CALL MYVECTOR_PREPARE_UNINSTALL(0)`, a procedure v1.26.9 does not have, and stops at
+     its first statement there. In the test the v1.26.9 script ended without an error. If its
+     `UNINSTALL COMPONENT` fails with ERROR 3540 instead (issue #189), the component is still
+     registered: do not go on. Restart the server with the v1.26.9 library still in place and
+     run `UNINSTALL COMPONENT 'file://myvector';`. v1.26.9 does not start its binlog listener
+     when the server starts, and in a test the statement succeeded after a restart. Check that
+     `SELECT COUNT(*) FROM mysql.component WHERE component_urn = 'file://myvector'` returns 0
+     before step 2.
+  2. Replace the library (`myvector.so` and `myvector.json` in the plugin directory).
+  3. **Restart the server.** Without a restart the server keeps running the v1.26.9 code:
+     after the uninstall the old library was still loaded, a following `INSTALL COMPONENT` used
+     it again, and this release's functions (`myvector_binlog_stop`, for one) did not exist.
+  4. Run this release's `sql/myvector_install_component.sql`.
+  5. **Rebuild every `online=Y` index** with `MYVECTOR_INDEX_BUILD`. In the test the index
+     written by v1.26.9 loaded, but a row inserted after its last build was missing from it:
+     v1.26.9 had recorded a newer binlog position in the index files than the rows it saved.
+     After the rebuild the row was found, and a row inserted afterwards was still in the index
+     after another restart.
+  6. Bring back the other indexes as after any restart: `MYVECTOR_INDEX_LOAD` for an HNSW
+     index (one built by v1.26.9 without `online=Y` loaded and answered in the test), and
+     `MYVECTOR_INDEX_BUILD` for a KNN index, which is kept in memory only and has no files to
+     load.
+
+  From this release on, uninstall with the script of the installed release. Not tested: MySQL
+  9.7, x86_64, a replica, and a step 1 that does end in ERROR 3540 (the uninstall after a restart
+  was tested on a server whose script had not failed).
 
 ### Installing and upgrading the SQL objects
 
