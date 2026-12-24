@@ -32,21 +32,27 @@ workflow does not prove the 26.10 jobs passed. Open each run and read the 26.10 
 ## 2) Branch and tag prep
 
 - [ ] Verify `main` is clean and CI is green.
-- [ ] `CHANGELOG.md` keeps the heading `## [Unreleased]` for the RC; it is dated at the final tag.
+- [ ] `CHANGELOG.md` has the release's entries under `## [1.26.12] - TBD`, below an empty
+  `## [Unreleased]` (done in PR #353); the date replaces `TBD` at the final tag.
 - [ ] `release/RELEASE_NOTES_v1.26.12.md` keeps "Release date: TBD" for the RC.
-- [ ] Record the commit SHA of `main` that the gates run on in `RC1_STATUS_v1.26.12.md`.
+- [ ] Record the commit SHA of `main` that the gates run on in `RC1_STATUS_v1.26.12.md`. If
+  commits that change documents only follow it, the tag goes on the last of them, the head of
+  `main`: check that `git diff --stat <gate SHA> origin/main` lists no file outside `release/`,
+  `docs/`, `CHANGELOG.md` and `CLAUDE.md`. That commit's SHA cannot be written into a file it
+  contains: it is the tag itself, and goes into the status file with the post-tag update.
 - [ ] Create and push RC tag (**only after the pre-tag checks of section 3 and sections 4-5
   pass and Go/No-Go is recorded**; the checks under "After the RC tag is pushed" in section 3,
-  and sections 6 and 7, come after the tag). Tag the recorded commit, not whatever is checked
+  and sections 6 and 7, come after the tag). Tag the head of `main` as fetched, not whatever is checked
   out:
   ```bash
   git fetch origin
-  git rev-parse origin/main        # must print the recorded SHA
-  git tag -a v1.26.12-rc1 -m "Release candidate 1 for v1.26.12" <recorded SHA>
+  git diff --stat <gate SHA> origin/main   # documents only, or the gates run again
+  git rev-parse origin/main                # the commit that is tagged
+  git tag -a v1.26.12-rc1 -m "Release candidate 1 for v1.26.12" <that SHA>
   git push origin v1.26.12-rc1
   ```
 - [ ] **Precondition: PR #352 is in the commit that is tagged.** It is on `main` as `5aa1e57`
-  (`git merge-base --is-ancestor 5aa1e57 <recorded SHA> && echo yes` prints `yes`). With it, a tag with
+  (`git merge-base --is-ancestor 5aa1e57 origin/main && echo yes` prints `yes`). With it, a tag with
   a suffix (`v1.26.12-rc1`) creates a GitHub prerelease and pushes its images under their own
   tags (`mysql8.4-v1.26.12-rc1` and so on); `latest` and the public tags stay on v1.26.9.
   Without it the RC tag publishes like a final release and moves them. Check before tagging:
