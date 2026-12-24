@@ -134,9 +134,11 @@ After the RC tag is pushed:
 `pre-release-test.sh` with no argument runs **8.4 and 9.7 only**; 26.10 is opt-in and must be
 run explicitly. Both invocations are required for this RC.
 
-Build and test the commit that will be tagged: check out the SHA recorded in section 2, with a
-clean tree (`git status --short` prints nothing), and build the components again from it. A gate
-run on another checkout says nothing about the tag.
+Build and test the gate commit: check out the SHA recorded in section 2, with a clean tree
+(`git status --short` prints nothing), and build the components again from it. A gate run on
+another checkout says nothing about the tag. The tagged commit may be a later one only if
+nothing but documents changed in between (the `git diff --stat` check of section 2); any other
+change means this section runs again on the commit to tag.
 
 ```bash
 ./scripts/build-component-8.4-docker.sh   mysql-8.4.8   dist/component-8.4
@@ -245,9 +247,14 @@ workflow makes on the RC tag.
   reports 0 and null there, and the compare step skips a metric that is null, so it can pass
   without any ANN measurement.
   Expected differences from the baselines, none of them a regression: component KNN is faster
-  (#214), the harness no longer pays a `docker exec` per query (#148), index build is faster
-  and recall higher (vectorized distances, more links per node), and component cells have the
-  query rewrite since #156, so they can report ANN QPS and recall, which their baselines lack.
+  (#214), the harness no longer pays a `docker exec` per query (#148), recall is higher (more
+  links per node), and component cells have the query rewrite since #156, so they can report
+  ANN QPS and recall, which their baselines lack.
+  **Index build time is the open point**: on the workflow's x86 runners it was above the
+  baselines in the run on `main` before the RC (plugin 8.4 and component 26.7 past the
+  threshold), while one arm64 machine built faster than v1.26.9. Expect the compare step to
+  fail on it for the RC tag as well; `RC1_STATUS_v1.26.12.md` has the figures, and the cause is
+  to be found before the final tag.
 - [ ] **26.10 is not in the workflow**: `myvectorbench.yml` (both the workflow and the config
   file) still lists 26.7, built with `scripts/build-component-26.7-docker.sh`. Run 26.10 by
   hand on the artifact from section 4 and record the result; there is no 26.10 baseline, so
@@ -291,7 +298,7 @@ python3 scripts/bench-concurrent-stress.py \
 
 - [ ] `release/RELEASE_NOTES_v1.26.12.md` reviewed and accurate; its "Upgrade notes / behaviour
   changes" and "Known limitations" sections match what was merged last (PR #346, Phase 2c).
-- [ ] `CHANGELOG.md`, section `[Unreleased]`, reviewed.
+- [ ] `CHANGELOG.md`, section `[1.26.12]`, reviewed; `[Unreleased]` above it is empty.
 - [ ] `docs/DOCKER_IMAGES.md` tag table matches published tags.
 - [ ] `docs/RFC-005-INNODB-INDEX-STORAGE.md` status line and revision 3 match what ships.
 - [ ] `docs/usage.md` replicated-mode section carries the "experimental" notice.
