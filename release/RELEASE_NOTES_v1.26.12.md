@@ -376,6 +376,10 @@ Install, uninstall and loading:
   to the move, check with `MYVECTOR_INDEX_STATUS` there that the index shows `Storage : file`
   and no `Not loaded :` line; downgrade the replica only then. An `online=Y` index on a
   replica where catch-up is off is not written: run `MYVECTOR_INDEX_BUILD` for it there.
+  On every server, primary or replica: the files of an `online=Y` index hold what its last
+  checkpoint saved (at a binary log rotation), not the rows applied since, and v1.26.9 does
+  not read the binary log again for them after a restart (seen in the upgrade test above). Run
+  `MYVECTOR_INDEX_BUILD` for each `online=Y` index on the downgraded server before using it.
 
 ### Artifacts and images
 
