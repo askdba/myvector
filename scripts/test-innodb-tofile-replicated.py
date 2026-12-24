@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """MYVECTOR_INDEX_MIGRATE to 'file' in replicated mode (RFC-005 4.11, Phase 2b
 fourth part): the primary moves an index back to its files and keeps the copy
-in InnoDB for myvector_migration_retain_seconds; each replica writes an index
-that is not online=Y to its own files meanwhile.
+in InnoDB for myvector_migration_retain_seconds; each replica writes the
+index to its own files meanwhile. An online=Y index is written once the
+replica has applied the changes since the primary's last checkpoint from its
+own binary log (fifth part), and stays on the copy where it cannot do that.
 
 A primary P and two replicas R1, R2 (log_replica_updates = ON), every index
 stored in InnoDB in replicated mode at the start.
@@ -16,22 +18,26 @@ stored in InnoDB in replicated mode at the start.
       the index, and the move is finished).
   T4. A replica restarted during the retention period keeps its files; one
       that was stopped before the move and started during it writes them.
-  T5. An online=Y index: P serves it from its files and applies changes;
-      the replicas keep answering from the stored copy, with the later
-      changes applied in memory, and say why; a build
-      on R1 gives it an online index on its own files, and leaves the row.
+  T5. An online=Y index, changed just before the move and after it: P
+      serves it from its files; each replica writes it to its own files
+      with every change, under a write load on the primary and with
+      searches running, goes on applying changes from its own binary log,
+      also after a restart, and writes nothing to the tables; a build on R1
+      leaves the row alone.
   T6. A round trip: back to InnoDB during the period. The replicas follow
       the new generation and their files are gone. A replica that did not
       replicate during a round trip replaces its older files and graph. A
       drop on the primary during the period removes the copy at once.
   T7. A build on a replica in flight while the move arrives.
   T8. Expiry: the row is 'dropped' and its chunks are gone on every server;
-      the replicas' files load after a restart; the online index is unloaded
-      on R2, which says to build it, and a build there works. A replica that
+      the replicas' files load after a restart; an online index on R2,
+      which runs without log_replica_updates meanwhile and so cannot write
+      it, is unloaded; R2 says to build it, and a build there works. A
+      replica that
       was stopped for the whole period has no index until it is built there.
       With myvector_migration_retain_seconds = 0 the copy is removed at once.
-  T9. A takeover on R1 during the period, for an index it has exported and
-      an online one it has not: it has its own files of both, writes them
+  T9. A takeover on R1 during the period, for an index and an online index
+      it has exported: it keeps its own files of both, writes them
       again after losing them, and removes the copies when their time has
       come.
 
@@ -196,7 +202,7 @@ def main():
 
         names = {"a": "", "ref": "", "c1": "", "c2": "", "s": "", "on": ",online=Y",
                  "rt": "", "bf": "", "x": "", "xon": ",online=Y", "gone": "",
-                 "k": "", "kon": ",online=Y"}
+                 "k": "", "kon": ",online=Y", "son": ",online=Y"}
         T = {}
         for name, opts in names.items():
             t = T[name] = rep.Table(P, "t_" + name, opts + ",storage=innodb")
@@ -331,32 +337,124 @@ def main():
         # ---- T5: an online index ----
         on = T["on"]
         gon = meta(P, on)["gen"]
-        out = migrate(P, on)
-        wait_for(lambda: "cannot be written" in status(R1, on)
-                 and "cannot be written" in status(R2, on), 60)
-        on.insert(150)
-        on.update(40)
-        on.delete(30)
+        # Changes the primary's last checkpoint may not have: the copy the
+        # replicas follow is that checkpoint, the primary's files have all.
+        on.insert(120)
+        on.update(30)
+        on.delete(25)
+        sfails, sdone, sstop = [], [0], threading.Event()
+
+        def on_searcher():
+            while not sstop.is_set():
+                try:
+                    if not answers(R1, on, probe_vectors()[:5]):
+                        sfails.append("a search failed or found nothing")
+                except Exception as e:  # noqa: BLE001
+                    sfails.append(f"{type(e).__name__}: {e}")
+                    return
+                sdone[0] += 1
+
+        # Writes go on while the replicas catch up and write the index: each
+        # checkpoint of another index restarts a replica's stream, so some
+        # of these are read twice there, and none may be lost or doubled.
+        wfails, wdone = [], [0]
+
+        def on_writer():
+            while not sstop.is_set():
+                try:
+                    on.insert(4)
+                    if wdone[0] % 3 == 2:
+                        on.delete(2)
+                except Exception as e:  # noqa: BLE001
+                    wfails.append(f"{type(e).__name__}: {e}")
+                    return
+                wdone[0] += 1
+                time.sleep(0.05)
+
+        sth = threading.Thread(target=on_searcher, daemon=True)
+        wth = threading.Thread(target=on_writer, daemon=True)
+        sth.start()
+        wth.start()
+        try:
+            time.sleep(1)
+            out = migrate(P, on)
+            wait_for(lambda: all(storage(r, on) == "file" and marker(r, on) == str(gon)
+                                 for r in (R1, R2)), 120)
+            time.sleep(3)   # writes right after the switch too
+        finally:
+            sstop.set()
+            sth.join(120)
+            wth.join(120)
+        if sth.is_alive() or wth.is_alive():
+            raise RuntimeError("a search or a write of T5 did not end within 120 s")
         wait_for(lambda: index_rows(P, on) == table_rows(P, on), 60)
-        okp, dp = mg.matches_table(P, on)
-        # The copy is the graph; the changes after it are applied to it in
-        # memory from R1's own binlog (catch-up, Phase 2c).
         caught_up(P, R1)
-        wait_for(lambda: index_rows(R1, on) == table_rows(P, on), 60)
-        st1 = status(R1, on)
-        b1 = ann(R1, on, probe_vectors())
+        caught_up(P, R2)
+        wait_for(lambda: all(index_rows(r, on) == table_rows(P, on) for r in (R1, R2)), 60)
+        okp, dp = mg.matches_table(P, on)
+        first = [own_file_index(r, P, on, gon) for r in (R1, R2)]
+        firstm = [mg.matches_table(r, on) for r in (R1, R2)]
         record("T5 online=Y: P serves it from its files and applies later changes",
                "SUCCESS" in out and storage(P, on) == "file" and marker(P, on) == str(gon)
                and okp and meta(P, on)["state"] == "migrating_to_file",
                f"{out.strip()!r}; storage {storage(P, on)}; {dp}")
-        record("T5 the replicas keep answering from the stored copy and say what to do",
-               storage(R1, on) == "innodb" and storage(R2, on) == "innodb"
-               and b1 is not None and index_rows(R1, on) == table_rows(P, on)
-               and "Catch-up : on" in st1
-               and "MYVECTOR_INDEX_BUILD" in st1 and not files(R1, on),
-               f"R1: storage {storage(R1, on)}, {index_rows(R1, on)} rows, searches "
-               f"{'answer' if b1 is not None else 'fail'}; status: "
-               f"{[l for l in st1.splitlines() if 'Not following' in l]}")
+        record("T5 each replica wrote the online index to its own files, with the "
+               "changes made just before the move, and wrote nothing to the tables",
+               all(o for o, _ in first) and all(o for o, _ in firstm)
+               and wrote_nothing(R1) and wrote_nothing(R2)
+               and states(on) == ["migrating_to_file"] * 3
+               and meta(R1, on)["writer"] == puuid
+               and "Move to files" not in status(R1, on)
+               and not wfails and wdone[0] > 5,
+               " | ".join(d for _, d in first) + " | " + " | ".join(d for _, d in firstm)
+               + f"; states {states(on)}; {wdone[0]} write rounds on the primary "
+               f"meanwhile, failures: {wfails[:2]}")
+        record("T5 searches on R1 went on while it wrote the online index",
+               not sfails and sdone[0] > 0, f"{sdone[0]} searches, failures: {sfails[:2]}")
+        # From here on each replica applies the changes from its own binary
+        # log, as any file-backed online index does.
+        on.insert(150)
+        on.update(40)
+        on.delete(30)
+        caught_up(P, R1)
+        caught_up(P, R2)
+        wait_for(lambda: all(index_rows(r, on) == table_rows(P, on) for r in (R1, R2)), 60)
+        later = [mg.matches_table(r, on) for r in (R1, R2)]
+        R2.restart()
+        on.insert(40)
+        on.delete(10)
+        caught_up(P, R2)
+        wait_for(lambda: index_rows(R2, on) == table_rows(P, on), 90)
+        ok2r, d2r = own_file_index(R2, P, on, gon)
+        ok2m, d2m = mg.matches_table(R2, on)
+        record("T5 the replicas go on applying changes to their own online index, "
+               "R2 also after a restart",
+               all(o for o, _ in later) and ok2r and ok2m and wrote_nothing(R2),
+               " | ".join(d for _, d in later) + f" | R2 after its restart: {d2r}; {d2m}")
+        # A replica that was not running when the index moved: it loads the
+        # copy when it starts, applies what its binary log has since the
+        # checkpoint (and what arrives), and writes the index.
+        son = T["son"]
+        gson = meta(P, son)["gen"]
+        caught_up(P, R2)
+        idle.sh(["docker", "stop", R2.name])
+        son.insert(90)
+        son.delete(20)
+        out_s = migrate(P, son)
+        son.insert(70)
+        son.update(25)
+        idle.sh(["docker", "start", R2.name])
+        R2.srv.wait_ready()
+        wait_for(lambda: storage(R2, son) == "file" and marker(R2, son) == str(gson), 120)
+        son.insert(30)
+        caught_up(P, R2)
+        wait_for(lambda: index_rows(R2, son) == table_rows(P, son), 90)
+        oks, ds = own_file_index(R2, P, son, gson)
+        oksm, dsm = mg.matches_table(R2, son)
+        record("T5 a replica that was stopped when an online index moved writes it to "
+               "its own files after its start, with the changes made meanwhile",
+               "SUCCESS" in out_s and oks and oksm and wrote_nothing(R2),
+               f"{out_s.strip()[:80]!r}; {ds}; {dsm}")
         if not caught_up(P, R1):
             raise RuntimeError("R1 did not catch up")
         writable(R1, True)
@@ -366,8 +464,7 @@ def main():
         caught_up(P, R1)
         wait_for(lambda: index_rows(R1, on) == table_rows(P, on), 60)
         okr, dr = mg.matches_table(R1, on)
-        record("T5 a build on R1 gives it an online index on its own files, and leaves "
-               "the row alone",
+        record("T5 a build on R1 of its own online index leaves the row alone",
                "SUCCESS" in out_b and storage(R1, on) == "file"
                and marker(R1, on) == str(gon) and okr
                and meta(R1, on)["state"] == "migrating_to_file"
@@ -428,11 +525,11 @@ def main():
         okp, dp = mg.matches_table(P, on)
         b2 = answers(R2, on, probe_vectors())
         record("T5 a build from other options on the primary during the period leaves "
-               "the copy the replicas answer from",
+               "the kept copy, and R2's own online index",
                "ef=" not in opts and "SUCCESS" in out_o and okp and storage(P, on) == "file"
                and meta(P, on)["state"] == "migrating_to_file" and chunks(P, on) > 0
                and marker(P, on) == str(gon) and b2
-               and storage(R2, on) == "innodb",
+               and storage(R2, on) == "file" and marker(R2, on) == str(gon),
                f"build: {out_o.strip()!r}; P: {dp}, row {meta(P, on)['state']}, "
                f"{chunks(P, on)} chunk rows; R2: storage {storage(R2, on)}, searches "
                f"{'answer' if b2 else 'fail'}")
@@ -509,9 +606,27 @@ def main():
         # ---- T8: expiry ----
         x, xon, gone = T["x"], T["xon"], T["gone"]
         gx, gg = meta(P, x)["gen"], meta(P, gone)["gen"]
+        # R2 does not log what it replicates for a while: the changes since
+        # the primary's last checkpoint are not in its binary log, so it
+        # cannot bring an online index up to date and write it.
+        R2.sql("SET PERSIST_ONLY log_replica_updates = OFF;", db=None)
+        R2.restart()
+        caught_up(P, R2)
         o_x, o_on = migrate(P, x), migrate(P, xon)
         ok_e, d_e = exported(P, (R1, R2), x, gx)
         wait_for(lambda: "cannot be written" in status(R2, xon), 60)
+        st_off = status(R2, xon)
+        b_off = ann(R2, xon, probe_vectors()[:2])
+        record("T8 without log_replica_updates R2 does not write the online index: it "
+               "says why and answers from the stored copy",
+               "cannot be written" in st_off and "log_replica_updates" in st_off
+               and "MYVECTOR_INDEX_BUILD" in st_off and storage(R2, xon) == "innodb"
+               and b_off is not None and all(b_off) and not files(R2, xon)
+               and wait_for(lambda: storage(R1, xon) == "file", 90),
+               f"R2: storage {storage(R2, xon)}, searches "
+               f"{'answer' if b_off is not None and all(b_off) else 'fail'}; status: "
+               f"{[l for l in st_off.splitlines() if 'Not following' in l]}; R1: "
+               f"storage {storage(R1, xon)}")
         caught_up(P, R1)
         idle.sh(["docker", "stop", R1.name])   # R1 misses the whole period of `gone`
         o_g = migrate(P, gone)
@@ -540,6 +655,7 @@ def main():
         wait_for(lambda: "MYVECTOR_INDEX_BUILD" in status(R2, xon)
                  and ann(R2, xon, probe_vectors()[:2]) is None, 60)
         st2 = status(R2, xon)
+        R2.sql("RESET PERSIST log_replica_updates;", db=None)
         R2.restart()
         load(R2, x, gone)
         # The listener loads the online indexes after the server is ready.
@@ -664,7 +780,8 @@ def main():
         moved = time.time()
         o_kon = migrate(P, kon)
         ok_e, d_e = exported(P, (R1, R2), k, gk)
-        wait_for(lambda: "cannot be written" in status(R1, kon), 60)
+        kon_pre = wait_for(lambda: storage(R1, kon) == "file"
+                           and marker(R1, kon) == str(gkon), 90)
         if not (caught_up(P, R1) and caught_up(P, R2)):
             raise RuntimeError("the replicas did not catch up")
         # Late enough that the time counted from the takeover would end
@@ -687,9 +804,9 @@ def main():
         wait_for(lambda: index_rows(R1, kon) == table_rows(R1, kon), 60)
         okk, dk = mg.matches_table(R1, k)
         okkon, dkon = mg.matches_table(R1, kon)
-        record("T9 after a takeover in the period R1 writes the rows, keeps the files "
-               "it wrote, and writes the online index to its files too",
-               "SUCCESS" in o_k and "SUCCESS" in o_kon and ok_e and rc == 0
+        record("T9 after a takeover in the period R1 writes the rows and keeps the files "
+               "it wrote, of the online index too",
+               "SUCCESS" in o_k and "SUCCESS" in o_kon and ok_e and kon_pre and rc == 0
                and "a move to files is under way" in lines and mk["writer"] == R1.uuid()
                and storage(R1, k) == "file" and marker(R1, k) == str(gk) and okk
                and storage(R1, kon) == "file" and marker(R1, kon) == str(gkon) and okkon,

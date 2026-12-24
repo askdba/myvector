@@ -1011,10 +1011,21 @@ have passed since (checked every few seconds; a server that takes the index
 over continues). A follower of an index that is not `online=Y` writes the
 graph it follows to its own files, marked with the row's generation, once it
 has the writer's last checkpoint, and stops following; it writes nothing to
-the tables. A follower does not export an `online=Y` index yet: it serves
-the stored copy until the row is `dropped`, and the index is built again on
-it. A build on a server that does not write the row leaves the row alone and
+the tables. A follower did not export an `online=Y` index in this part: it
+served the stored copy until the row was `dropped`, and the index was built
+again on it (the fifth part, below, changes that). A build on a server that does not write the row leaves the row alone and
 marks its files with the row's generation.
+
+**As implemented (Phase 2b, fifth part).** A follower exports an `online=Y`
+index too, using the catch-up of Phase 2c: its graph holds the row's
+`ckpt_gtids` and every later transaction of this server's binary log. At a
+point where the listener is between two transactions with nothing queued, and
+has read every transaction of the graph's base set, the graph is written to
+this server's files with the listener's position and the row's generation, and
+is a file-backed index from then on. Where catch-up is off
+(`log_replica_updates = OFF`, or the logs since the checkpoint are gone) the
+follower serves the stored copy until the row is `dropped`, and the index is
+built again on it.
 
 ### 4.12 Checkpoint timer
 
@@ -1300,8 +1311,10 @@ Known limitations, to be revisited:
   checkpoint that replication has delivered and the follower has applied (D7). That is
   also the age of a follower's index that is not online, counted from the last build
   or refresh.
-- In replicated mode a follower cannot write an `online=Y` index to its own files
-  when the index is moved back to `file` (§4.11); it has to be built there.
+- In replicated mode a follower writes an `online=Y` index to its own files, when
+  the index is moved back to `file` (§4.11), only where catch-up is on
+  (`log_replica_updates = ON` and the binary logs since the checkpoint); elsewhere
+  it has to be built there.
 - Loading from InnoDB is much slower than from files (18 times at 1M × 768), mostly
   because every chunk is read as `HEX(col)` on one session.
 - The listener cannot read compressed transactions
@@ -1362,7 +1375,7 @@ the revision-2 design, and what the open decisions came to:
 | `MYVECTOR_INDEX_TAKEOVER` refuses when the transactions after `ckpt_gtids` are not in the local binlog (§4.10) | It always makes the server the writer and reports each index as resumed or as needing `MYVECTOR_INDEX_BUILD`: a refusal would leave no server that may rebuild. It is refused while a replication channel is configured, on a read-only server, and without `REPLICATION_SLAVE_ADMIN` |
 | Group Replication: the primary claims automatically; multi-primary mode refused (§4.10, D10) | Not built. Replicated mode refuses any member of a group (§10) |
 | A follower applies each checkpoint's chunks in memory (§4.10) | It does when the checkpoint fits in `myvector_checkpoint_buffer_bytes`, and reloads the index otherwise |
-| innodb → file: a binlog scan finds the exported index's resume position; followers export the writer's graph (§4.11) | An online index changes backend where the listener is between two transactions, which gives the position without a scan. A follower exports an index that is not `online=Y`; an `online=Y` index has to be built on it |
+| innodb → file: a binlog scan finds the exported index's resume position; followers export the writer's graph (§4.11) | An online index changes backend where the listener is between two transactions, which gives the position without a scan. A follower exports its index; an `online=Y` index once it has caught up from its own binary log (Phase 2c), and where it cannot, the index has to be built on it |
 | §5: the purged-GTID check | Phase 1b compared binlog files' `Previous_gtids` only; `gtid_purged` was added after the Phase 3 clone experiment loaded an index with changes missing ([#329](https://github.com/askdba/myvector/issues/329)) |
 | Phase 2c: the follower restarts "its stream" from the new `ckpt_gtids` (§4.10) | Built for `online=Y` indexes. A server has one stream for all its indexes: it is closed between two transactions and its start chosen again, and the indexes that did not get a new checkpoint skip what is read a second time (by GTID set, file-backed ones by position). A follower applies nothing between a new checkpoint and that restart |
 | Phase 3: decide the default storage and the plugin port | `storage=file` stays the default (D14); no plugin port (D15) |

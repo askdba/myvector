@@ -1057,6 +1057,19 @@ private:
     void catchupStop(const std::string& why);
     bool followExport(const IndexStore::Followed& row, const std::string& path,
                       unsigned long long epoch, std::string* why);
+    /* innodb -> file for an online index on a follower (4.11, fifth part):
+     * the follower thread asks (the generation and checkpoint of the row
+     * that is kept), and the binlog listener writes the files at a point
+     * where the graph holds exactly the row changes before its position
+     * (serveMigration()). Under m_migMutex. */
+    unsigned long long m_exportGen{0};  ///< 0: not asked for
+    unsigned long long m_exportSeq{0};
+    /// the generation of the dropped row a follower's graph was last
+    /// unloaded for (kUnload in followStored()); under m_graphLock
+    unsigned long long m_unloadGen{0};
+    std::chrono::steady_clock::time_point m_exportNext;
+    std::string m_exportWaiting;  ///< why not yet, for MYVECTOR_INDEX_STATUS
+    void followExportOnline(const MyVectorListenerPoint& at, const std::string& path);
     bool loadFromFiles(const string& path, bool requireSaved);
 
     /* ---- moving between files and InnoDB (RFC-005 4.11) ----
@@ -2818,9 +2831,9 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
             todo = kDelta;
         else if (toFile && !declared)
             /* The graph is the writer's last checkpoint, which is all of
-             * the index it moved. An online index would have to go on from
-             * this server's own binlog at exactly the point that checkpoint
-             * stands for; that is not done here yet. */
+             * the index it moved. An online index goes on from this
+             * server's own binlog, and is written at a point the binlog
+             * listener chooses (kStays, below). */
             todo = m_incrUpdates ? kStays : kExport;
         if (onlyUnload && todo != kUnload)
             todo = kNothing;
@@ -2886,6 +2899,7 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
         m_storedOnce = false;
         m_storePos = IndexStore::Position();
         m_graphEpoch = nextGraphEpoch();
+        m_unloadGen = row.generation;
         if (onlyUnload) {
             /* The column says files, and this server has none of its own. */
             m_innodb = false;
@@ -2918,10 +2932,47 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
         return;
     }
     if (todo == kStays) {
-        followProblem("its column says storage=file now, and an online index cannot be "
-                      "written to this server's files yet: build it here with "
-                      "MYVECTOR_INDEX_BUILD. This server answers from the copy its "
-                      "writer keeps in InnoDB until that is removed");
+        /* An online index (4.11, fifth part). Where the row changes after
+         * the checkpoint are applied from this server's binary log (4.10,
+         * Phase 2c), the graph is, at the right moment, all of the index:
+         * the binlog listener is asked to write it to this server's files
+         * (followExportOnline()). Where they are not, it can't be. */
+        bool on = false;
+        std::string off;
+        {
+            std::shared_lock<std::shared_mutex> g(m_graphLock);
+            if (m_graphEpoch != epoch)
+                return;
+            std::lock_guard<std::mutex> l(m_gtidMutex);
+            on = m_baseKnown || m_catchupPaused;
+            off = m_catchupOff;
+        }
+        if (on) {
+            {
+                std::lock_guard<std::mutex> l(m_migMutex);
+                if (m_exportGen != row.generation || m_exportSeq != row.ckpt_seq) {
+                    m_exportGen = row.generation;
+                    m_exportSeq = row.ckpt_seq;
+                    m_exportNext = std::chrono::steady_clock::time_point();
+                    m_exportWaiting = "waiting for the binlog listener (if it is not "
+                                      "running, build the index here with "
+                                      "MYVECTOR_INDEX_BUILD)";
+                }
+            }
+            followProblem("");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> l(m_migMutex);
+            m_exportGen = 0;
+            m_exportWaiting.clear();
+        }
+        followProblem("its column says storage=file now, and the index cannot be written "
+                      "to this server's files: the changes since its writer's last "
+                      "checkpoint are not applied here" +
+                      (off.empty() ? std::string() : " (" + off + ")") +
+                      ". Build it here with MYVECTOR_INDEX_BUILD. This server answers "
+                      "from the copy its writer keeps in InnoDB until that is removed");
         return;
     }
     if (todo != kDelta && now < m_followRetryAt)
@@ -3077,6 +3128,11 @@ string HNSWMemoryIndex::getStatus() {
                 else
                     ss << "Catch-up : off"
                        << (m_catchupOff.empty() ? "" : " (" + m_catchupOff + ")") << endl;
+            }
+            {
+                std::lock_guard<std::mutex> l(m_migMutex);
+                if (m_exportGen != 0)
+                    ss << "Move to files : " << m_exportWaiting << endl;
             }
         } else {
             ss << "Replication : writer" << endl;
@@ -3792,13 +3848,187 @@ std::string HNSWMemoryIndex::migrateFinish(const std::string& target,
 
 bool HNSWMemoryIndex::migrationWanted() {
     std::lock_guard<std::mutex> l(m_migMutex);
-    return m_mig.wanted && !m_mig.running &&
-           std::chrono::steady_clock::now() >= m_mig.next_try;
+    const auto now = std::chrono::steady_clock::now();
+    if (m_exportGen != 0 && now >= m_exportNext)
+        return true;
+    return m_mig.wanted && !m_mig.running && now >= m_mig.next_try;
+}
+
+/* followExportOnline - on the binlog listener's thread, between two
+ * transactions and with nothing queued. A follower's online index, caught up
+ * from this server's binary log (4.10, Phase 2c), holds its base set and
+ * every transaction the listener has read since its stream started. Once the
+ * listener has read every transaction of the base set too, the graph is
+ * exactly the row changes before the listener's position, which is what a
+ * file-backed index says of itself: it is written to this server's files
+ * with that position and is a file-backed online index from then on.
+ * Nothing is written to the tables. */
+void HNSWMemoryIndex::followExportOnline(const MyVectorListenerPoint& at,
+                                         const std::string& path) {
+    unsigned long long gen = 0, seq = 0;
+    {
+        std::lock_guard<std::mutex> l(m_migMutex);
+        if (m_exportGen == 0 || std::chrono::steady_clock::now() < m_exportNext)
+            return;
+        gen = m_exportGen;
+        seq = m_exportSeq;
+    }
+    auto later = [&](const std::string& why, int seconds) {
+        std::lock_guard<std::mutex> l(m_migMutex);
+        if (m_exportGen != gen)
+            return;
+        m_exportWaiting = why;
+        if (seconds > 0)
+            m_exportNext = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    };
+    auto withdraw = [&]() {
+        std::lock_guard<std::mutex> l(m_migMutex);
+        if (m_exportGen == gen) {
+            m_exportGen = 0;
+            m_exportWaiting.clear();
+        }
+    };
+    const string filename = MyVectorIndexBase(path, m_name) + ".hnsw.index";
+    const auto started = std::chrono::steady_clock::now();
+    unsigned long long epoch = 0;
+    string oldFile;
+    size_t oldPos = 0;
+    {
+        /* Shared: searches go on. The gate: no worker is inside a change
+         * (none is queued either). */
+        std::shared_lock<std::shared_mutex> g(m_graphLock);
+        std::unique_lock<std::shared_mutex> gate(m_writeGate);
+        auto* disk = dynamic_cast<hnswlib::HierarchicalDiskNSW<FP32>*>(m_alg_hnsw);
+        /* Asked for another graph than the one that is here now (reloaded,
+         * taken over, built, the column names InnoDB again): the follower
+         * thread asks again if it still applies. */
+        if (!m_follower || !m_innodb || !m_incrUpdates || m_declaredInnodb ||
+            disk == nullptr || !graphUsable() || m_storePos.generation != gen ||
+            m_storePos.ckpt_seq != seq) {
+            withdraw();
+            return;
+        }
+        if (m_buildsRunning > 0 || m_isParallelBuild)
+            return later("a build of the index is running here", 0);
+        MyVectorGtidSet base;
+        {
+            std::lock_guard<std::mutex> l(m_gtidMutex);
+            if (!m_baseKnown || m_catchupPending)
+                return later("waiting for the binlog listener to start again for it", 0);
+            base = m_baseGtids;
+        }
+        if (!at.gtids_known)
+            return later("the binlog listener does not know which transactions precede "
+                         "its position (see the server log); if that stays, build the "
+                         "index here with MYVECTOR_INDEX_BUILD", 10);
+        /* Also while the listener reads again what it had read: until it is
+         * back where it was, an index that goes by position is given none
+         * of those row changes, and this one would lose the ones it lacks. */
+        if (at.replaying || !at.applied.containsAll(base))
+            return later("the binlog listener has not yet read every transaction the "
+                         "index includes", 0);
+        epoch = m_graphEpoch;
+        getLastUpdateCoordinates(oldFile, oldPos);
+        const std::string before = disk->getExportGen();
+        setLastUpdateCoordinates(at.file, at.pos);
+        std::string failed;
+        /* The checkpoint id of an online index is its position. */
+        string ck;
+        getCheckPointString(ck);
+        try {
+            disk->setCheckPointId(ck);
+            disk->setExportGen(std::to_string(gen));
+            disk->saveIndex(filename);
+        } catch (const std::exception& e) {
+            failed = std::string("writing the index files failed: ") + e.what();
+        }
+        /* As finishSwitch(). */
+        if (failed.empty())
+            failed = myvector_sync_index_dir(path, m_name);
+        if (!failed.empty()) {
+            disk->setExportGen(before);
+            setLastUpdateCoordinates(oldFile, oldPos);
+            MYVEC_LOG_ERROR("Index %s: %s; still answering from the copy its writer keeps "
+                            "in InnoDB, trying again.",
+                            m_name.c_str(), failed.c_str());
+            return later("failed (" + failed + "), trying again", 10);
+        }
+    }
+    /* The listener is here, so no row change is read, queued or applied
+     * between the save and this. */
+    std::unique_lock<std::shared_mutex> g(m_graphLock);
+    if (m_graphEpoch != epoch || m_buildsRunning > 0 || !m_follower || m_declaredInnodb ||
+        m_storePos.generation != gen || m_storePos.ckpt_seq != seq) {
+        /* The row's time ended while the files were written, and the
+         * follower thread unloaded the graph (kUnload in followStored(),
+         * which leaves a file index with nothing loaded): the files are
+         * complete, hold that graph and are this server's index now. Loaded
+         * here, as a restart or MYVECTOR_INDEX_LOAD would; left unloaded,
+         * the index would not answer until one of those. Only if it was
+         * unloaded for the generation that was written: the tombstone of a
+         * later one makes these files older than the index, and a load
+         * refuses them (4.11). */
+        std::string marker;
+        const bool unloaded =
+            m_alg_hnsw == nullptr && !m_innodb && !m_follower && !m_declaredInnodb &&
+            m_buildsRunning == 0 && m_unloadGen == gen &&
+            hnswlib::HierarchicalDiskNSW<FP32>::readExportGen(filename, &marker) &&
+            marker == std::to_string(gen);
+        if (!unloaded || !loadFromFiles(path, true)) {
+            /* As followExport(): what was written is not the graph that is
+             * here. */
+            if (m_innodb && m_buildsRunning == 0) {
+                removeFiles(path);
+                setLastUpdateCoordinates(oldFile, oldPos);
+            }
+            withdraw();
+            return;
+        }
+        /* Nothing was read from the binlog since the files were written. */
+        m_fileGap = false;
+        setStorageError("");
+    }
+    const std::string writer = m_writerUuid;
+    m_innodb = false;
+    m_follower = false;
+    m_followWhole = false;
+    m_fileGap = false;
+    m_awaitActive = false;
+    m_storedOnce = false;
+    m_storePos = IndexStore::Position();
+    m_needFullSave = false;
+    m_isDirty = false;
+    m_graphEpoch = nextGraphEpoch();
+    catchupStop("");  // it goes by position from here on
+    cancelMigration();
+    withdraw();
+    {
+        std::lock_guard<std::mutex> l(m_optionsMutex);
+        bool comment_innodb = true;
+        MyVectorOptions seen(m_comment);
+        if (myvector_parse_storage(seen.getOption("storage"), &comment_innodb) &&
+            !comment_innodb && seen.sameExcept(MyVectorOptions(m_options), "storage"))
+            m_options = m_comment;
+    }
+    {
+        std::lock_guard<std::mutex> l(m_followMutex);
+        m_followError.clear();
+    }
+    MYVEC_LOG_INFO("Index %s: its writer %s moved it to files; this server wrote the "
+                   "index, with the changes since from its own binary log, to its own "
+                   "files (generation %llu, %s %lu, %lld ms) and no longer follows. "
+                   "Rows: %lu.",
+                   m_name.c_str(), writer.c_str(), gen, at.file.c_str(),
+                   (unsigned long)at.pos,
+                   (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - started).count(),
+                   (unsigned long)m_n_rows);
 }
 
 /* serveMigration - on the binlog listener's thread, at a safe point. */
 void HNSWMemoryIndex::serveMigration(const MyVectorListenerPoint& at,
                                      const std::string& path) {
+    followExportOnline(at, path);  // a follower's own move to files, if asked for
     /* The request is claimed, served and answered under the graph lock: a
      * load, build or drop (exclusive) cancels it either before the claim or
      * after the answer, never between, so the answer is always about the
