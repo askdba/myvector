@@ -385,6 +385,8 @@ def main():
             sstop.set()
             sth.join(120)
             wth.join(120)
+        if sth.is_alive() or wth.is_alive():
+            raise RuntimeError("a search or a write of T5 did not end within 120 s")
         wait_for(lambda: index_rows(P, on) == table_rows(P, on), 60)
         caught_up(P, R1)
         caught_up(P, R2)
@@ -778,7 +780,8 @@ def main():
         moved = time.time()
         o_kon = migrate(P, kon)
         ok_e, d_e = exported(P, (R1, R2), k, gk)
-        wait_for(lambda: storage(R1, kon) == "file" and marker(R1, kon) == str(gkon), 90)
+        kon_pre = wait_for(lambda: storage(R1, kon) == "file"
+                           and marker(R1, kon) == str(gkon), 90)
         if not (caught_up(P, R1) and caught_up(P, R2)):
             raise RuntimeError("the replicas did not catch up")
         # Late enough that the time counted from the takeover would end
@@ -803,7 +806,7 @@ def main():
         okkon, dkon = mg.matches_table(R1, kon)
         record("T9 after a takeover in the period R1 writes the rows and keeps the files "
                "it wrote, of the online index too",
-               "SUCCESS" in o_k and "SUCCESS" in o_kon and ok_e and rc == 0
+               "SUCCESS" in o_k and "SUCCESS" in o_kon and ok_e and kon_pre and rc == 0
                and "a move to files is under way" in lines and mk["writer"] == R1.uuid()
                and storage(R1, k) == "file" and marker(R1, k) == str(gk) and okk
                and storage(R1, kon) == "file" and marker(R1, kon) == str(gkon) and okkon,

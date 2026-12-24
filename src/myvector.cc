@@ -1064,6 +1064,9 @@ private:
      * (serveMigration()). Under m_migMutex. */
     unsigned long long m_exportGen{0};  ///< 0: not asked for
     unsigned long long m_exportSeq{0};
+    /// the generation of the dropped row a follower's graph was last
+    /// unloaded for (kUnload in followStored()); under m_graphLock
+    unsigned long long m_unloadGen{0};
     std::chrono::steady_clock::time_point m_exportNext;
     std::string m_exportWaiting;  ///< why not yet, for MYVECTOR_INDEX_STATUS
     void followExportOnline(const MyVectorListenerPoint& at, const std::string& path);
@@ -2896,6 +2899,7 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
         m_storedOnce = false;
         m_storePos = IndexStore::Position();
         m_graphEpoch = nextGraphEpoch();
+        m_unloadGen = row.generation;
         if (onlyUnload) {
             /* The column says files, and this server has none of its own. */
             m_innodb = false;
@@ -3960,11 +3964,14 @@ void HNSWMemoryIndex::followExportOnline(const MyVectorListenerPoint& at,
          * which leaves a file index with nothing loaded): the files are
          * complete, hold that graph and are this server's index now. Loaded
          * here, as a restart or MYVECTOR_INDEX_LOAD would; left unloaded,
-         * the index would not answer until one of those. */
+         * the index would not answer until one of those. Only if it was
+         * unloaded for the generation that was written: the tombstone of a
+         * later one makes these files older than the index, and a load
+         * refuses them (4.11). */
         std::string marker;
         const bool unloaded =
             m_alg_hnsw == nullptr && !m_innodb && !m_follower && !m_declaredInnodb &&
-            m_buildsRunning == 0 &&
+            m_buildsRunning == 0 && m_unloadGen == gen &&
             hnswlib::HierarchicalDiskNSW<FP32>::readExportGen(filename, &marker) &&
             marker == std::to_string(gen);
         if (!unloaded || !loadFromFiles(path, true)) {
