@@ -208,6 +208,9 @@ The RC images carry the suffix `-v1.26.12-rc1`. A command without it tests v1.26
 - [ ] Upgrade from v1.26.9 on a component server, as the release notes describe it: uninstall
   with the v1.26.9 `sql/myvector_uninstall_component.sql`, replace the library, run
   `sql/myvector_install_component.sql` of the RC, load an index built on v1.26.9 and search it.
+  Run it once with an `online=Y` index, so that the v1.26.9 binlog listener is running: the
+  v1.26.9 `UNINSTALL COMPONENT` is expected to fail with ERROR 3540 then (#189). Record what
+  gets the upgrade through, and put it in the release notes before the final tag.
   No script in the repository does this; it is a manual check.
 - [ ] Reinstall after uninstall works (Phase 3 subtest 3.3; `test-innodb-storage.py` check 7
   for an index stored in InnoDB).

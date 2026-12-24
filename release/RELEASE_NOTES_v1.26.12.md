@@ -321,7 +321,12 @@ Install, uninstall and loading:
   nothing. Uninstall a v1.26.9 component with the `sql/myvector_uninstall_component.sql` of
   v1.26.9, then replace the library and run this release's
   `sql/myvector_install_component.sql`. From this release on, use the script of the installed
-  release in the same way.
+  release in the same way. The v1.26.9 script does not stop the binlog listener, and on
+  v1.26.9 `UNINSTALL COMPONENT` fails with ERROR 3540 while the listener runs (issue #189,
+  fixed in this release). By then the script has dropped the procedures, the `myvector_columns`
+  view and three functions; the component and the indexes are still there, and this release's
+  install script creates those objects again. v1.26.9 has no call that stops the listener, and
+  this sequence has not been run on a server with a running listener: try it on a copy first.
 
 ### Installing and upgrading the SQL objects
 
