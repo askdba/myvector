@@ -1332,12 +1332,12 @@ public:
     }
 
     DeltaStatus loadDelta(const std::string& name, const Position& from, size_t max_bytes,
-                          StoredDelta* out, std::string* err) override {
+                          const Delta& local, StoredDelta* out, std::string* err) override {
         DeltaStatus status = DeltaStatus::Unavailable;
         run(
             [&](Session& s, std::string* e) {
                 status = DeltaStatus::Failed;  // if delta_in throws on stored data
-                status = delta_in(s, name, from, max_bytes, out, e);
+                status = delta_in(s, name, from, max_bytes, local, out, e);
                 s.exec("COMMIT", nullptr);
                 return status == DeltaStatus::Ok || status == DeltaStatus::Unchanged;
             },
@@ -1434,7 +1434,8 @@ public:
 private:
     /* The follower's read of RFC-005 4.10, steps 1 to 4. */
     static DeltaStatus delta_in(Session& s, const std::string& name, const Position& from,
-                                size_t max_bytes, StoredDelta* out, std::string* e) {
+                                size_t max_bytes, const Delta& local, StoredDelta* out,
+                                std::string* e) {
         *out = StoredDelta();
         if (!session_setup(s, e) ||
             !s.exec("START TRANSACTION WITH CONSISTENT SNAPSHOT", e))
@@ -1443,7 +1444,7 @@ private:
         bool found = false;
         if (!s.query("SELECT index_id, state, format_version, generation, ckpt_seq, "
                      "HEX(header), header_crc32, vec_chunk_nodes, lnk_chunk_nodes, "
-                     "node_count, HEX(index_name), update_ts, ckpt_chunks "
+                     "node_count, HEX(index_name), update_ts, ckpt_chunks, ckpt_gtids "
                      "FROM myvector.index_meta WHERE " + by_name(name),
                      [&](const Row& r) {
                          found = true;
@@ -1475,6 +1476,7 @@ private:
             return DeltaStatus::Reload;
         out->node_count = std::stoull(meta.cols[9]);
         out->update_ts = std::stoull(meta.cols[11]);
+        out->gtids = meta.cols[13];
 
         struct Tab {
             const char* table;
@@ -1567,6 +1569,86 @@ private:
                 if (rows < page)
                     break;
             }
+        }
+        /* Catch-up (4.10): the rows holding nodes the follower changed in
+         * memory, unless the checkpoints changed them too and they were read
+         * above. Their newest version up to the checkpoint is the writer's
+         * state of them. Nodes past the checkpoint's count are the
+         * follower's own and have no row. */
+        const std::vector<size_t>* changed_here[3] = {&local.vector_nodes, &local.link_nodes,
+                                                      &local.upper_nodes};
+        for (size_t i = 0; i < 3; i++) {
+            const Tab& t = tabs[i];
+            std::set<size_t> have, want;
+            for (const auto& r : *t.into)
+                have.insert(r.first / t.per);
+            for (size_t node : *changed_here[i])
+                if (node < out->node_count && !have.count(node / t.per))
+                    want.insert(node / t.per);
+            if (want.empty())
+                continue;
+            /* How large one row is, for the page size: chunks of a
+             * generation are all of one size but the last. */
+            size_t row_bytes = largest[i];
+            std::string len;
+            if (!scalar(s, std::string("SELECT COALESCE(MAX(LENGTH(") + t.col +
+                               ")), 0) FROM myvector." + t.table + " WHERE index_id = " + I +
+                               " AND generation = " + G + " AND version <= " + SEQ + " AND " +
+                               t.key + " = " + std::to_string(*want.begin()),
+                        &len, e))
+                return DeltaStatus::Unavailable;
+            row_bytes = std::max<size_t>(row_bytes, len.empty() ? 0 : std::stoull(len));
+            const size_t page = std::min<size_t>(
+                500, std::max<size_t>(1, kLoadBatchBytes / (2 * std::max<size_t>(1, row_bytes))));
+            std::string fail;
+            for (auto it = want.begin(); it != want.end();) {
+                std::string ids;
+                for (size_t n = 0; n < page && it != want.end(); n++, ++it)
+                    ids += (ids.empty() ? "" : ",") + std::to_string(*it);
+                long long last = -1;
+                bool ok = s.query(
+                    std::string("SELECT ") + t.key + ", crc32, HEX(" + t.col +
+                        ") FROM myvector." + t.table + " WHERE index_id = " + I +
+                        " AND generation = " + G + " AND version <= " + SEQ + " AND " + t.key +
+                        " IN (" + ids + ") ORDER BY " + t.key + ", version DESC",
+                    [&](const Row& r) {
+                        long long k = std::stoll(r.cols[0]);
+                        if (k == last)
+                            return true;  // an older version of the row just read
+                        std::string d;
+                        if (!unhex(r.cols[2], &d) || crc(d) != std::stoul(r.cols[1])) {
+                            fail = std::string(t.table) + ": row " + r.cols[0] +
+                                   " fails its CRC check";
+                            return false;
+                        }
+                        out->bytes += d.size();
+                        t.into->emplace_back((size_t)k * t.per, std::move(d));
+                        have.insert((size_t)k);
+                        last = k;
+                        return true;
+                    },
+                    e);
+                if (!ok)
+                    return DeltaStatus::Unavailable;
+                if (!fail.empty()) {
+                    *e = fail;
+                    return DeltaStatus::Failed;
+                }
+                if (out->bytes > max_bytes) {
+                    *e = std::to_string(out->bytes) + " bytes changed, with what was "
+                         "changed in memory here";
+                    return DeltaStatus::TooLarge;
+                }
+            }
+            for (size_t k : want)
+                if (!have.count(k)) {
+                    *e = std::string(t.table) + ": row " + std::to_string(k) +
+                         ", changed in memory here, is not stored";
+                    return DeltaStatus::Reload;
+                }
+            std::sort(t.into->begin(), t.into->end(),
+                      [](const std::pair<size_t, std::string>& a,
+                         const std::pair<size_t, std::string>& b) { return a.first < b.first; });
         }
         out->at = from;
         out->at.ckpt_seq = std::stoull(SEQ);

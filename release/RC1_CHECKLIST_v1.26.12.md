@@ -21,9 +21,9 @@ workflow does not prove the 26.10 jobs passed. Open each run and read the 26.10 
   ```
 - [ ] RFC-005 scope is as decided: Phases 0, 1a, 1b, 2, 2b and the Phase 3 measurements;
   replicated mode labelled experimental; Group Replication refused in replicated mode (PR #346); `storage=file` the default; no plugin port.
-- [ ] RFC-005 Phase 2c (catch-up in memory on followers) is in or out. If it is in, update the
-  sentences marked with the `phase-2c` HTML comment in `release/RELEASE_NOTES_v1.26.12.md` and
-  `docs/RFC-005-INNODB-INDEX-STORAGE.md`.
+- [ ] RFC-005 Phase 2c (catch-up in memory on followers) is in (PR #350): the release notes
+  ("Replicated mode" under Added, "Replica freshness" under Known limitations) and
+  `docs/RFC-005-INNODB-INDEX-STORAGE.md` describe it as built, for `online=Y` indexes.
 - [ ] No open PR that is meant for this release is unmerged (`gh pr list --base main`).
 - [ ] The behaviour changes in `release/RELEASE_NOTES_v1.26.12.md` ("Upgrade notes / behaviour
   changes") are accepted for a minor release.
@@ -83,8 +83,8 @@ gh workflow run pre-release-gate.yml --ref main
   (**blocking**). This is the gate for RFC-005: it runs `test-innodb-storage.py`,
   `test-innodb-online.py`, `test-innodb-migrate.py`, `test-innodb-replicated.py`,
   `test-innodb-takeover.py`, `test-innodb-migrate-replicated.py`,
-  `test-innodb-tofile-replicated.py` and `test-innodb-replicated-gr.py`, next to the older
-  scripts.
+  `test-innodb-tofile-replicated.py`, `test-innodb-replicated-gr.py` and
+  `test-innodb-catchup.py`, next to the older scripts.
 - [ ] **Pre-release gate** green, and the job `gate (26.10)` succeeded (**blocking**; it is
   non-blocking in the workflow).
 - [ ] `unit-tests` job of MyVector CI green (`tests/test_myvector_options.cc`,
@@ -171,7 +171,7 @@ failed=""
 for t in test-innodb-storage.py test-innodb-online.py test-innodb-migrate.py \
          test-innodb-replicated.py test-innodb-takeover.py \
          test-innodb-migrate-replicated.py test-innodb-tofile-replicated.py \
-         test-innodb-replicated-gr.py; do
+         test-innodb-replicated-gr.py test-innodb-catchup.py; do
   python3 "scripts/$t" --component-dir dist/component-26.10 --image mysql:26.10 || failed="$failed $t"
 done
 if [ -n "$failed" ]; then echo "FAILED:$failed"; false; else echo "all scripts passed"; fi

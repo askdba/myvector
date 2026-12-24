@@ -858,6 +858,8 @@ public:
     bool checkpointGtids(const MyVectorGtidSet& applied, bool own_only = false) override;
     void markStale(const std::string& why, const MyVectorGtidSet& observed) override;
     void finishCheckpoint() override;
+    bool catchupWanted() override;
+    bool catchupPoint(const MyVectorGtidSet* applied) override;
 
     bool searchVectorNN(VectorPtr qvec,
                         int dim,
@@ -979,9 +981,10 @@ private:
 
     /* ---- replicated mode (RFC-005 4.10) ----
      * m_follower: another server writes this index's rows; this one loads
-     * what replication brings (followStored(), once a second) and applies no
-     * row change of its own: its base set stays unknown, so the binlog
-     * workers skip it. Set with the graph, under m_graphLock held exclusively.
+     * what replication brings (followStored(), once a second) and never
+     * writes them. An online index also applies, in memory, the row changes
+     * of its own binlog that the checkpoint does not include (catch-up,
+     * below). Set with the graph, under m_graphLock held exclusively.
      * m_graphEpoch changes with every graph put in place or freed, so that
      * work prepared without the lock is dropped if the graph changed
      * meanwhile. */
@@ -1018,6 +1021,40 @@ private:
     std::chrono::steady_clock::time_point m_followShortSince, m_followRetryAt;
     void followProblem(const std::string& what);
     bool followReload(unsigned long long epoch, const std::string* adopt_path = nullptr);
+
+    /* ---- catch-up in memory on a follower (RFC-005 4.10, Phase 2c) ----
+     * A follower's online index has its base set too: the transactions of
+     * the checkpoint its graph was loaded from or brought to. The binlog
+     * workers apply the row changes of every other transaction to the graph
+     * in memory, as they do on the writer, so searches here see what
+     * replication has brought since that checkpoint. Nothing of it is
+     * stored. The next checkpoint puts the writer's graph back: it replaces
+     * every chunk the writer changed and every chunk changed here (the
+     * graph's dirty lists name them) and drops the nodes added here
+     * (m_followNodes is where they start).
+     *
+     * The listener has read past transactions that the new checkpoint does
+     * not include, and their changes are gone with the old graph, so each
+     * new base set asks the listener to start its stream again from a point
+     * all of whose earlier transactions are in the set (m_catchupPending,
+     * catchupPoint()). An index that does not ask has applied everything the
+     * listener read: its base set takes those transactions in, and it skips
+     * them when they come by again.
+     *
+     * While a checkpoint is read to be applied the base set is unknown
+     * (m_catchupPaused), so that the dirty lists stay as they were read:
+     * what the workers skip meanwhile comes by again after the restart.
+     * m_catchupOff: why nothing is applied, for MYVECTOR_INDEX_STATUS.
+     * The three under m_gtidMutex; m_followNodes under m_graphLock. */
+    size_t m_followNodes{0};
+    bool m_catchupPending{false};
+    bool m_catchupPaused{false};
+    std::string m_catchupOff;
+    std::string m_catchupLogged;  ///< the reason last logged (listener thread only)
+    bool followPause(IndexStore::Delta* local, unsigned long long epoch);
+    /// the graph is a checkpoint with these transactions (m_graphLock exclusive)
+    void catchupFrom(const std::string& gtids);
+    void catchupStop(const std::string& why);
     bool followExport(const IndexStore::Followed& row, const std::string& path,
                       unsigned long long epoch, std::string* why);
     bool loadFromFiles(const string& path, bool requireSaved);
@@ -1254,12 +1291,15 @@ bool HNSWMemoryIndex::initGraph() {
         std::lock_guard<std::mutex> l(m_gtidMutex);
         m_baseGtids.clear();
         m_baseKnown = false;
+        m_catchupPending = m_catchupPaused = false;
+        m_catchupOff.clear();
         m_builtGtids.clear();
         m_builtKnown = false;
     }
     m_storePos = IndexStore::Position();
     m_needFullSave = false;
     m_follower = false;
+    m_followNodes = 0;
     m_graphEpoch = nextGraphEpoch();
 
     return true;
@@ -2327,8 +2367,8 @@ bool HNSWMemoryIndex::installFromStore(StoreRead* r, bool requireSaved) {
     bool refused = false;  // the stored index is sound but can't be used now
     if (status == IndexStore::LoadStatus::Refused)
         refused = true;  // stored in the other mode (4.10): err says which
-    /* A follower applies no row change (4.10): what the listener has read
-     * does not matter to it. */
+    /* A follower's load does not depend on what the listener has read: see
+     * catchupFrom() below. */
     if (status == IndexStore::LoadStatus::Ok && usesGtids() && !pos.follower) {
         /* The stored graph includes the transactions in gtids; the listener
          * applies the others from the binlog. That only works if it has not
@@ -2379,6 +2419,7 @@ bool HNSWMemoryIndex::installFromStore(StoreRead* r, bool requireSaved) {
         r->fresh->setEf(m_ef_search);  // as initGraph() does: the ef_search option
         m_graphFailed = false;
         m_n_rows = r->fresh->getCurrentElementCount() - r->fresh->getDeletedCount();
+        m_followNodes = r->fresh->getCurrentElementCount();
         r->fresh = nullptr;
         r->space = nullptr;
         setUpdateTs(r->stored_ts);  // the refresh watermark saved with this graph
@@ -2395,6 +2436,8 @@ bool HNSWMemoryIndex::installFromStore(StoreRead* r, bool requireSaved) {
             std::lock_guard<std::mutex> l(m_gtidMutex);
             m_baseGtids = base;
             m_baseKnown = usesGtids() && !pos.follower;
+            m_catchupPending = m_catchupPaused = false;
+            m_catchupOff.clear();
             /* An index that does not follow the binlog by GTID was stored
              * with the executed set of its build (#333); "" before that. */
             m_builtKnown = !usesGtids() && !r->gtids.empty() &&
@@ -2402,6 +2445,11 @@ bool HNSWMemoryIndex::installFromStore(StoreRead* r, bool requireSaved) {
             if (!m_builtKnown)
                 m_builtGtids.clear();
         }
+        /* A follower applies the row changes after this checkpoint from its
+         * own binlog (catch-up, 4.10). Where the listener is does not matter
+         * to the load: it starts its stream again for this base set. */
+        if (pos.follower)
+            catchupFrom(r->gtids);
         /* The stored set is this graph's; a position left in memory by an
          * earlier build of this index here is another graph's, and the DROP
          * check would go by it first. */
@@ -2550,6 +2598,7 @@ bool HNSWMemoryIndex::followReload(unsigned long long epoch, const std::string* 
         followProblem(why);
         return false;
     }
+    const std::string gtids = r.gtids;
     if (!installFromStore(&r, true)) {
         std::string why = storageError();
         g.unlock();
@@ -2558,6 +2607,10 @@ bool HNSWMemoryIndex::followReload(unsigned long long epoch, const std::string* 
     }
     if (adopt) {
         m_innodb = true;
+        /* installFromStore() saw a file index, which has no base set: the
+         * catch-up of the copy starts here. */
+        if (m_follower)
+            catchupFrom(gtids);
         m_fileGap = false;
         m_awaitActive = false;
         cancelMigration();
@@ -2694,11 +2747,20 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
     unsigned long long epoch = 0;
     bool renamed = false;
     bool staleFiles = false;
+    bool resume = false;
     {
         std::shared_lock<std::shared_mutex> g(m_graphLock);
         epoch = m_graphEpoch;
         from = m_storePos;
         const bool following = graphUsable() && m_innodb && m_follower;
+        /* Catch-up was paused for a checkpoint that then was not applied
+         * (the row is at the graph's checkpoint again): it goes on from the
+         * base set it had, and the listener starts again for it. */
+        if (following && !m_followWhole && row.generation == from.generation &&
+            row.ckpt_seq == from.ckpt_seq) {
+            std::lock_guard<std::mutex> l(m_gtidMutex);
+            resume = m_catchupPaused;
+        }
         /* This server stored the graph it has, and another one writes the
          * rows now (it took over, 4.10): from writer to follower. */
         const bool was_writer = graphUsable() && m_innodb && m_storedOnce && !m_follower;
@@ -2775,6 +2837,16 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
             m_writerUuid = row.writer_uuid;
         }
     }
+    if (resume) {
+        std::shared_lock<std::shared_mutex> g(m_graphLock);
+        std::unique_lock<std::shared_mutex> gate(m_writeGate);
+        std::lock_guard<std::mutex> l(m_gtidMutex);
+        if (m_graphEpoch == epoch && m_follower && m_catchupPaused) {
+            m_catchupPaused = false;
+            m_baseKnown = true;
+            m_catchupPending = true;
+        }
+    }
     if (todo == kNothing)
         return;
     if (todo == kDemote) {
@@ -2788,10 +2860,7 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
         finishCheckpointLocked();
         m_follower = true;
         m_writerUuid = row.writer_uuid;
-        {
-            std::lock_guard<std::mutex> l(m_gtidMutex);
-            m_baseKnown = false;  // the binlog workers skip it from here on
-        }
+        catchupStop("");  // the binlog workers skip it until its writer's graph is loaded
         m_isDirty = false;
         m_followWhole = true;  // the graph holds changes no checkpoint has
         m_graphEpoch = nextGraphEpoch();
@@ -2881,7 +2950,13 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
     if (todo == kDelta) {
         IndexStore::StoredDelta d;
         std::string err;
-        DS status = st->loadDelta(m_name, from, g_checkpoint_buffer_bytes.load(), &d, &err);
+        /* What catch-up changed in memory is read back with the checkpoint,
+         * and nothing more is changed until it is applied. */
+        IndexStore::Delta local;
+        if (!followPause(&local, epoch))
+            return;  // loaded, built or dropped meanwhile: look again next time
+        DS status = st->loadDelta(m_name, from, g_checkpoint_buffer_bytes.load(), local, &d,
+                                  &err);
         if (status == DS::Unchanged)
             return;
         if (status == DS::NotReady) {
@@ -2916,11 +2991,17 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
             std::string failure;
             try {
                 disk->applyStoredDelta(d.header, d.node_count, d.vectors, d.links, d.upper,
-                                       &changed);
+                                       m_followNodes, &changed);
             } catch (const std::exception& e) {
                 failure = e.what();
             }
             if (failure.empty()) {
+                /* The graph is the writer's again: nothing in it is this
+                 * server's change, and catch-up goes on from this checkpoint. */
+                disk->clearFlushList();
+                m_isDirty = false;
+                m_followNodes = d.node_count;
+                catchupFrom(d.gtids);
                 d.at.follower = true;
                 d.at.writer_uuid = from.writer_uuid;
                 m_storePos = d.at;
@@ -2983,6 +3064,20 @@ string HNSWMemoryIndex::getStatus() {
             if (m_alg_hnsw)
                 ss << "Following : generation " << m_storePos.generation << ", checkpoint "
                    << m_storePos.ckpt_seq << endl;
+            if (m_alg_hnsw && usesGtids()) {
+                /* Phase 2c: whether the row changes after that checkpoint
+                 * are applied here, from this server's binary log. */
+                std::lock_guard<std::mutex> l(m_gtidMutex);
+                if (m_baseKnown && !m_catchupPending)
+                    ss << "Catch-up : on" << endl;
+                else if (m_baseKnown)
+                    ss << "Catch-up : starting (waiting for the binlog listener)" << endl;
+                else if (m_catchupPaused)
+                    ss << "Catch-up : paused (a checkpoint is being applied)" << endl;
+                else
+                    ss << "Catch-up : off"
+                       << (m_catchupOff.empty() ? "" : " (" + m_catchupOff + ")") << endl;
+            }
         } else {
             ss << "Replication : writer" << endl;
         }
@@ -3829,7 +3924,10 @@ bool HNSWMemoryIndex::skipsGtid(const MyVectorGtid* gtid) {
     if (!usesGtids())
         return false;
     std::lock_guard<std::mutex> l(m_gtidMutex);
-    if (!m_baseKnown)
+    /* A follower whose graph has a new base set applies nothing until the
+     * listener has started its stream again for it: what is read before
+     * that comes by again, in order. */
+    if (!m_baseKnown || m_catchupPending)
         return true;
     return gtid != nullptr && gtid->valid() && m_baseGtids.contains(*gtid);
 }
@@ -3849,6 +3947,129 @@ bool HNSWMemoryIndex::onlineDelete(const MyVectorGtid* gtid, KeyTypeInteger id) 
     if (skipsGtid(gtid))
         return true;
     return deleteVectorLocked(id);
+}
+
+/* ---- catch-up in memory on a follower (RFC-005 4.10, Phase 2c) ---- */
+
+/* catchupFrom - the graph is its writer's checkpoint, which includes the
+ * transactions in gtids: the row changes of all others are applied from here
+ * on. m_graphLock held exclusively. */
+void HNSWMemoryIndex::catchupFrom(const std::string& gtids) {
+    MyVectorGtidSet base;
+    const bool ok = usesGtids() && base.parse(gtids);
+    std::lock_guard<std::mutex> l(m_gtidMutex);
+    m_baseGtids = ok ? base : MyVectorGtidSet();
+    m_baseKnown = ok;
+    m_catchupPending = ok;
+    m_catchupPaused = false;
+    m_catchupOff = ok || !usesGtids() ? "" : "its checkpoint has an unreadable GTID set";
+}
+
+/* catchupStop - nothing is applied to the graph any more. m_graphLock held
+ * exclusively. */
+void HNSWMemoryIndex::catchupStop(const std::string& why) {
+    std::lock_guard<std::mutex> l(m_gtidMutex);
+    m_baseKnown = false;
+    m_catchupPending = false;
+    m_catchupPaused = false;
+    m_catchupOff = why;
+}
+
+/* followPause - before a checkpoint is read to be applied: stop applying row
+ * changes, and say which nodes of the checkpoint the graph is at were changed
+ * here since (*local). Only the follower thread applies a checkpoint, so the
+ * lists stay as they are until it has. False, with nothing changed, if the
+ * graph is not the one the caller looked at (epoch): it has its own base set
+ * and is not this checkpoint's to pause. */
+bool HNSWMemoryIndex::followPause(IndexStore::Delta* local, unsigned long long epoch) {
+    std::shared_lock<std::shared_mutex> g(m_graphLock);
+    if (m_graphEpoch != epoch)
+        return false;
+    std::unique_lock<std::shared_mutex> gate(m_writeGate);  // no change is half applied
+    auto* disk = dynamic_cast<hnswlib::HierarchicalDiskNSW<FP32>*>(m_alg_hnsw);
+    if (disk == nullptr || !m_follower)
+        return true;
+    {
+        std::lock_guard<std::mutex> l(m_gtidMutex);
+        if (m_baseKnown) {
+            m_baseKnown = false;
+            m_catchupPaused = true;
+        }
+        m_catchupPending = false;
+    }
+    std::set<hnswlib::tableint> full, level0, uppers;
+    disk->dirtyNodes(full, level0, uppers);
+    level0.insert(full.begin(), full.end());
+    uppers.insert(full.begin(), full.end());
+    /* Nodes from m_followNodes on were added here: they have no stored row,
+     * and are dropped when the checkpoint is applied. */
+    for (hnswlib::tableint node : full)
+        if (node < m_followNodes)
+            local->vector_nodes.push_back(node);
+    for (hnswlib::tableint node : level0)
+        if (node < m_followNodes)
+            local->link_nodes.push_back(node);
+    for (hnswlib::tableint node : uppers)
+        if (node < m_followNodes && disk->element_levels_[node] > 0)
+            local->upper_nodes.push_back(node);
+    return true;
+}
+
+/* catchupWanted - a follower's graph has a new base set, and the listener
+ * has not started its stream again for it. */
+bool HNSWMemoryIndex::catchupWanted() {
+    std::shared_lock<std::shared_mutex> g(m_graphLock);
+    if (!m_follower || !graphUsable() || !usesGtids())
+        return false;
+    std::lock_guard<std::mutex> l(m_gtidMutex);
+    return m_baseKnown && m_catchupPending;
+}
+
+/* catchupPoint - the listener is about to choose where its stream starts
+ * (again). Its queue is empty. applied: the transactions it has read so far,
+ * or nullptr at its first start. An index that waits for this keeps its base
+ * set, and the start is chosen for it (true). Every other follower has
+ * applied the row changes of those transactions: its base set takes them in,
+ * so that it skips them if the stream starts before them.
+ *
+ * So has an index this server writes. A checkpoint of it that is still being
+ * written would put an older set in place when it is published, and the
+ * index would then apply some of what is read again but not all of it:
+ * the checkpoint is finished first. */
+bool HNSWMemoryIndex::catchupPoint(const MyVectorGtidSet* applied) {
+    if (!usesGtids())
+        return false;
+    if (!m_follower.load()) {
+        /* At the listener's first start there is nothing to do for an index
+         * this server writes, and no lock is taken. The exclusive lock is
+         * for a stream restart only, which a server without a follower's
+         * index never has. */
+        if (applied == nullptr)
+            return false;
+        std::unique_lock<std::shared_mutex> g(m_graphLock);
+        if (!m_follower) {
+            finishCheckpointLocked();
+            std::lock_guard<std::mutex> l(m_gtidMutex);
+            if (m_baseKnown)
+                m_baseGtids.unionWith(*applied);
+            return false;
+        }
+        // a follower since the check: as below
+    }
+    std::shared_lock<std::shared_mutex> g(m_graphLock);
+    if (!m_follower || !usesGtids())
+        return false;
+    std::unique_lock<std::shared_mutex> gate(m_writeGate);
+    std::lock_guard<std::mutex> l(m_gtidMutex);
+    if (!m_baseKnown)
+        return false;
+    if (m_catchupPending) {
+        m_catchupPending = false;
+        return true;
+    }
+    if (applied != nullptr)
+        m_baseGtids.unionWith(*applied);
+    return false;
 }
 
 /* checkpointGtids - RFC-005 4.4. Called by the binlog listener between two
@@ -4184,6 +4405,19 @@ void HNSWMemoryIndex::markStale(const std::string& why, const MyVectorGtidSet& o
         std::lock_guard<std::mutex> l(m_gtidMutex);
         if (!m_baseKnown || !(m_baseGtids == observed))
             return;  // rebuilt or reloaded since it was judged
+    }
+    if (m_follower) {
+        /* The graph is its writer's checkpoint and stays; only the changes
+         * after it can't be applied here. The next checkpoint is tried again. */
+        catchupStop(why);
+        g.unlock();
+        if (why != m_catchupLogged) {
+            MYVEC_LOG_WARN("Index %s: %s. The changes after its writer's last checkpoint "
+                           "are not applied here; the index follows the checkpoints.",
+                           m_name.c_str(), why.c_str());
+            m_catchupLogged = why;
+        }
+        return;
     }
     delete m_alg_hnsw;
     delete m_space;
@@ -6478,7 +6712,8 @@ void myvector_table_op(const string& dbname,
                        const string& binlogfile,
                        const size_t& binlogpos,
                        bool isDelete,
-                       const MyVectorGtid* gtid) {
+                       const MyVectorGtid* gtid,
+                       bool replay) {
     string vecid = dbname + "." + tbname + "." + cname;
     AbstractVectorIndex* vi = g_indexes.get(vecid);
 
@@ -6491,6 +6726,12 @@ void myvector_table_op(const string& dbname,
          * before the column's COMMENT changed to non-online must not update the
          * rebuilt index (#283 review). */
         if (!vi->supportsIncrUpdates())
+            return;
+        /* The listener is reading again what it has read before, for a
+         * follower's catch-up (RFC-005 4.10). An index that goes by position
+         * has applied this event, at a position later than the one it was
+         * saved with. */
+        if (replay && !vi->usesGtids())
             return;
         vi->getLastUpdateCoordinates(binlogfileold, binlogposold);
         /* An index stored in InnoDB decides by the event's transaction (inside
@@ -6668,6 +6909,9 @@ std::vector<string> myvector_evict_dropped(const string& db,
      *   under a recreated table's name (#288 review). */
     auto builtBeforeDrop = [&](AbstractVectorIndex* vi) {
         if (vi->usesGtids()) {
+            /* A follower's index goes when its writer drops it (4.10). */
+            if (vi->isFollower())
+                return false;
             /* Built before the DROP unless its base set includes the DROP. An
              * index with no base set is being built now, on the new table. */
             MyVectorGtidSet base;
@@ -6720,6 +6964,37 @@ void myvector_gtid_indexes(std::vector<std::pair<string, MyVectorGtidSet>>* out)
         MyVectorGtidSet base;
         if (vi->usesGtids() && vi->isReady() && vi->getBaseGtids(&base))
             out->emplace_back(name, base);
+    }
+}
+
+bool myvector_index_follows(const string& vecid) {
+    AbstractVectorIndex* vi = g_indexes.has(vecid) ? g_indexes.get(vecid) : nullptr;
+    if (!vi)
+        return false;
+    SharedLockGuard l(vi);
+    return vi->isFollower();
+}
+
+bool myvector_catchup_wanted() {
+    for (const string& name : g_indexes.names()) {
+        AbstractVectorIndex* vi = g_indexes.has(name) ? g_indexes.get(name) : nullptr;
+        if (!vi)
+            continue;
+        SharedLockGuard l(vi);
+        if (vi->catchupWanted())
+            return true;
+    }
+    return false;
+}
+
+void myvector_catchup_point(const MyVectorGtidSet* applied, std::vector<string>* waiting) {
+    for (const string& name : g_indexes.names()) {
+        AbstractVectorIndex* vi = g_indexes.has(name) ? g_indexes.get(name) : nullptr;
+        if (!vi)
+            continue;
+        SharedLockGuard l(vi);
+        if (vi->catchupPoint(applied) && waiting != nullptr)
+            waiting->push_back(name);
     }
 }
 
