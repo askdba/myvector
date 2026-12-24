@@ -3913,7 +3913,7 @@ void HNSWMemoryIndex::followExportOnline(const MyVectorListenerPoint& at,
         }
         if (!at.gtids_known)
             return later("the binlog listener does not know which transactions precede "
-                         "its position (see the server log)", 0);
+                         "its position (see the server log)", 10);
         /* Also while the listener reads again what it had read: until it is
          * back where it was, an index that goes by position is given none
          * of those row changes, and this one would lose the ones it lacks. */
