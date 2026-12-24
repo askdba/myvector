@@ -3955,13 +3955,31 @@ void HNSWMemoryIndex::followExportOnline(const MyVectorListenerPoint& at,
     std::unique_lock<std::shared_mutex> g(m_graphLock);
     if (m_graphEpoch != epoch || m_buildsRunning > 0 || !m_follower || m_declaredInnodb ||
         m_storePos.generation != gen || m_storePos.ckpt_seq != seq) {
-        /* As followExport(): what was written is not the graph that is here. */
-        if (m_innodb && m_buildsRunning == 0) {
-            removeFiles(path);
-            setLastUpdateCoordinates(oldFile, oldPos);
+        /* The row's time ended while the files were written, and the
+         * follower thread unloaded the graph (kUnload in followStored(),
+         * which leaves a file index with nothing loaded): the files are
+         * complete, hold that graph and are this server's index now. Loaded
+         * here, as a restart or MYVECTOR_INDEX_LOAD would; left unloaded,
+         * the index would not answer until one of those. */
+        std::string marker;
+        const bool unloaded =
+            m_alg_hnsw == nullptr && !m_innodb && !m_follower && !m_declaredInnodb &&
+            m_buildsRunning == 0 &&
+            hnswlib::HierarchicalDiskNSW<FP32>::readExportGen(filename, &marker) &&
+            marker == std::to_string(gen);
+        if (!unloaded || !loadFromFiles(path, true)) {
+            /* As followExport(): what was written is not the graph that is
+             * here. */
+            if (m_innodb && m_buildsRunning == 0) {
+                removeFiles(path);
+                setLastUpdateCoordinates(oldFile, oldPos);
+            }
+            withdraw();
+            return;
         }
-        withdraw();
-        return;
+        /* Nothing was read from the binlog since the files were written. */
+        m_fileGap = false;
+        setStorageError("");
     }
     const std::string writer = m_writerUuid;
     m_innodb = false;

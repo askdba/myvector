@@ -619,10 +619,10 @@ def main():
                "says why and answers from the stored copy",
                "cannot be written" in st_off and "log_replica_updates" in st_off
                and "MYVECTOR_INDEX_BUILD" in st_off and storage(R2, xon) == "innodb"
-               and b_off is not None and not files(R2, xon)
+               and b_off is not None and all(b_off) and not files(R2, xon)
                and wait_for(lambda: storage(R1, xon) == "file", 90),
                f"R2: storage {storage(R2, xon)}, searches "
-               f"{'answer' if b_off is not None else 'fail'}; status: "
+               f"{'answer' if b_off is not None and all(b_off) else 'fail'}; status: "
                f"{[l for l in st_off.splitlines() if 'Not following' in l]}; R1: "
                f"storage {storage(R1, xon)}")
         caught_up(P, R1)
