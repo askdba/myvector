@@ -339,8 +339,10 @@ Install, uninstall and loading:
      v1.26.9 had recorded a newer binlog position in the index files than the rows it saved.
      After the rebuild the row was found, and a row inserted afterwards was still in the index
      after another restart.
-  6. Load the other indexes with `MYVECTOR_INDEX_LOAD` as after any restart; an index built by
-     v1.26.9 without `online=Y` loaded and answered.
+  6. Bring back the other indexes as after any restart: `MYVECTOR_INDEX_LOAD` for an HNSW
+     index (one built by v1.26.9 without `online=Y` loaded and answered in the test), and
+     `MYVECTOR_INDEX_BUILD` for a KNN index, which is kept in memory only and has no files to
+     load.
 
   From this release on, uninstall with the script of the installed release. Not tested: MySQL
   9.7, x86_64, a replica, and a step 1 that does end in ERROR 3540 (the uninstall after a restart
