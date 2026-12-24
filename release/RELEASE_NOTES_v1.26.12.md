@@ -138,7 +138,11 @@ succeed silently are now errors, and some indexes must be rebuilt.
   gains it when it is rebuilt.
 - **Distance computations are vectorized** (L2, inner product and cosine; NEON on arm64, SSE on
   x86). As measured for the change on arm64, the fashion-mnist-784 index build took 48.3 s
-  instead of 82.5 s.
+  instead of 82.5 s. On x86 this is not confirmed: in the benchmark workflow's run for this
+  release (10,000 synthetic rows, GitHub's x86 runners) index build time was 12% to 52% above
+  the v1.26.9 baselines, while the same benchmark on one arm64 machine was about 25% faster
+  than v1.26.9. Not explained yet; the graphs with more links per node (above) cost build time
+  on every architecture.
 - **Component: `myvector_construct()` with constant arguments is converted once per statement**,
   not per row (issue #214). Brute-force KNN over 10,000 rows went from about 157 ms to about
   10 ms, the plugin's speed.
@@ -335,8 +339,9 @@ Install, uninstall and loading:
      it again, and this release's functions (`myvector_binlog_stop`, for one) did not exist.
   4. Run this release's `sql/myvector_install_component.sql`.
   5. **Rebuild every `online=Y` index** with `MYVECTOR_INDEX_BUILD`. In the test the index
-     written by v1.26.9 loaded, but a row inserted after its last build was missing from it:
-     v1.26.9 had recorded a newer binlog position in the index files than the rows it saved.
+     written by v1.26.9 loaded, but a row inserted after its last build was missing from it
+     (the index files carried a newer binlog position than the rows saved in them; v1.26.9 does
+     not replay the binary log after a restart either).
      After the rebuild the row was found, and a row inserted afterwards was still in the index
      after another restart.
   6. Bring back the other indexes as after any restart: `MYVECTOR_INDEX_LOAD` for an HNSW
@@ -383,6 +388,11 @@ Install, uninstall and loading:
   `mysql9.7-component`) now run MySQL 8.0.46, 8.4.13 and 9.7.4. `Dockerfile.component`,
   `Dockerfile.oraclelinux8` and `Dockerfile.oraclelinux9` require the `MYSQL_VERSION` build
   argument.
+- **Release candidates are prereleases with their own image tags** (PR #352). A tag with a
+  suffix, such as `v1.26.12-rc1`, creates a GitHub prerelease and publishes its images as
+  `<tag>-v1.26.12-rc1` (`mysql8.4-v1.26.12-rc1`, `mysql8.4-component-v1.26.12-rc1`,
+  `mysql26.10-v1.26.12-rc1`, ...). `latest` and the moving tags above stay on the last final
+  release until the final tag. Release candidates of v1.26.9 and earlier moved them.
 - **The MCP components are not in this repository, its artifacts or its images.**
   `component_mcp_guard`, `component_mcp`, the `mysql_mcp` SQL tool pack and the
   `ghcr.io/askdba/mysql-mcp` images are in

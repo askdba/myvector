@@ -1,7 +1,9 @@
 # RC1 Status - v1.26.12
 
 RC tag: `v1.26.12-rc1` — **not pushed yet**; this file records the state before the tag.
-Source under test: `811bc26` (`main` after PR #350). The commits after it change documents only.
+Source under test: `811bc26` (`main` after PR #350). The commits after it change documents only
+(`git diff --stat 811bc26 <tag commit>` lists `CHANGELOG.md` and files under `release/`); the
+tag goes on the last of them.
 Final release tag: `v1.26.12`
 Date: 2026-12-24
 
@@ -71,7 +73,8 @@ x86 runner would settle it. Not explained yet; to be decided before the final ta
 
 ### 26.10 (manual, aarch64; no baseline exists, this is the first figure)
 
-`scripts/myvectorbench.py --mysql-version 26.10 --build-path component --ann-gate`: index build
+`python3 scripts/myvectorbench.py --mysql-version 26.10 --build-path component --ann-gate
+--artifact-dir dist/component-26.10 --output results/rc1-bench-component-26.10.json`: index build
 4.78 s, insert 3527 QPS, KNN 188.5 QPS (p99 5.6 ms), ANN 941.7 QPS (p50 1.0 ms, p99 1.6 ms),
 recall@10 0.98.
 

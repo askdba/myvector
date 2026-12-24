@@ -32,9 +32,13 @@ workflow does not prove the 26.10 jobs passed. Open each run and read the 26.10 
 ## 2) Branch and tag prep
 
 - [ ] Verify `main` is clean and CI is green.
-- [ ] `CHANGELOG.md` keeps the heading `## [Unreleased]` for the RC; it is dated at the final tag.
+- [ ] `CHANGELOG.md` has the release's entries under `## [1.26.12] - TBD`, below an empty
+  `## [Unreleased]` (done in PR #353); the date replaces `TBD` at the final tag.
 - [ ] `release/RELEASE_NOTES_v1.26.12.md` keeps "Release date: TBD" for the RC.
-- [ ] Record the commit SHA of `main` that the gates run on in `RC1_STATUS_v1.26.12.md`.
+- [ ] Record the commit SHA of `main` that the gates run on in `RC1_STATUS_v1.26.12.md`. If
+  commits that change documents only follow it, the tag goes on the last of them: record that
+  SHA too, and check `git diff --stat <gate SHA> <tag SHA>` lists no file outside `release/`,
+  `docs/`, `CHANGELOG.md` and `CLAUDE.md`.
 - [ ] Create and push RC tag (**only after the pre-tag checks of section 3 and sections 4-5
   pass and Go/No-Go is recorded**; the checks under "After the RC tag is pushed" in section 3,
   and sections 6 and 7, come after the tag). Tag the recorded commit, not whatever is checked
