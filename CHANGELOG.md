@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.12] - TBD
+
 ### Added
 - **HNSW indexes can be stored in InnoDB** (RFC-005 Phase 1a, [docs/RFC-005-INNODB-INDEX-STORAGE.md](docs/RFC-005-INNODB-INDEX-STORAGE.md)). With `storage=innodb` in a column's options, the component keeps the index in tables in a new `myvector` schema (`index_meta`, `index_vectors`, `index_links`, `index_upper`) instead of files in `myvector_index_dir`, so it is crash-safe through InnoDB and included in backups. A build writes a new generation in bounded transactions and publishes it with a compare-and-set; a load reads it in one consistent snapshot and checks CRCs, the header and every neighbor list before the graph is used; a drop leaves a tombstone so generation numbers never reset. Writes stay out of the binlog (`sql_log_bin = 0`): each server keeps its own rows. The component runs this SQL on its own thread, as the locked account `'mysql.myvector'@'localhost'` the install script creates. Refused with a clear error: the plugin build, `gtid_mode` off, `read_only` / `super_read_only` on, KNN indexes, and a `max_allowed_packet` too small for one node. `scripts/test-innodb-storage.py` (component 8.4, 9.7, 26.10; plugin refusal) runs in the `integration-scripts` CI job.
   - The file loader's header checks moved into `validateHeader()` and helpers shared with the InnoDB loader; file-loading behavior is unchanged (`scripts/test-hnsw-loader-hardening.py`).
