@@ -7,14 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- **Replicas move `online=Y` indexes to files by themselves** (RFC-005 Phase 2b,
-  fifth part). After `MYVECTOR_INDEX_MIGRATE` to `file` on the primary, a replica
-  writes an online index to its own files once it has caught up from its own
-  binary log. Needs `log_replica_updates = ON` on the replica. Before, the index
-  had to be built again on each replica.
-
 ## [1.26.12] - TBD
 
 ### Added
@@ -138,6 +130,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`test-filtered-ann.py`, `test-filtered-ann-broad.py`, `test-ef-search.py`,
   `test-online-updates-idle.py`). It covers the plugin (8.4) and the components (8.4, 9.7,
   26.7); before, these scripts ran only by hand.
+
+- **Replicas move `online=Y` indexes to files by themselves** (RFC-005 Phase 2b,
+  fifth part). After `MYVECTOR_INDEX_MIGRATE` to `file` on the primary, a replica
+  writes an online index to its own files once it has caught up from its own
+  binary log. Needs `log_replica_updates = ON` on the replica. Before, the index
+  had to be built again on each replica.
 
 ### Changed
 - **Behaviour change: a missing or unknown index `type` is now an error** (PR #160).
