@@ -123,8 +123,7 @@ def main():
     tag = f"myv-catch-{os.getpid()}"
     net = tag
     idle.sh(["docker", "network", "create", net])
-    A = rep.Node(args.image, tag + "-a", net, 1)
-    B = rep.Node(args.image, tag + "-b", net, 2)
+    nodes = []
 
     def record(what, ok, detail=""):
         results.append(bool(ok))
@@ -307,6 +306,10 @@ def main():
         return node.log().count(f"Index {t.idx}: applied checkpoint")
 
     try:
+        A = rep.Node(args.image, tag + "-a", net, 1)
+        nodes.append(A)
+        B = rep.Node(args.image, tag + "-b", net, 2)
+        nodes.append(B)
         for n in (A, B):
             n.srv.wait_ready()
             n.sql("RESET BINARY LOGS AND GTIDS;", db=None)
@@ -465,13 +468,17 @@ def main():
         # At least 25 s, and until B has applied three checkpoints under
         # the load (a slow machine takes longer over each).
         began = time.time()
-        while time.time() - began < 25 or \
-                (applied(B, t1) - deltas < 3 and time.time() - began < 120):
-            time.sleep(1)
+        under_load = 0
+        try:
+            while time.time() - began < 25 or \
+                    (applied(B, t1) - deltas < 3 and time.time() - began < 120):
+                time.sleep(1)
+            under_load = applied(B, t1) - deltas
+        finally:
+            stop[0] = True
+            for th in threads:
+                th.join()
         wrote = int(time.time() - began)
-        stop[0] = True
-        for th in threads:
-            th.join()
         wait_settled(A, t1)
         wait_settled(A, t2)
         ok1, d1 = follows(A, B, t1)
@@ -489,10 +496,10 @@ def main():
         caught_up(A, B)
         record("C5 checkpoints arriving under a write load: B ends with A's graphs",
                ok1 and ok2 and ok3 and not errors and failed_searches[0] == 0
-               and searches[0] > 0 and applied(B, t1) - deltas >= 3 and whole_loads(B, t1) == loads
+               and searches[0] > 0 and under_load >= 3 and whole_loads(B, t1) == loads
                and "could not be applied" not in log and replica_ok(B)[0],
                f"{wrote} s of writes, A's checkpoint {seq0} -> {at(A, t1)}; "
-               f"{applied(B, t1) - deltas} checkpoints applied on B, "
+               f"{under_load} checkpoints applied on B under the load, "
                f"{whole_loads(B, t1) - loads} whole loads, {failed_searches[0]} of "
                f"{searches[0]} searches failed; {d1} | {d2} | {d3} {errors[:1]}")
 
@@ -644,9 +651,9 @@ def main():
             record(f"{who}'s log has no crash", not bad, f"{bad[:2]}")
     finally:
         if args.keep:
-            print(f"kept: {A.name} {B.name} (network {net})")
+            print(f"kept: {' '.join(n.name for n in nodes)} (network {net})")
         else:
-            for n in (A, B):
+            for n in nodes:
                 n.srv.remove()
             idle.sh(["docker", "network", "rm", net], check=False)
 

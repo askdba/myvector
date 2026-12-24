@@ -3923,7 +3923,10 @@ bool HNSWMemoryIndex::skipsGtid(const MyVectorGtid* gtid) {
     if (!usesGtids())
         return false;
     std::lock_guard<std::mutex> l(m_gtidMutex);
-    if (!m_baseKnown)
+    /* A follower whose graph has a new base set applies nothing until the
+     * listener has started its stream again for it: what is read before
+     * that comes by again, in order. */
+    if (!m_baseKnown || m_catchupPending)
         return true;
     return gtid != nullptr && gtid->valid() && m_baseGtids.contains(*gtid);
 }

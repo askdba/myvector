@@ -2740,7 +2740,7 @@ private:
         /* A follower applies what replication brought, which is in this
          * server's binary logs only with log_replica_updates. */
         {
-            bool logged = true, asked = false;
+            bool logged = true, read = true, asked = false;
             for (auto it = indexes.begin(); it != indexes.end();) {
                 if (!myvector_index_follows(it->first)) {
                     ++it;
@@ -2749,17 +2749,28 @@ private:
                 if (!asked) {
                     asked = true;
                     std::string lru;
-                    if (fetch_global(hnd, "log_replica_updates", &lru))
-                        logged = lru != "0" && lru != "OFF";
+                    /* On a server that is still starting the statement may
+                     * fail. Not read is not ON: the index then follows the
+                     * checkpoints, and the next one asks again. */
+                    read = false;
+                    for (int attempt = 0; attempt < 5 && !read; attempt++) {
+                        if (attempt > 0)
+                            std::this_thread::sleep_for(std::chrono::seconds(1));
+                        read = fetch_global(hnd, "log_replica_updates", &lru);
+                    }
+                    logged = read && lru != "0" && lru != "OFF";
                 }
                 if (logged) {
                     ++it;
                     continue;
                 }
-                myvector_gtid_index_stale(it->first,
-                                          "log_replica_updates is OFF on this server: what "
-                                          "replication brings is not in its binary logs",
-                                          it->second);
+                myvector_gtid_index_stale(
+                    it->first,
+                    read ? "log_replica_updates is OFF on this server: what replication "
+                           "brings is not in its binary logs"
+                         : "log_replica_updates could not be read on this server (the "
+                           "next checkpoint tries again)",
+                    it->second);
                 it = indexes.erase(it);
             }
         }
@@ -2942,9 +2953,11 @@ private:
                 continue;
             const std::string key = vecid.substr(0, dot);
             auto found = discoverOnlineColumns(key.substr(0, dot0), key.substr(dot0 + 1));
-            if (found.empty())
-                continue;  // not read, or not online: what is registered stays
+            /* Also when nothing was found, which may be a connection that
+             * failed: the table's next event then looks it up once more. */
             g_NonOnlineTables.erase(key);
+            if (found.empty())
+                continue;  // what is registered stays
             std::lock_guard<std::mutex> lk(binlog_stream_mutex_);
             auto& cols = g_OnlineVectorIndexes[key];
             for (auto vc : found) {
