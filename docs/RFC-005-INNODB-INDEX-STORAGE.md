@@ -1016,6 +1016,17 @@ the stored copy until the row is `dropped`, and the index is built again on
 it. A build on a server that does not write the row leaves the row alone and
 marks its files with the row's generation.
 
+**As implemented (Phase 2b, fifth part).** A follower exports an `online=Y`
+index too, using the catch-up of Phase 2c: its graph holds the row's
+`ckpt_gtids` and every later transaction of this server's binary log. At a
+point where the listener is between two transactions with nothing queued, and
+has read every transaction of the graph's base set, the graph is written to
+this server's files with the listener's position and the row's generation, and
+is a file-backed index from then on. Where catch-up is off
+(`log_replica_updates = OFF`, or the logs since the checkpoint are gone) the
+follower serves the stored copy until the row is `dropped`, and the index is
+built again on it.
+
 ### 4.12 Checkpoint timer
 
 ```text

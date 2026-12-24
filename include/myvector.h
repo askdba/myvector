@@ -109,6 +109,10 @@ struct MyVectorListenerPoint {
     bool gtids_known = false;
     std::string file;
     size_t pos = 0;
+    /// the listener is reading again what it read before a stream restart
+    /// (Phase 2c): row changes up to where it was are not given to indexes
+    /// that go by position
+    bool replaying = false;
 };
 
 /* Interface for various types of vector indexes. Initial design is based

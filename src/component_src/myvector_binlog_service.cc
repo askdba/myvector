@@ -3051,6 +3051,8 @@ private:
         }
         if (at.file.empty() || at.pos == 0)
             return;
+        at.replaying = !replay_file_.empty() &&
+                       isAfter(replay_file_, replay_pos_, at.file, at.pos);
         myvector_serve_migrations(at);
     }
 
