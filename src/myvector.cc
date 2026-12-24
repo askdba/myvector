@@ -2950,7 +2950,9 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
                     m_exportGen = row.generation;
                     m_exportSeq = row.ckpt_seq;
                     m_exportNext = std::chrono::steady_clock::time_point();
-                    m_exportWaiting = "waiting for the binlog listener";
+                    m_exportWaiting = "waiting for the binlog listener (if it is not "
+                                      "running, build the index here with "
+                                      "MYVECTOR_INDEX_BUILD)";
                 }
             }
             followProblem("");
@@ -3913,7 +3915,8 @@ void HNSWMemoryIndex::followExportOnline(const MyVectorListenerPoint& at,
         }
         if (!at.gtids_known)
             return later("the binlog listener does not know which transactions precede "
-                         "its position (see the server log)", 10);
+                         "its position (see the server log); if that stays, build the "
+                         "index here with MYVECTOR_INDEX_BUILD", 10);
         /* Also while the listener reads again what it had read: until it is
          * back where it was, an index that goes by position is given none
          * of those row changes, and this one would lose the ones it lacks. */

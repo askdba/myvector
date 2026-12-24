@@ -20,7 +20,8 @@ stored in InnoDB in replicated mode at the start.
       that was stopped before the move and started during it writes them.
   T5. An online=Y index, changed just before the move and after it: P
       serves it from its files; each replica writes it to its own files
-      with every change, goes on applying changes from its own binary log,
+      with every change, under a write load on the primary and with
+      searches running, goes on applying changes from its own binary log,
       also after a restart, and writes nothing to the tables; a build on R1
       leaves the row alone.
   T6. A round trip: back to InnoDB during the period. The replicas follow
@@ -353,15 +354,38 @@ def main():
                     return
                 sdone[0] += 1
 
+        # Writes go on while the replicas catch up and write the index: each
+        # checkpoint of another index restarts a replica's stream, so some
+        # of these are read twice there, and none may be lost or doubled.
+        wfails, wdone = [], [0]
+
+        def on_writer():
+            while not sstop.is_set():
+                try:
+                    on.insert(4)
+                    if wdone[0] % 3 == 2:
+                        on.delete(2)
+                except Exception as e:  # noqa: BLE001
+                    wfails.append(f"{type(e).__name__}: {e}")
+                    return
+                wdone[0] += 1
+                time.sleep(0.05)
+
         sth = threading.Thread(target=on_searcher, daemon=True)
+        wth = threading.Thread(target=on_writer, daemon=True)
         sth.start()
+        wth.start()
         try:
+            time.sleep(1)
             out = migrate(P, on)
             wait_for(lambda: all(storage(r, on) == "file" and marker(r, on) == str(gon)
                                  for r in (R1, R2)), 120)
+            time.sleep(3)   # writes right after the switch too
         finally:
             sstop.set()
             sth.join(120)
+            wth.join(120)
+        wait_for(lambda: index_rows(P, on) == table_rows(P, on), 60)
         caught_up(P, R1)
         caught_up(P, R2)
         wait_for(lambda: all(index_rows(r, on) == table_rows(P, on) for r in (R1, R2)), 60)
@@ -378,9 +402,11 @@ def main():
                and wrote_nothing(R1) and wrote_nothing(R2)
                and states(on) == ["migrating_to_file"] * 3
                and meta(R1, on)["writer"] == puuid
-               and "Move to files" not in status(R1, on),
+               and "Move to files" not in status(R1, on)
+               and not wfails and wdone[0] > 5,
                " | ".join(d for _, d in first) + " | " + " | ".join(d for _, d in firstm)
-               + f"; states {states(on)}")
+               + f"; states {states(on)}; {wdone[0]} write rounds on the primary "
+               f"meanwhile, failures: {wfails[:2]}")
         record("T5 searches on R1 went on while it wrote the online index",
                not sfails and sdone[0] > 0, f"{sdone[0]} searches, failures: {sfails[:2]}")
         # From here on each replica applies the changes from its own binary
