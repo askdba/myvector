@@ -402,8 +402,10 @@ The full list is in [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md). For this re
   written after the primary's last checkpoint from the replica's own binary log (catch-up).
   Its limits:
   - After each checkpoint the replica reads its binary log again from the start of the file
-    that holds the checkpoint's last transactions. Until that read is through, searches there
-    miss the rows written since the checkpoint, and no online index of that server advances.
+    that holds the checkpoint's last transactions. The rows written since the
+    checkpoint are missing from searches there at first and come back as the read reaches
+    them. Until the read is through, the server's other online indexes (file-backed ones,
+    and ones it writes) receive nothing new.
     If the read takes longer than `myvector_checkpoint_interval`, the next checkpoint starts
     it again and the index stays behind; a smaller `max_binlog_size` shortens the read.
     `Catch-up : on` says that the listener applies the changes, not that it has reached the

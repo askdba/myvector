@@ -1051,7 +1051,7 @@ private:
     bool m_catchupPaused{false};
     std::string m_catchupOff;
     std::string m_catchupLogged;  ///< the reason last logged (listener thread only)
-    void followPause(IndexStore::Delta* local);
+    bool followPause(IndexStore::Delta* local, unsigned long long epoch);
     /// the graph is a checkpoint with these transactions (m_graphLock exclusive)
     void catchupFrom(const std::string& gtids);
     void catchupStop(const std::string& why);
@@ -2953,7 +2953,8 @@ void HNSWMemoryIndex::followStored(const IndexStore::Followed& row, const std::s
         /* What catch-up changed in memory is read back with the checkpoint,
          * and nothing more is changed until it is applied. */
         IndexStore::Delta local;
-        followPause(&local);
+        if (!followPause(&local, epoch))
+            return;  // loaded, built or dropped meanwhile: look again next time
         DS status = st->loadDelta(m_name, from, g_checkpoint_buffer_bytes.load(), local, &d,
                                   &err);
         if (status == DS::Unchanged)
@@ -3977,13 +3978,17 @@ void HNSWMemoryIndex::catchupStop(const std::string& why) {
 /* followPause - before a checkpoint is read to be applied: stop applying row
  * changes, and say which nodes of the checkpoint the graph is at were changed
  * here since (*local). Only the follower thread applies a checkpoint, so the
- * lists stay as they are until it has. */
-void HNSWMemoryIndex::followPause(IndexStore::Delta* local) {
+ * lists stay as they are until it has. False, with nothing changed, if the
+ * graph is not the one the caller looked at (epoch): it has its own base set
+ * and is not this checkpoint's to pause. */
+bool HNSWMemoryIndex::followPause(IndexStore::Delta* local, unsigned long long epoch) {
     std::shared_lock<std::shared_mutex> g(m_graphLock);
+    if (m_graphEpoch != epoch)
+        return false;
     std::unique_lock<std::shared_mutex> gate(m_writeGate);  // no change is half applied
     auto* disk = dynamic_cast<hnswlib::HierarchicalDiskNSW<FP32>*>(m_alg_hnsw);
     if (disk == nullptr || !m_follower)
-        return;
+        return true;
     {
         std::lock_guard<std::mutex> l(m_gtidMutex);
         if (m_baseKnown) {
@@ -4007,6 +4012,7 @@ void HNSWMemoryIndex::followPause(IndexStore::Delta* local) {
     for (hnswlib::tableint node : uppers)
         if (node < m_followNodes && disk->element_levels_[node] > 0)
             local->upper_nodes.push_back(node);
+    return true;
 }
 
 /* catchupWanted - a follower's graph has a new base set, and the listener
@@ -4033,17 +4039,22 @@ bool HNSWMemoryIndex::catchupWanted() {
 bool HNSWMemoryIndex::catchupPoint(const MyVectorGtidSet* applied) {
     if (!usesGtids())
         return false;
-    {
+    if (!m_follower.load()) {
+        /* At the listener's first start there is nothing to do for an index
+         * this server writes, and no lock is taken. The exclusive lock is
+         * for a stream restart only, which a server without a follower's
+         * index never has. */
+        if (applied == nullptr)
+            return false;
         std::unique_lock<std::shared_mutex> g(m_graphLock);
         if (!m_follower) {
-            if (applied == nullptr)
-                return false;
             finishCheckpointLocked();
             std::lock_guard<std::mutex> l(m_gtidMutex);
             if (m_baseKnown)
                 m_baseGtids.unionWith(*applied);
             return false;
         }
+        // a follower since the check: as below
     }
     std::shared_lock<std::shared_mutex> g(m_graphLock);
     if (!m_follower || !usesGtids())
