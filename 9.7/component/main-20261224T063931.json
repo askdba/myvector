@@ -1,0 +1,83 @@
+{
+  "git_ref": "811bc26",
+  "mysql_version": "9.7",
+  "mysqld_version": "9.7.4",
+  "build_path": "component",
+  "server_mode": "docker",
+  "connection": "docker-cli",
+  "timestamp": "2026-12-24T06:38:39Z",
+  "runner": "GitHub Actions 1000029656",
+  "host": {
+    "arch": "x86_64",
+    "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+    "cpu_cores": 4,
+    "cpu_governor": null,
+    "mem_total_gb": 15.6,
+    "kernel": "6.8.0-1077-azure",
+    "os": "Ubuntu 22.04.5 LTS",
+    "machine_key": "x86_64-amd-epyc-9v74-80-core-processor-4c"
+  },
+  "dataset": "synthetic",
+  "workload_params": {
+    "rows": 10000,
+    "dim": 128,
+    "M": 16,
+    "ef_construction": 200,
+    "knn_queries": 200,
+    "knn_ann_queries": 200,
+    "recall_queries": 50,
+    "holdout_queries": 0,
+    "distance": "L2"
+  },
+  "metrics": {
+    "index_build_time_s": 2.995527744293213,
+    "insert_qps": 4590.2321817179945,
+    "knn_qps": 324.65477023370255,
+    "knn_p50_ms": 3.0115,
+    "knn_p99_ms": 3.5620000000000003,
+    "knn_ann_qps": 1673.6401673640164,
+    "knn_ann_p50_ms": 0.528,
+    "knn_ann_p99_ms": 0.829,
+    "ann_rewrite_active": true,
+    "recall_at_10": 0.9799999999999998,
+    "ef_search_sweep": [
+      {
+        "ef_search": 10,
+        "recall_at_10": 0.64,
+        "qps": 1670.8437761069342,
+        "p50_ms": 0.356,
+        "p99_ms": 12.074
+      },
+      {
+        "ef_search": 20,
+        "recall_at_10": 0.7499999999999999,
+        "qps": 1700.5067510118013,
+        "p50_ms": 0.3545,
+        "p99_ms": 11.520000000000001
+      },
+      {
+        "ef_search": 50,
+        "recall_at_10": 0.8919999999999998,
+        "qps": 1589.6734810669886,
+        "p50_ms": 0.38549999999999995,
+        "p99_ms": 11.67
+      },
+      {
+        "ef_search": 100,
+        "recall_at_10": 0.9419999999999997,
+        "qps": 1414.9074650517855,
+        "p50_ms": 0.456,
+        "p99_ms": 12.243
+      },
+      {
+        "ef_search": 200,
+        "recall_at_10": 0.99,
+        "qps": 1255.2721430006025,
+        "p50_ms": 0.5435,
+        "p99_ms": 11.958
+      }
+    ],
+    "select1_p50_ms": 0.06949999999999999,
+    "select1_p99_ms": 0.111
+  }
+}
