@@ -21,6 +21,8 @@ workflow does not prove the 26.10 jobs passed. Open each run and read the 26.10 
   ```
 - [ ] RFC-005 scope is as decided: Phases 0, 1a, 1b, 2, 2b and the Phase 3 measurements;
   replicated mode labelled experimental; Group Replication refused in replicated mode (PR #346); `storage=file` the default; no plugin port.
+- [ ] RFC-005 Phase 2b's fifth part (replicas write `online=Y` indexes to their own files
+  after a move to files) is in (PR #360), and the release notes say so under "Replicated mode".
 - [ ] RFC-005 Phase 2c (catch-up in memory on followers) is in (PR #350): the release notes
   ("Replicated mode" under Added, "Replica freshness" under Known limitations) and
   `docs/RFC-005-INNODB-INDEX-STORAGE.md` describe it as built, for `online=Y` indexes.

@@ -65,9 +65,10 @@ succeed silently are now errors, and some indexes must be rebuilt.
     `MYVECTOR_INDEX_BUILD`.
   - `MYVECTOR_INDEX_MIGRATE` works in this mode in both directions, run on the primary. After a
     move to `file` the copy in InnoDB is kept for `myvector_migration_retain_seconds` (default
-    86400) while each replica writes the index to its own files. An `online=Y` index is the
-    exception: a replica does not write it to its own files and needs `MYVECTOR_INDEX_BUILD`
-    before the retained copy is removed.
+    86400) while each replica writes the index to its own files. A replica writes an `online=Y`
+    index too, once it has applied the changes since the primary's last checkpoint from its
+    own binary log (PR #360); where catch-up is off (see "Replica freshness") it needs
+    `MYVECTOR_INDEX_BUILD` on that replica before the retained copy is removed.
   - Without replicated mode, building or moving an index to `storage=innodb` while replicas are
     connected gives a warning.
 - **Chunk sizes can be set**: `myvector_index_vec_chunk_bytes` (default 4194304) and
@@ -370,9 +371,15 @@ Install, uninstall and loading:
   on every server. An index stored in InnoDB before the setting was turned on is not converted:
   drop it on each replica, then build it again on the primary.
 - **Before downgrading** to a version without `storage=innodb`, move every such index back with
-  `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`. In replicated mode a replica
-  does not write files for an `online=Y` index: run `MYVECTOR_INDEX_BUILD` for it on each
-  replica before that replica is downgraded.
+  `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`. In replicated mode each replica
+  writes its own files after that. Once a replica has applied the primary's transactions up
+  to the move, check with `MYVECTOR_INDEX_STATUS` there that the index shows `Storage : file`
+  and no `Not loaded :` line; downgrade the replica only then. An `online=Y` index on a
+  replica where catch-up is off is not written: run `MYVECTOR_INDEX_BUILD` for it there.
+  On every server, primary or replica: the files of an `online=Y` index hold what its last
+  checkpoint saved (at a binary log rotation), not the rows applied since, and v1.26.9 does
+  not read the binary log again for them after a restart (seen in the upgrade test above). Run
+  `MYVECTOR_INDEX_BUILD` for each `online=Y` index on the downgraded server before using it.
 
 ### Artifacts and images
 
@@ -463,9 +470,11 @@ The full list is in [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md). For this re
   the database prevents two servers from both writing the rows. A replica can resume an online
   index only with `log_replica_updates = ON` and binary logs kept since the last checkpoint;
   otherwise the takeover reports that the index needs `MYVECTOR_INDEX_BUILD`.
-- **Moving an `online=Y` index back to files in replicated mode**: a replica cannot write such
-  an index to its own files. It answers from the primary's copy, with later changes applied in memory, until that is removed, and the
-  index has to be built on each replica before then.
+- **Moving an `online=Y` index back to files in replicated mode**: a replica writes such an
+  index to its own files only where catch-up is on (`log_replica_updates = ON`, and the binary
+  logs since the primary's last checkpoint). Elsewhere it answers from the primary's copy until
+  that is removed, `MYVECTOR_INDEX_STATUS` says to build it, and the index has to be built on
+  that replica before then.
 - **A replica that misses a move loses the index until it is built there.** A replica that was
   not running or not replicating while an index was moved to files, for longer than
   `myvector_migration_retain_seconds`, does not load it afterwards. One that still has an older
