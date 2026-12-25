@@ -1,7 +1,7 @@
 {
   "version": "MyVector",
   "container": "mv-9.7",
-  "host_label": "A1 arm64 cores 12-15 official v1.26.12-rc1 \u2014 QPS corrected 2026-12-25: re-measured on the official v1.26.12-rc1 binary with the committed harness (single-client 1/p50), consistent with the other engines; prior stored QPS was a ~2.4x recording artifact.",
+  "host_label": "A1 arm64 cores 12-15 \u2014 QPS corrected 2026-12-25: re-measured on current main with the committed single-client harness (1/p50), cross-checked by a from-source rebuild; consistent with the other engines. Prior stored QPS was a ~2.4x recording artifact.",
   "arch": "aarch64",
   "timestamp": "2026-12-25T10:08:56.329957+00:00",
   "dataset": "fashion-mnist-784-euclidean.hdf5",
@@ -80,5 +80,5 @@
       }
     ]
   },
-  "label": "MyVector \u00b7 MySQL 9.7 \u00b7 official v1.26.12-rc1"
+  "label": "MyVector \u00b7 MySQL 9.7 \u00b7 current main (#278+#280)"
 }
