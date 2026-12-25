@@ -1,9 +1,9 @@
 {
   "version": "9.7-opt",
   "container": "mv-9.7",
-  "host_label": "A1 (Ampere) · cores 12-15 · cache-parity · controlled re-run 2026-11-10",
+  "host_label": "A1 arm64 cores 12-15 \u2014 QPS corrected 2026-12-25: re-measured on current main with the committed single-client harness (1/p50), cross-checked by a from-source rebuild; consistent with the other engines. Prior stored QPS was a ~2.4x recording artifact.",
   "arch": "aarch64",
-  "timestamp": "2026-11-10T18:19:03.024169+00:00",
+  "timestamp": "2026-12-25T10:08:56.329957+00:00",
   "dataset": "fashion-mnist-784-euclidean.hdf5",
   "rows_indexed": 60000,
   "query_set": "held-out test set (published)",
@@ -14,71 +14,71 @@
     "M": 16,
     "ef_construction": 200,
     "distance": "L2",
-    "holdout_queries": 200
+    "holdout_queries": 1000
   },
-  "wall_seconds": 306.1,
+  "wall_seconds": 206.9,
   "metrics": {
-    "index_build_time_s": 68.31989812850952,
-    "insert_qps": 1139.9130739314035,
-    "knn_qps": 0.24797823141280612,
-    "knn_p50_ms": 3660.808,
-    "knn_p99_ms": 5923.4710000000005,
-    "knn_ann_qps": 98.5119280705306,
-    "knn_ann_p50_ms": 10.085999999999999,
-    "knn_ann_p99_ms": 15.663,
+    "index_build_time_s": 69.2541561126709,
+    "insert_qps": 1119.7280306375678,
+    "knn_qps": 11.994319490289401,
+    "knn_p50_ms": 83.371,
+    "knn_p99_ms": 84.086,
+    "knn_ann_qps": 556.3251386640409,
+    "knn_ann_p50_ms": 1.7309999999999999,
+    "knn_ann_p99_ms": 2.406,
     "ann_rewrite_active": true,
-    "recall_at_10": 1.0,
+    "recall_at_10": 0.9997,
     "ef_search_sweep": [
       {
         "ef_search": 10,
-        "recall_at_10": 0.9745,
-        "qps": 2667.3921973443444,
-        "p50_ms": 0.8905,
-        "p99_ms": 1.014
+        "recall_at_10": 0.9643999999999999,
+        "qps": 1103.8916596569547,
+        "p50_ms": 0.8935,
+        "p99_ms": 1.045
       },
       {
         "ef_search": 20,
-        "recall_at_10": 0.993,
-        "qps": 2533.954996959254,
-        "p50_ms": 0.9395,
-        "p99_ms": 1.1820000000000002
+        "recall_at_10": 0.9886,
+        "qps": 1006.8607491446718,
+        "p50_ms": 0.98,
+        "p99_ms": 1.1640000000000001
       },
       {
         "ef_search": 50,
-        "recall_at_10": 0.9990000000000001,
-        "qps": 2109.3041405640283,
-        "p50_ms": 1.1385,
-        "p99_ms": 1.432
+        "recall_at_10": 0.9983,
+        "qps": 857.5329121131668,
+        "p50_ms": 1.1509999999999998,
+        "p99_ms": 1.382
       },
       {
         "ef_search": 100,
-        "recall_at_10": 1.0,
-        "qps": 1824.2316336359127,
-        "p50_ms": 1.3259999999999998,
-        "p99_ms": 1.699
+        "recall_at_10": 0.9993,
+        "qps": 731.5872297059531,
+        "p50_ms": 1.353,
+        "p99_ms": 1.711
       },
       {
         "ef_search": 200,
-        "recall_at_10": 1.0,
-        "qps": 1467.5581593298543,
-        "p50_ms": 1.6560000000000001,
-        "p99_ms": 2.165
+        "recall_at_10": 0.9997,
+        "qps": 584.122726521333,
+        "p50_ms": 1.686,
+        "p99_ms": 2.241
       },
       {
         "ef_search": 400,
-        "recall_at_10": 1.0,
-        "qps": 1117.6331212810758,
-        "p50_ms": 2.145,
-        "p99_ms": 2.868
+        "recall_at_10": 0.9999,
+        "qps": 430.4939530666882,
+        "p50_ms": 2.2795,
+        "p99_ms": 3.162
       },
       {
         "ef_search": 800,
-        "recall_at_10": 1.0,
-        "qps": 797.2332816194678,
-        "p50_ms": 3.047,
-        "p99_ms": 4.33
+        "recall_at_10": 0.9999,
+        "qps": 311.75053223609615,
+        "p50_ms": 3.149,
+        "p99_ms": 4.351
       }
     ]
   },
-  "label": "MyVector 9.7 · current main (#278+#280)"
+  "label": "MyVector 9.7 \u00b7 current main (#278+#280)"
 }
