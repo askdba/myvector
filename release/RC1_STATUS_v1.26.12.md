@@ -1,6 +1,7 @@
 # RC1 Status - v1.26.12
 
-RC tag: `v1.26.12-rc1` — **not pushed yet**; this file records the state before the tag.
+RC tag: `v1.26.12-rc1`, pushed 2026-12-25 on `6d96247` (`main`). The sections up to "Benchmark"
+record the state before the tag; "After the tag" records what ran on it.
 Source under test: `b207d65` (`main` after PR #360, the last code change). The commits after it
 change documents only (`git diff --stat b207d65 <tag commit>` lists `CHANGELOG.md` and files
 under `release/`); the tag goes on the last of them. The gates had passed on `811bc26` (after
@@ -88,15 +89,94 @@ recall@10 0.98.
 | component 8.4 | 4.852 | 3463 | 121.8 | 8.5 |
 | component 9.7 | 4.818 | 3536 | 190.0 | 5.4 |
 
-## Not done before the tag
+## After the tag (2026-12-25)
 
-- Release workflow, image publish and image smoke tests: they run on the tag (checklist
-  sections 3 and 6). `v1.26.12-rc1` is the first tag published as a prerelease with suffixed
-  image tags (PR #352); a dry run of `docker-publish.yml` built and smoke-tested all six images
-  ([run 51416099775](https://github.com/askdba/myvector/actions/runs/51416099775)).
+Tag `v1.26.12-rc1` → `6d96247310e4c8e762bcafefc0c65ba3f1ed6f32`. `git diff --name-only b207d65
+6d96247` lists `CHANGELOG.md` and three files under `release/`.
+
+### Release and images
+
+- `release.yml` ([run 51723952815](https://github.com/askdba/myvector/actions/runs/51723952815)):
+  success. The GitHub release is a **prerelease**; v1.26.9 is still the latest release. Assets:
+  `myvector-component-mysql8.4.8-linux-amd64.tar.gz`,
+  `myvector-component-mysql9.7.0-linux-amd64.tar.gz`, `checksums.txt`.
+- One job of it failed: `Build Plugin (in-tree)` for 9.7.0, at MySQL's own CMake configuration
+  (`cmake/curl.cmake`), before MyVector is compiled. The job is `continue-on-error` and nothing
+  it builds is attached to the release; the plugin for 9.7 builds and passes its tests in
+  MyVector CI and in the image publish. The 9.7.0 leg replaced 9.0.0 after v1.26.9 and had not
+  run on a tag before. To be fixed or removed before the final tag.
+- `docker-publish.yml` ([run 51724433174](https://github.com/askdba/myvector/actions/runs/51724433174)),
+  dispatched by `release.yml` on the tag: success for all six images. Every job printed
+  `Image tag suffix: '-v1.26.12-rc1'`, and `Tag and push latest` was skipped.
+- The twelve tags exist on GHCR: `mysql8.0`, `mysql8.0.46`, `mysql8.4`, `mysql8.4.13`,
+  `mysql9.7`, `mysql9.7.4`, `mysql8.4-component`, `mysql8.4.13-component`, `mysql9.7-component`,
+  `mysql9.7.4-component`, `mysql26.10`, `mysql26.10.0`, each with `-v1.26.12-rc1`.
+- The public tags did not move: the manifests of `latest`, `mysql8.0`, `mysql8.4`, `mysql9.7`,
+  `mysql8.4-component`, `mysql9.7-component` and `mysql26.7` were fetched before the tag and
+  after the publish and are identical. `mysql26.10` and `mysql8.4.13` without the suffix do not
+  exist.
+
+### Smoke tests on the RC images (arm64)
+
+- `TAG_SUFFIX=-v1.26.12-rc1 ./scripts/smoke-published-images.sh`: all six passed.
+- `smoke-readme.sh` on `mysql26.10.0-v1.26.12-rc1` and `mysql9.7-v1.26.12-rc1`: passed.
+- `test-online-updates.sh` on `mysql8.4-v1.26.12-rc1`: passed.
+- `mysql8.4-component-v1.26.12-rc1` (MySQL 8.4.13): the six procedures of checklist section 6
+  and the four tables of the `myvector` schema are there.
+- Not run: the images on amd64 (the publish workflow smoke-tests both architectures before it
+  pushes).
+
+### Upgrade from v1.26.9 with the RC's library (run twice, same result)
+
+Published v1.26.9 image `mysql8.4-component` (MySQL 8.4.11, arm64), `gtid_mode = ON`, one
+`online=Y` HNSW index with its listener running and one HNSW index that is not online; the
+component built from the tag for mysql-8.4.11. (The release archives are for 8.4.8 on amd64,
+so they could not be used on this image.) By the steps of the release notes:
+
+- The v1.26.9 uninstall script ended without an error with the listener running; no component
+  was left registered.
+- After the library was replaced, the server restarted and the RC's install script run,
+  `myvector_binlog_stop` is registered: the new library is the one loaded.
+- The online index written by v1.26.9 loaded with all its rows, including the one inserted
+  after its last build. In the run before the tag that row was missing, so the advice to
+  rebuild every online index stands.
+- `MYVECTOR_INDEX_BUILD` of the online index and `MYVECTOR_INDEX_LOAD` of the other succeeded,
+  and both answered. A row inserted afterwards was in the online index within seconds, and
+  after another restart. The index that is not online needs `MYVECTOR_INDEX_LOAD` after each
+  restart, as before.
+- Error log: two lines, both MySQL's report that a connection without a client session ended
+  (`MY-001159 Got timeout reading communication packets`, `MY-001158 Got an error reading
+  communication packets`), at the times the binlog listener's connection was closed. Nothing
+  from MyVector.
+- Not tested: 9.7, x86_64, a replica, a real ERROR 3540.
+
+### Benchmark on the tag ([run 51723952721](https://github.com/askdba/myvector/actions/runs/51723952721))
+
+| Cell | index build (s), baseline → RC | Runner CPU | Compare |
+|------|-------------------------------|------------|---------|
+| plugin 8.4 | 2.75 → 3.26 (+18.6%) | Intel Xeon Platinum 8573C | pass |
+| component 8.4 | 2.79 → 3.47 (+24.5%) | AMD EPYC 7763 | pass |
+| component 9.7 | 2.67 → 1.93 (−27.7%) | AMD EPYC 9V45 | pass |
+| component 26.7 | 2.36 → 3.48 (+47.6%) | AMD EPYC 7763 | **FAIL** (index build) |
+
+recall@10 is 0.98 in every cell; ANN QPS 1264 to 2974.
+
+**What this says about the open point.** The four cells of one run were given three different
+CPU models, and the baselines do not record theirs. The same component code built the index
+in 1.93 s on one runner and 3.47 s on another, a larger difference than the one being judged.
+So the workflow's comparison with the baselines is not between like machines, and neither
+this run nor the one on `main` shows that the build is slower on x86. It does not show the
+opposite either: both libraries on one x86 machine are still to be measured before the final
+tag.
+
+## Not done
+
 - Concurrent stress gate (optional for RC1).
-- The upgrade run with the RC's own library.
+- The upgrade on 9.7 or x86_64, or with a replica.
+- `mysql26.10` in the benchmark workflow (it still runs 26.7).
 
 ## Decision
 
-Not taken. The tag is the maintainer's to push.
+Go for RC1: the tag was pushed on the maintainer's word on 2026-12-25. Open before the final
+`v1.26.12`: the index build time on x86 (above), the in-tree plugin job of `release.yml`, and
+whatever the RC soak brings.
