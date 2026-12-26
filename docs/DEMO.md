@@ -10,6 +10,11 @@ Every command in the recording ran for real in a live container. The typing is
 simulated, and long waits (the first start, loading the words) are shortened.
 Use the markers on the progress bar to jump to a chapter.
 
+The recording was made with the v1.26.9 image (MySQL 9.7.2). It reinstalls the
+component after the build, a workaround that image needed. The current image
+(v1.26.12) does not need it; the steps under "Run it yourself" are for the
+current image.
+
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/asciinema-player@3.17.0/dist/bundle/asciinema-player.css">
 <div id="myvector-demo-player"></div>
 <script src="https://cdn.jsdelivr.net/npm/asciinema-player@3.17.0/dist/bundle/asciinema-player.min.js"></script>
@@ -66,14 +71,10 @@ CALL mysql.myvector_index_build('demo.words50d.wordvec', 'wordid');
 CALL mysql.myvector_index_status('demo.words50d.wordvec')\G
 ```
 
-Turn on online updates: after the build, reinstall the component and load the
-saved index into the new instance (the note below explains why):
-
-```sql
-UNINSTALL COMPONENT 'file://myvector';
-INSTALL COMPONENT 'file://myvector';
-CALL mysql.myvector_index_load('demo.words50d.wordvec');
-```
+Online updates are on from here: the binlog listener started with the server
+and follows the table. Do not reinstall the component as the recording does: on
+the current image a bare `UNINSTALL COMPONENT` fails with ERROR 3540 while the
+listener runs (see [Uninstalling the Component](usage.md#uninstalling-the-component)).
 
 Search. `myvector_ann_set()` searches the index and returns the ids of the
 nearest rows as a JSON array. `JSON_TABLE` turns the array into rows to join
@@ -93,24 +94,28 @@ The join looks up each id by primary key. Simpler forms such as
 an exact search.
 
 Insert a row and search again: with `online=Y` the new row shows up after a
-moment, without a rebuild. After a restart, load the saved index with
-`CALL mysql.myvector_index_load('demo.words50d.wordvec');`. When you are done,
+moment, without a rebuild. After a restart the listener loads the saved online
+index by itself (on images up to v1.26.9, load it with
+`CALL mysql.myvector_index_load('demo.words50d.wordvec');`). When you are done,
 remove the container with `docker rm -f myvector-demo`.
 
 !!! note "Component images up to v1.26.9"
-    The published component images (v1.26.9 and earlier) differ from the
-    plugin images and from newer builds. The demo works around this:
+    The published component images of v1.26.9 and earlier differ from the
+    plugin images and from the current component images (v1.26.12). The
+    recording, and the choice of statements above, work around this:
 
     - The vector column is declared with a `MYVECTOR COLUMN` comment. The
       `MYVECTOR(...)` column type is not available on these images.
     - Searches call `myvector_ann_set()`. `WHERE MYVECTOR_IS_ANN(...)` needs a
-      plugin image or a component build that includes #156; see
+      plugin image or a component image of v1.26.12 or later; see
       [Usage & API](usage.md#vector-search).
     - The binlog listener for online updates only starts if the component is
       installed while MySQL accepts TCP connections. The image installs it
       during first-start initialization, when it doesn't, and MySQL loads it
       at every restart before it does. Reinstall the component once the server
-      is up, as above, or online updates stay off.
+      is up (`UNINSTALL COMPONENT 'file://myvector'; INSTALL COMPONENT
+      'file://myvector';`, then `myvector_index_load`), or online updates
+      stay off.
     - Only INSERTs are applied online. A DELETE or UPDATE does not change the
       index, so the search can still return a deleted row's id, or rank a row
       by its old vector. Rebuild the index after them.
@@ -153,8 +158,11 @@ docker compose up          # then open http://localhost:8080
 
 The first start downloads the movie data (about 7 GB, once). `MOVIES=10k`, `100k` (the
 default) or `full` (all 1,035,695 movies) picks how many films to load. The app needs
-features that are newer than the v1.26.9 images; until a release includes them, its
-README shows how to build a local image. See
+features that are newer than the v1.26.9 images (filtered search, `MYVECTOR_ANN_FILTERED`,
+per-query `ef_search`, online updates that survive a restart); v1.26.12 is the first
+release that has them. Its `docker-compose.yml` uses
+`ghcr.io/askdba/myvector:mysql9.7-component`, which is v1.26.12 now, unless
+`MYVECTOR_IMAGE` names another image; its README also shows how to build a local image. See
 [examples/movie-finder](https://github.com/askdba/myvector/tree/main/examples/movie-finder)
 for the details, timings and licensing: the movie data comes from TMDB, is downloaded on
 your machine, and is not part of MyVector.
