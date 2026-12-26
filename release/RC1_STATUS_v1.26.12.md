@@ -187,6 +187,49 @@ component has no query rewrite, so no ANN figure to compare).
 notes state the figures. Whether it is acceptable for the final release is the maintainer's
 decision.
 
+## `v1.26.12-rc2` (2026-12-26)
+
+Tag `v1.26.12-rc2` on `5ba8526f5f982f3cb38e7050e9d69292d6bd0f6f`. Against rc1 it changes no
+product source: the release workflow and its archives (#369), one package in
+`scripts/build-plugin-8.4-docker.sh`, and documents (#362, #367, #368). The gates on
+`b207d65` above therefore still describe the code; on the tagged commit **MyVector CI**
+([run 51909863075](https://github.com/askdba/myvector/actions/runs/51909863075)) and
+**Integration scripts** ([run 51909863011](https://github.com/askdba/myvector/actions/runs/51909863011),
+plugin 8.4, component 8.4, 9.7 and 26.10) passed.
+
+### Release and images
+
+- `release.yml` ([run 51916958787](https://github.com/askdba/myvector/actions/runs/51916958787)):
+  success, all twelve build jobs and the release step. The release is a prerelease with
+  twelve archives and `checksums.txt`; v1.26.9 is still the latest release. Downloaded:
+  `sha256sum -c checksums.txt` reports `OK` for all twelve.
+- `docker-publish.yml` ([run 51917686546](https://github.com/askdba/myvector/actions/runs/51917686546)):
+  success. The twelve tags ending in `-v1.26.12-rc2` exist; `Tag and push latest` was skipped
+  in all three jobs; the manifests of `latest`, `mysql8.0`, `mysql8.4`, `mysql9.7`,
+  `mysql8.4-component`, `mysql9.7-component` and `mysql26.7` are the same before and after.
+
+### Smoke tests (arm64)
+
+- `TAG_SUFFIX=-v1.26.12-rc2 ./scripts/smoke-published-images.sh`: all six passed.
+- Each downloaded `linux-arm64` archive in the stock `mysql:<release>` image: the component
+  for 8.4.13, 9.7.4 and 26.10.0 passes `smoke-component.sh` (no warning) and
+  `test-ef-search.py`; the plugin for 8.0.46, 8.4.13 and 9.7.4 passes `test-ef-search.py` and
+  `test-online-dml.py`.
+- The `linux-amd64` archives were not loaded by hand (no x86 machine here): their evidence is
+  the release run, which ran the same tests on each before attaching it.
+
+### Benchmark on the tag ([run 51916958746](https://github.com/askdba/myvector/actions/runs/51916958746))
+
+Failed in two of four jobs, on index build time against the v1.26.9 baselines only: plugin 8.4
+2.749 s → 3.547 s (+29.0%), component 26.7 2.357 s → 3.468 s (+47.2%). Component 8.4 and 9.7
+passed, and so did every other metric. This is the x86 slowdown measured above, seen through
+baselines from other CPUs (#364); rc2's code is rc1's.
+
+### Not repeated for rc2
+
+The upgrade from v1.26.9, `smoke-readme.sh` and `test-online-updates.sh` were run on rc1 and
+not again: the libraries are built from the same source.
+
 ## Not done
 
 - Concurrent stress gate (optional for RC1).
