@@ -201,7 +201,10 @@ median of three, and its change against v1.26.9 on that runner:
 | AMD EPYC 7763, 10,000 | 2.71 s | 3.53 s (+30%) | 2.75 s (+1%) | 3.56 s (+31%) |
 | AMD EPYC 9V45, 50,000 | 13.89 s | 15.54 s (+12%) | 13.30 s (−4%) | 16.11 s (+16%) |
 
-**The denser graphs are the whole x86 slowdown; nothing else in the release slows the build.**
+**In this benchmark (L2, 128 dimensions, the component on MySQL 8.4) the denser graphs account
+for the whole x86 slowdown:** without the fill, rc2 builds as fast as v1.26.9. This does not
+rule out other changes that are slower and faster by amounts that cancel, and it says nothing
+about other metrics, dimensions or the plugin, which were not measured.
 The pragma changes nothing measurable on x86: the L2 distance for 128 dimensions runs
 hnswlib's hand-written SSE function in every one of the four libraries. The 50,000-row job is
 noisier (rc2's three runs: 19.5, 15.5 and 14.8 s; the first round was the slowest for every
