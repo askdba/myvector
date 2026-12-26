@@ -35,6 +35,8 @@ From a clone of the repository (the word vectors are in
 [`examples/stanford50d`](https://github.com/askdba/myvector/tree/main/examples/stanford50d)):
 
 ```bash
+# The tag moves with each release: pull, so that a cached v1.26.9 image is not used.
+docker pull ghcr.io/askdba/myvector:mysql9.7-component
 docker run -d --name myvector-demo -e MYSQL_ROOT_PASSWORD=myvector -e MYSQL_DATABASE=demo \
     -v $PWD/scripts/demo/00-myvector-cnf.sh:/docker-entrypoint-initdb.d/00-myvector-cnf.sh:ro \
     ghcr.io/askdba/myvector:mysql9.7-component
@@ -152,6 +154,7 @@ against search time for each ef_search](assets/demo/movie-finder-under-the-hood.
 Run it from a clone of the repository:
 
 ```bash
+docker pull ghcr.io/askdba/myvector:mysql9.7-component   # not a cached older image
 cd examples/movie-finder
 docker compose up          # then open http://localhost:8080
 ```
