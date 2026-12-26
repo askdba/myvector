@@ -229,7 +229,7 @@ stayed within the threshold, and so did every other metric that was compared (th
 baseline has no recall and no ANN figures, so those were not compared there). rc2's code is rc1's, so this is no new change. It is
 consistent with the x86 slowdown measured above, but that measurement covers the component on
 MySQL 8.4 only: for the plugin and for 26.7 there is no same-runner pair, and these figures
-compare against baselines from other CPUs (#364).
+compare against baselines whose CPU model was not recorded (#364).
 
 ### Not repeated for rc2
 
