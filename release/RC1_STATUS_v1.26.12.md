@@ -226,8 +226,9 @@ plugin 8.4, component 8.4, 9.7 and 26.10) passed.
 
 Failed in two of four jobs, on index build time against the v1.26.9 baselines only: plugin 8.4
 2.749 s → 3.547 s (+29.0%), component 26.7 2.357 s → 3.468 s (+47.2%). Component 8.4 and 9.7
-stayed within the threshold, and so did every other metric that was compared (the 26.7
-baseline has no recall and no ANN figures, so those were not compared there). rc2's code is rc1's, so this is no new change. It is
+stayed within the threshold, and so did every other metric that was compared. Recall and the ANN
+figures were compared for the plugin only: all three component comparisons (8.4, 9.7, 26.7)
+show `N/A` for them. rc2's code is rc1's, so this is no new change. It is
 consistent with the x86 slowdown measured above, but that measurement covers the component on
 MySQL 8.4 only: for the plugin and for 26.7 there is no same-runner pair, and these figures
 compare against baselines whose CPU model was not recorded (#364).
