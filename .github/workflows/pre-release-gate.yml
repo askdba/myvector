@@ -5,6 +5,9 @@ name: Pre-release gate
 # Phase 3 lifecycle regression) against a freshly built component for each MySQL
 # version. The gate was previously run by hand before a release tag, so regressions
 # in it (and in what it covers) were found late.
+#
+# One more job runs the same gate for the component built for Percona Server 8.4
+# on the percona/percona-server image (#359); it does not block.
 
 on:
   push:
@@ -40,12 +43,15 @@ concurrency:
 
 jobs:
   gate:
-    name: gate (${{ matrix.mysql-version }})
+    name: gate (${{ matrix.flavor || matrix.mysql-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # 8.4 and 9.7 block (#208): the gate passed every job of its last 19 runs
     # (57/57) on shared runners, which was the condition for blocking (#116).
     # 26.10 stays non-blocking, like the rest of CI, until release tags.
+    # Percona Server 8.4 is non-blocking too (#359): it is a new platform here with
+    # no track record on these runners, and must not be able to turn main red.
+    # Make it blocking the way #116 / #208 did for 8.4 and 9.7, once it has one.
     continue-on-error: ${{ !matrix.blocking }}
     strategy:
       fail-fast: false
@@ -63,6 +69,16 @@ jobs:
             mysql-tag: "mysql-26.10.0"
             build-script: "scripts/build-component-26.10-docker.sh"
             blocking: false
+          # Percona Server 8.4 (#359). mysql-version stays "8.4": it selects what
+          # the gate expects of the server. The source tag (headers, and the
+          # percona-server-devel RPM of the same version) and the image tag are
+          # one Percona release: change them together.
+          - mysql-version: "8.4"
+            flavor: "percona-8.4"
+            mysql-tag: "Percona-Server-8.4.13-13"
+            build-script: "scripts/build-component-percona-8.4-docker.sh"
+            image: "percona/percona-server:8.4.13-13"
+            blocking: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -71,12 +87,16 @@ jobs:
         env:
           BUILD_SCRIPT: ${{ matrix.build-script }}
           MYSQL_TAG: ${{ matrix.mysql-tag }}
-          MYSQL_VERSION: ${{ matrix.mysql-version }}
+          COMPONENT_DIR: dist/component-${{ matrix.flavor || matrix.mysql-version }}
         run: |
           chmod +x "$BUILD_SCRIPT"
-          "$BUILD_SCRIPT" "$MYSQL_TAG" "dist/component-$MYSQL_VERSION"
+          "$BUILD_SCRIPT" "$MYSQL_TAG" "$COMPONENT_DIR"
 
+      # Phase 1 of the gate is scripts/smoke-component.sh. MYSQL_IMAGE is empty for
+      # the MySQL jobs, which then test mysql:<version>.
       - name: Run pre-release gate
         env:
           MYSQL_VERSION: ${{ matrix.mysql-version }}
+          MYSQL_IMAGE: ${{ matrix.image }}
+          COMPONENT_DIR: dist/component-${{ matrix.flavor || matrix.mysql-version }}
         run: ./scripts/pre-release-test.sh "$MYSQL_VERSION"

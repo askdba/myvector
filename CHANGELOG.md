@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The component is built and tested on Percona Server 8.4 in CI** (#359, from the report in #319). New `scripts/build-component-percona-8.4-docker.sh` builds it in an Oracle Linux 9 container against the headers of a `Percona-Server-8.4.x-y` source tag and the static `libmysqlclient.a` of Percona's EL9 `percona-server-devel` RPM of the same version; the `.so` needs no client library at run time (libz, libm and libc only). The `Pre-release gate` workflow has a new job, `gate (percona-8.4)`, which builds for `Percona-Server-8.4.13-13` and runs `scripts/pre-release-test.sh` (the smoke test is its first phase) on `percona/percona-server:8.4.13-13`. The job does not block merges yet. Component only: the plugin and other Percona Server versions are not built or tested, and no Percona binaries are published ([docs/LIMITATIONS.md](docs/LIMITATIONS.md)).
+  - `scripts/smoke-component.sh` and `scripts/pre-release-test.sh` take `MYSQL_IMAGE` (a server image other than `mysql:<version>`); `pre-release-test.sh` also takes `COMPONENT_DIR`.
+
+### Fixed
+- **Test scripts no longer assume the server image runs as root and has no other component** (#359). `scripts/smoke-component.sh`, `scripts/pre-release-test.sh` and the `write_config` helper of `scripts/test-online-updates-idle.py` write `myvector.cnf` as root inside the container, so they work on an image that runs `mysqld` as another user (`percona/percona-server`: uid 1001). The uninstall checks of `pre-release-test.sh` look for the myvector row of `mysql.component` instead of expecting the table to be empty (Percona Server preinstalls `component_percona_telemetry`). Tests only; no change to the component or the plugin.
+
 ## [1.26.12] - 2026-12-26
 
 ### Added
