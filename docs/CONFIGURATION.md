@@ -1,10 +1,10 @@
 # MyVector Configuration Reference
 
-This document describes the MyVector configuration file used for the binlog connection (online index updates). For an overview of online updates, see [ONLINE_INDEX_UPDATES.md](ONLINE_INDEX_UPDATES.md).
+This document describes the MyVector configuration file. It holds the connection MyVector opens back to the server: for the binlog listener (online index updates), and for every `MYVECTOR_INDEX_*` procedure (build, refresh, load, status, drop), which checks the column through it and reads the table's rows for a build. For an overview of online updates, see [ONLINE_INDEX_UPDATES.md](ONLINE_INDEX_UPDATES.md).
 
 ## Configuration File Location
 
-The config file path is set via the `myvector_config_file` system variable:
+On the plugin, the config file path is set via the `myvector_config_file` system variable (the component has no system variables: it always reads `myvector.cnf` in the server's data directory):
 
 ```sql
 SET GLOBAL myvector_config_file = '/path/to/myvector.cnf';
@@ -30,7 +30,7 @@ myvector_config_file=/path/to/myvector.cnf
 
 If the file has insecure permissions or wrong ownership, the plugin **refuses to load** it and logs an error. The binlog thread will not start with credentials from that file.
 
-**Missing file:** If the config file does not exist, the plugin proceeds with empty credentials (same as before the security checks). Deployments that do not use online updates do not need to create the file.
+**Missing file:** If the config file does not exist, MyVector proceeds with empty credentials. The connection then fails: the `MYVECTOR_INDEX_*` procedures return `ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket '' ...`, and the binlog listener does not connect. Deployments that do not use online updates need the file too, for index builds. With a file that is refused, the procedures return `ERROR: Error loading config file for index validation.`
 
 **Example:**
 
@@ -45,7 +45,7 @@ sudo -u mysql nano /etc/myvector.cnf
 
 ## Configuration Options
 
-All options use `key=value` format, one per line. Lines starting with `#` are comments. Options are comma-separated or newline-separated.
+All options use `key=value` format, one per line. Lines starting with `#` are comments. The component also splits a line at commas, so a value (a password, for one) cannot contain a comma there.
 
 | Option | Required | Default | Description |
 |--------|----------|---------|-------------|
@@ -54,6 +54,7 @@ All options use `key=value` format, one per line. Lines starting with `#` are co
 | `myvector_host` | No | (empty) | Host for TCP connection. Use empty for socket-only. |
 | `myvector_port` | No | 0 | Port for TCP connection. Ignored if using socket. |
 | `myvector_socket` | No | (empty) | Unix socket path for local connection. |
+| `myvector_binlog_server_id` | No | derived from the host name and the server's process id | Component build: the server id the binlog listener's connection reports to the server, a positive integer. |
 | `myvector_checkpoint_interval` | No | 300 | Seconds between checkpoints of online indexes stored in InnoDB (`online=Y` with `storage=innodb`; component build). 1 or more. See [Online indexes](usage.md#online-indexes-onliney). |
 | `myvector_checkpoint_buffer_bytes` | No | 1073741824 | Memory a checkpoint of an online index stored in InnoDB may use to copy what changed, so that it can be written while online updates continue. A checkpoint that needs more is written with online updates paused. 0 to 68719476736; 0 always pauses. One buffer per index being checkpointed. |
 | `myvector_index_replication` | No | OFF | `ON`: index rows of `storage=innodb` indexes are written to the binlog, one server writes them and replicas follow its checkpoints (RFC-005 4.10). Must be the same on every server of a topology, and needs `binlog_format = ROW`. Read when the component starts. An index stored before the setting was turned on is not converted: drop it on each replica, then build it again on the primary. Asynchronous replication only for now. After a failover, or on a copy of the primary, run `MYVECTOR_INDEX_TAKEOVER` (see usage.md). |
@@ -62,11 +63,11 @@ All options use `key=value` format, one per line. Lines starting with `#` are co
 | `myvector_index_vec_chunk_bytes` | No | 4194304 | Target size of a stored vector chunk for indexes built with `storage=innodb`. 64 to 268435456. A value smaller than one record stores one node per row. Limited by `max_allowed_packet`. Applies to builds after a restart of the component. |
 | `myvector_index_lnk_chunk_bytes` | No | 262144 | Same, for level-0 link chunks. |
 
-\*Required when using online updates. If empty, the binlog thread will fail to connect.
+\*Required for index builds and for online updates. If empty, the connection fails.
 
 ### Validation Rules
 
-- **myvector_user_id**: Non-empty string. User must have `REPLICATION CLIENT` and `SELECT` on relevant tables.
+- **myvector_user_id**: Non-empty string. User must have `REPLICATION SLAVE`, `REPLICATION CLIENT` and `SELECT` on relevant tables.
 - **myvector_user_password**: Any string. Stored in plain text in the config file—protect with file permissions.
 - **myvector_host**: Hostname or IP. Use `127.0.0.1` for local TCP; empty for socket.
 - **myvector_port**: Integer 1–65535. Default 0 when using socket.

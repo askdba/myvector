@@ -7,7 +7,7 @@ distance metric and the HNSW settings. There are two ways to declare it.
 
 **`MYVECTOR(...)` column type.** The server-side query rewrite turns this DDL into a
 binary column plus a comment. Plugin builds have the rewrite, and component builds have it
-since #156 (not in v1.26.9 or earlier releases):
+since v1.26.12 (#156; not in v1.26.9 or earlier releases):
 
 ```sql
 CREATE TABLE docs (
@@ -51,15 +51,16 @@ case-sensitive: write `M=16`, not `m=16`. See [Known limitations](LIMITATIONS.md
 
 ### Build parallelism
 
-`threads=N` sets how many threads build the index. It defaults to the
+`threads=N` sets how many threads build the index. On the plugin it defaults to the
 `myvector_index_bg_threads` system variable (default `2`, range 1-100):
 
 ```sql
 SET GLOBAL myvector_index_bg_threads = 8;
 ```
 
-Override it per column in the comment (`threads=48`) to build faster on a bigger
-box without changing the server-wide default. See
+The component has no system variables: its default is 2 and cannot be changed
+server-wide. Override it per column in the comment (`threads=48`) to build faster on a
+bigger box without changing the server-wide default. See
 [myvector_index_build](#index-management) for the build call this controls.
 
 ### The type must be spelled correctly
@@ -68,7 +69,7 @@ A misspelled or missing `type` is an error. MyVector does not build a brute-forc
 index in its place:
 
 ```sql
--- Plugin DDL: rejected at CREATE TABLE
+-- MYVECTOR(...) DDL (plugin, and component since v1.26.12): rejected at CREATE TABLE
 CREATE TABLE t (id INT PRIMARY KEY, v MYVECTOR(type=hnws,dim=3,size=100));
 -- ERROR 1644 (HY000): MYVECTOR column type invalid: hnws (use KNN, HNSW or HNSW_BV)
 
@@ -85,7 +86,7 @@ CALL mysql.myvector_index_build('db.t2.v', 'id');
 -- ERROR: missing index type for db.t2.v. Use type=KNN, HNSW or HNSW_BV
 ```
 
-`MYVECTOR(...)` without a type still defaults to `KNN`: the plugin writes `type=KNN` into
+`MYVECTOR(...)` without a type still defaults to `KNN`: the rewrite writes `type=KNN` into
 the comment for you. A hand-written comment must name the type, including `type=KNN`.
 
 !!! note "Upgrading"
@@ -169,7 +170,7 @@ Build, load, status and drop work as for `storage=file`. Requirements (component
 - a writable server: not `read_only` or `super_read_only`. In replicated mode (below) only the primary needs to be writable: a read-only replica loads and follows the primary's index;
 - `max_allowed_packet` large enough for one node.
 
-Each server keeps its own index rows; they are not written to the binlog. Uninstalling the component keeps them. See [RFC-005](RFC-005-INNODB-INDEX-STORAGE.md) for the design.
+Each server keeps its own index rows; they are not written to the binlog. Uninstalling the component keeps them. See [RFC-005](https://github.com/askdba/myvector/blob/main/docs/RFC-005-INNODB-INDEX-STORAGE.md) for the design.
 
 Without replicated mode, building or moving an index to `storage=innodb` while replicas are connected gives a warning: each replica would need its own writable copy, and a read-only replica refuses the index. Use replicated mode (below) on such a topology.
 
@@ -224,7 +225,7 @@ A failover, step by step:
 3. **`CALL mysql.MYVECTOR_INDEX_TAKEOVER();`** on it, and read the result, one line for each index:
     - `resumed from generation G, checkpoint N`: an online index. The row changes made on the old primary after that checkpoint are applied from this server's binary log.
     - `writer, not online (...)`: this server builds and refreshes the index from now on.
-    - `needs MYVECTOR_INDEX_BUILD: ...`: the index has to be built on this server. In most cases it is not loaded, and searches on it fail with "not loaded" until it is built. One case is different: with `online index updates are off on this server` the index is loaded and answers searches, but nothing applies new row changes to it. Look at `MYVECTOR_BINLOG_STATUS` and the error log before sending searches to it.
+    - `needs MYVECTOR_INDEX_BUILD: ...`: the index has to be built on this server. In most cases it is not loaded, and searches on it fail with "not loaded" until it is built. One case is different: with `online index updates are off on this server` the index is loaded and answers searches, but nothing applies new row changes to it. Look at the error log before sending searches to it (the line also names `MYVECTOR_BINLOG_STATUS`; no procedure or function of that name exists in this release).
     - `not resumed yet: the binlog listener is still starting ...`: the index is not lost. The listener loads it by itself (a large index takes longer to load than the call waits); look at `MYVECTOR_INDEX_STATUS` after a while. If the line ends with `Its last load failed: ...`, waiting may not help: the listener may already have passed this index. Read that error, and `MYVECTOR_INDEX_STATUS` and the error log; if the index stays not loaded, build it with `MYVECTOR_INDEX_BUILD`.
 
     The last line is `This server now writes the index rows (N taken over). ...`. Calling the procedure a second time is harmless: it reports `(0 taken over)` and the same indexes. The call restarts the binlog listener, which reads the connection settings in `myvector.cnf` again; it does not put in force an edited value of a setting that is read when the component starts (`myvector_index_replication`, `myvector_follower_wait_timeout`, `myvector_migration_retain_seconds`, the chunk sizes). Those wait for a server restart, after a takeover too.
@@ -240,7 +241,7 @@ A failover, step by step:
 
 Moving an index back to files: on the primary, `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'file')`. The primary writes the index to its own files and keeps the copy in InnoDB for `myvector_migration_retain_seconds` (default one day; see [Configuration](CONFIGURATION.md)). In that time each replica writes the index to its own files and switches to them, without a restart. Then the primary removes the copy. `MYVECTOR_INDEX_STATUS` on the primary shows until when it is kept.
 
-An `online=Y` index is written to the replica's own files as well, once the replica has applied the changes since the primary's last checkpoint from its own binary log. That needs `log_replica_updates = ON` there and the binary logs since that checkpoint. Without them the replica keeps answering from the primary's copy until that is removed, and `MYVECTOR_INDEX_STATUS` says to build the index there (`MYVECTOR_INDEX_BUILD`). A replica that was not running or not replicating for the whole time does not load the index afterwards, whatever its kind, until it is built there. That also happens to a replica that is running with an older copy: if it was not replicating while the index went to InnoDB and back to files, the files and the graph it has are from before that, and once it replicates again and finds the stored copy already removed it stops answering from them. Searches on the index then fail there, and `MYVECTOR_INDEX_STATUS` says to run `MYVECTOR_INDEX_BUILD`.
+An `online=Y` index is written to the replica's own files as well, once the replica has applied the changes since the primary's last checkpoint from its own binary log. While that is pending, `MYVECTOR_INDEX_STATUS` on the replica shows a `Move to files :` line with what it is waiting for: `waiting for the binlog listener (if it is not running, build the index here with MYVECTOR_INDEX_BUILD)`, `waiting for the binlog listener to start again for it`, `the binlog listener has not yet read every transaction the index includes`, `the binlog listener does not know which transactions precede its position (...)`, `a build of the index is running here`, or `failed (...), trying again`. The line is gone once the files are written; the index then shows `Storage : file`. That needs `log_replica_updates = ON` there and the binary logs since that checkpoint. Without them the replica keeps answering from the primary's copy until that is removed, and `MYVECTOR_INDEX_STATUS` says to build the index there (`MYVECTOR_INDEX_BUILD`). A replica that was not running or not replicating for the whole time does not load the index afterwards, whatever its kind, until it is built there. That also happens to a replica that is running with an older copy: if it was not replicating while the index went to InnoDB and back to files, the files and the graph it has are from before that, and once it replicates again and finds the stored copy already removed it stops answering from them. Searches on the index then fail there, and `MYVECTOR_INDEX_STATUS` says to run `MYVECTOR_INDEX_BUILD`.
 
 Not available in this mode yet: Group Replication. A server that is a member of a group (any state but `OFFLINE` in `performance_schema.replication_group_members`) refuses to build, load, checkpoint or drop `storage=innodb` indexes while `myvector_index_replication = ON`, with `myvector_index_replication=ON does not support Group Replication yet`. Searches are not checked: an index that was loaded before the server joined a group still answers from memory, but it is no longer saved or brought up to date, so a search that answers does not mean the index is usable there. On a group:
 
@@ -296,7 +297,7 @@ SELECT myvector_display(wordvec) FROM words50d LIMIT 1;
 
 **Nearest neighbours (ANN):** `MYVECTOR_IS_ANN(index, key column, query vector, k)`
 returns the `k` rows nearest to the query vector (plugin builds, and component builds
-that include #156; see [Known limitations](LIMITATIONS.md)).
+since v1.26.12; see [Known limitations](LIMITATIONS.md)).
 
 ```sql
 SET @q = myvector_construct('[1.2, 3.4, 5.6]');
