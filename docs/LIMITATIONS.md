@@ -5,13 +5,14 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
 
 ## Search
 
-- **`MYVECTOR_IS_ANN(...)` on component builds needs a build that includes #156.** The
+- **`MYVECTOR_IS_ANN(...)` on component builds needs v1.26.12 or later.** The
   annotation is a query rewrite. Component builds (`INSTALL COMPONENT`) from v1.26.9 and
   earlier releases don't have it ([#144](https://github.com/askdba/myvector/issues/144)); on
-  those, call `myvector_ann_set()` directly. Components built from `main` after
-  [#156](https://github.com/askdba/myvector/pull/156) have the rewrite, verified on MySQL
-  8.4.8, 8.4.11, 9.7.0 and 26.7.0 with components built by the repo's build scripts on
-  aarch64. [#174](https://github.com/askdba/myvector/issues/174) reports the rewrite not
+  those, call `myvector_ann_set()` directly. Components from v1.26.12 on
+  ([#156](https://github.com/askdba/myvector/pull/156)) have the rewrite: it was verified
+  on MySQL 8.4.8, 8.4.11, 9.7.0 and 26.7.0 with components built by the repo's build
+  scripts on aarch64, and the v1.26.12 component images (MySQL 8.4.13, 9.7.4 and 26.10.0)
+  have it. [#174](https://github.com/askdba/myvector/issues/174) reports the rewrite not
   firing on 8.4.11 in one setup, which we could not reproduce. If `MYVECTOR(...)` or
   `MYVECTOR_IS_ANN` fails on your server, use the `MYVECTOR COLUMN` comment and
   `myvector_ann_set()`, which work on every build. Plugin builds have always had the rewrite.
@@ -45,28 +46,41 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
   name in the session. A row written between its last round and its final query can make
   it return fewer than k rows.
 - **Approximate results.** HNSW is approximate: recall depends on `ef` / `ef_search`. The
-  benchmark's recall@10 (0.978 on plugin 8.4) was measured on synthetic vectors at a single
-  setting and is not comparable with published results (#131).
+  release benchmark's recall@10 (0.978 on plugin 8.4 for v1.26.9) was measured on
+  synthetic vectors at a single setting and is not comparable with published results;
+  for recall against `ef_search` on a real dataset, see [Performance](PERFORMANCE.md)
+  (#131).
 
 ## Building and running an index
 
-- **The index build connects back to the server.** `MYVECTOR_INDEX_BUILD` needs
-  `myvector.cnf` (host, user, password, port). Without it the procedure returns an error
-  row such as `Can't connect to local MySQL server through socket ''`, and no index is built.
-  Check the returned text: it is not an SQL error.
+- **The index procedures connect back to the server.** `MYVECTOR_INDEX_BUILD` needs
+  `myvector.cnf` (host, user, password, port), and since v1.26.12 so do
+  `MYVECTOR_INDEX_STATUS`, `MYVECTOR_INDEX_LOAD`, `MYVECTOR_INDEX_REFRESH` and
+  `MYVECTOR_INDEX_DROP`, which check the column through that connection. Without the file
+  the procedure returns an error row such as `ERROR: Error connecting to validate vector
+  index request: Can't connect to local MySQL server through socket ''`, and no index is
+  built. Check the returned text: it is not an SQL error. The Docker images do not contain
+  the file (see [Docker images](DOCKER_IMAGES.md)).
 - **Index files live in `myvector_index_dir`.** The plugin has this as a system variable
-  (default `/mysqldata`, which must exist and be writable). The component has no such
-  variable: index files are written relative to the server's data directory.
+  (default `/mysqldata`, which must exist and be writable; it does not exist in the
+  Docker images, where a build then returns `ERROR: index built but could not be saved to
+  disk`). The component has no such variable: index files are written relative to the
+  server's data directory.
 - **A failed save is reported, not fatal.** Since v1.26.9-rc2 a build or `save` that cannot
   write the index returns `ERROR: ...` and leaves the server running. On v1.26.9-rc1 the
   same failure aborted `mysqld`.
 
 ## Index options and DDL
 
-- **Options are matched exactly, and unknown values fall back silently** (#119). `dist=cosine`
-  (lower case) becomes L2; use `Cosine`, `CosineNorm` or `Angular`. Integer keys are
-  case-sensitive too, so `m=64` is ignored and the default is used; write `M=64`.
-  `MYVECTOR_INDEX_STATUS` prints the option as written, not the effective setting.
+- **Option names are matched exactly, and an unknown `dist` falls back to L2** (#119).
+  Integer keys are case-sensitive, so `m=64` is ignored and the default is used; write
+  `M=64` (`MYVECTOR_INDEX_STATUS` shows the value in use, `M = 16`). Since v1.26.12 the
+  value of `dist` is matched in any case (`dist=cosine` was L2 before), and
+  `MYVECTOR_INDEX_STATUS` shows the metric in use, not the option as written. A value the
+  index type does not know is logged (`MyVector unknown dist option '...' for index ...,
+  using L2`) and L2 is used: an HNSW index knows `L2`, `Cosine`, `CosineNorm` and
+  `Angular`, a KNN index `L2`, `Cosine` and `IP`. So `dist=IP` on an HNSW column gives L2,
+  although the `MYVECTOR(...)` DDL accepts it; the DDL rejects other unknown values.
 - **`type` is case-insensitive** since v1.26.9-rc2 (`hnsw` and `HNSW` both build HNSW).
   A column comment written without the `|` marker (`MYVECTOR COLUMN type=hnsw,...`) now
   builds HNSW; on earlier versions it silently built a brute-force KNN index.
@@ -81,11 +95,13 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
   break *before* `MYVECTOR COLUMN` is accepted too. Earlier, the `MYVECTOR_INDEX_*`
   procedures rejected it with "not a MYVECTOR column". `MYVECTOR` and `COLUMN` must
   still be separated by exactly one space.
-- **The `MYVECTOR(...)` column type is matched literally.** The plugin's DDL rewrite looks for
+- **The `MYVECTOR(...)` column type is matched literally.** The DDL rewrite looks for
   the upper-case text `MYVECTOR(` with no space. `myvector (type=...)` is a syntax error.
-  A `COMMENT 'MYVECTOR(...)'` string has also been seen to fail on the plugin image (#130,
-  observed once, not yet investigated). On MySQL 9.x use the native `VECTOR(n)` type with a
-  `COMMENT`, as in [Docker images](DOCKER_IMAGES.md).
+  A `COMMENT 'MYVECTOR(...)'` string does not declare a vector column: up to v1.26.9 the
+  rewrite turned it into invalid SQL (#130); since v1.26.12 the table is created, and the
+  `MYVECTOR_INDEX_*` procedures answer `The specified column is not a MYVECTOR column.`
+  Write the comment as `MYVECTOR COLUMN type=...`. On MySQL 9.x you can use the native
+  `VECTOR(n)` type with such a comment, as in [Docker images](DOCKER_IMAGES.md).
 
 ## Data model
 
@@ -108,18 +124,24 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
 |---|---|---|
 | MySQL 8.0 | yes | no build planned |
 | MySQL 8.4 | yes | yes |
-| MySQL 9.x | 9.0 and 9.7 | 9.7 |
+| MySQL 9.x | 9.7 (9.0 is no longer built or tested) | 9.7 |
 | MySQL 26.10 (Innovation) | no (ABI) | yes; new, short track record |
 
 - **Windows is not supported** (#80).
 - **MariaDB and Percona Server are not built or tested.**
 - **macOS:** no prebuilt binaries; use the Docker images, or see
   [Building on macOS](BUILDING_MACOS.md). There is no Homebrew formula.
+- **Prebuilt archives are for Linux** (`linux-amd64` and `linux-arm64`), each built and
+  tested for the one MySQL release in its name: in v1.26.12 the plugin for MySQL 8.0.46,
+  8.4.13 and 9.7.4, the component for 8.4.13, 9.7.4 and 26.10.0. For another release,
+  build for it.
 
 ## Benchmarks
 
-- Query QPS and latency are dominated by `docker exec` overhead (about 67 ms per query), so
-  they are weak regression signals (#124). Recall, index build time and batched insert
-  throughput are meaningful.
-- The benchmark uses synthetic data and one `ef_search` setting (#131), and runs against a
-  containerised server, not a bare-metal one (#133).
+- In Docker mode, the default and what CI runs, queries are timed through one `mysql`
+  client session inside the container (before #124 was fixed, each query paid about 67 ms
+  of `docker exec`). Treat that QPS and latency as relative; recall, index build time and
+  batched insert throughput are meaningful. `myvectorbench.py --server host` (#133) times
+  queries against a `mysqld` on the host instead; see [Performance](PERFORMANCE.md).
+- The release benchmark uses synthetic data and one `ef_search` setting. The `ef_search`
+  sweep on the Performance page uses a real dataset (#131).
