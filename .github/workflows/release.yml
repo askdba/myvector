@@ -150,6 +150,10 @@ jobs:
         run: |
           chmod +x scripts/smoke-component.sh
           COMPONENT_DIR=build/component ./scripts/smoke-component.sh "$MYSQL_RELEASE"
+          # smoke-component.sh warns and goes on if the index build fails:
+          # these two stop at the first failed check.
+          python3 scripts/test-ef-search.py --component-dir build/component --image "mysql:${MYSQL_RELEASE}"
+          python3 scripts/test-online-dml.py --component-dir build/component --image "mysql:${MYSQL_RELEASE}"
 
       - name: Package component artifact
         env:
