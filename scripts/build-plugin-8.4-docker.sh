@@ -69,7 +69,7 @@ docker run --rm \
     dnf install -y --nodocs \
       gcc gcc-c++ cmake make git bison pkg-config rpcgen \
       libtirpc-devel openldap-devel cyrus-sasl-devel \
-      libcurl-devel protobuf-devel protobuf-compiler \
+      libcurl-devel protobuf-devel protobuf-compiler systemd-devel \
       zlib-devel openssl-devel ncurses-devel \
       gcc-toolset-14-gcc gcc-toolset-14-gcc-c++ \
       gcc-toolset-14-binutils \

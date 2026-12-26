@@ -392,11 +392,22 @@ Install, uninstall and loading:
 - **MySQL 26.10 replaces 26.7.** This release publishes the image tags `mysql26.10` and
   `mysql26.10.0`; `mysql26.7` is no longer built and stays at v1.26.9. `scripts/pre-release-test.sh`, CI and
   `scripts/smoke-published-images.sh` use 26.10. MySQL 26.10 is component-only, as 26.7 was.
-- **Release archives** are attached for the component on MySQL 8.4.8 and 9.7.0, linux-amd64,
-  as for v1.26.9. There is **no** 26.10 archive (there was none for 26.7 either): for 26.10 use
-  the image or build with `scripts/build-component-26.10-docker.sh`. A component runs only on
-  the MySQL release it was built for, so on another 8.4.x or 9.7.x release use the images
-  (8.4.13, 9.7.4) or build for your release.
+- **Release archives: twelve instead of two**, for `linux-amd64` and `linux-arm64`, built for
+  the MySQL releases the images run:
+  - component: `myvector-component-mysql8.4.13-…`, `…mysql9.7.4-…`, `…mysql26.10.0-…`;
+  - plugin (new): `myvector-plugin-mysql8.0.46-…`, `…mysql8.4.13-…`, `…mysql9.7.4-…`, each with
+    `myvector.so` and `myvectorplugin.sql`.
+
+  Each archive is built in an Oracle Linux 9 container and, before it is attached, loaded into
+  the stock `mysql:<release>` image and tested there; a release is not created if one is
+  missing. `checksums.txt` can be checked with `sha256sum -c` next to the downloaded files.
+  A plugin or component runs only on the MySQL release it was built for: on another release
+  build for it (`scripts/build-component-*-docker.sh`, `scripts/build-plugin-8.4-docker.sh`).
+- **The archives of v1.26.9 and of `v1.26.12-rc1` were for MySQL 8.4.8 and 9.7.0, amd64 only,
+  and the 8.4.8 one did not load in the official MySQL image**: it was built on the Ubuntu
+  runner, so it needed glibc 2.38 and a separate `libmysqlclient.so.24`, which Oracle Linux 9
+  (the base of `mysql:8.4`), RHEL 9 and Ubuntu 22.04 do not have. Archives for those two
+  releases are no longer attached.
 - **The moving image tags** (`mysql8.0`, `mysql8.4`, `mysql9.7`, `latest`, `mysql8.4-component`,
   `mysql9.7-component`) now run MySQL 8.0.46, 8.4.13 and 9.7.4. `Dockerfile.component`,
   `Dockerfile.oraclelinux8` and `Dockerfile.oraclelinux9` require the `MYSQL_VERSION` build
@@ -530,8 +541,8 @@ The full list is in [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md). For this re
 - MySQL 26.10 is a new Innovation release with a short track record. Its
   `scripts/pre-release-test.sh 26.10` run is opt-in by default but is a **blocking** gate for
   this release.
-- There is no release archive for 26.10, and the archives for 8.4 and 9.7 are built for 8.4.8
-  and 9.7.0 (see the upgrade notes).
+- The release archives are for MySQL 8.0.46 (plugin only), 8.4.13, 9.7.4 and 26.10.0
+  (component only); for another release, build for it (see "Artifacts and images").
 
 **Search**
 

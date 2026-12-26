@@ -138,6 +138,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   had to be built again on each replica.
 
 ### Changed
+- **Release archives for both architectures, MySQL 26.10 and the plugin** (`release.yml`).
+  A release now attaches twelve archives: the component for MySQL 8.4.13, 9.7.4 and 26.10.0
+  and the plugin for 8.0.46, 8.4.13 and 9.7.4, each for `linux-amd64` and `linux-arm64`.
+  Before, it attached the component for 8.4.8 and 9.7.0 on amd64 only, and the 8.4.8 archive,
+  built on the Ubuntu runner, needed glibc 2.38 and `libmysqlclient.so.24` and did not load
+  in the official MySQL image. Every archive is now built in an Oracle Linux 9 container,
+  loaded into the stock `mysql:<release>` image and tested before the release is created, and
+  a release is not created with an archive missing. `checksums.txt` works with
+  `sha256sum -c`. The workflow can be started by hand as a dry run. The in-tree plugin job
+  that failed for 9.7.0 on the `v1.26.12-rc1` tag (#363) is replaced.
 - **Behaviour change: a missing or unknown index `type` is now an error** (PR #160).
   Earlier versions built a brute-force KNN index for any type they did not recognise and
   returned `SUCCESS`, so a typo such as `type=hnws` silently gave exact search with none

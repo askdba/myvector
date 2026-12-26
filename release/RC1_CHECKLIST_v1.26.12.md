@@ -101,10 +101,13 @@ gh workflow run pre-release-gate.yml --ref main
 
 After the RC tag is pushed:
 
-- [ ] `release.yml` triggered by the `v1.26.12-rc1` tag: `Build Component (out-of-tree)` passes
-  for 8.4.8 and 9.7.0, and the release has `myvector-component-mysql8.4.8-linux-amd64.tar.gz`,
-  `myvector-component-mysql9.7.0-linux-amd64.tar.gz` and `checksums.txt`. There is no 26.10
-  archive: 26.10 is not in the release matrix (the release notes say so).
+- [ ] `release.yml` triggered by the RC tag: all twelve `Build Plugin (...)` and
+  `Build Component (...)` jobs pass, and the release has twelve archives and `checksums.txt`:
+  `myvector-plugin-mysql{8.0.46,8.4.13,9.7.4}-linux-{amd64,arm64}.tar.gz` and
+  `myvector-component-mysql{8.4.13,9.7.4,26.10.0}-linux-{amd64,arm64}.tar.gz`. (For
+  `v1.26.12-rc1` it was two component archives, for 8.4.8 and 9.7.0 on amd64; rc2 is the first
+  tag with the twelve.) In a folder with the downloaded files, `sha256sum -c checksums.txt`
+  reports `OK` for each.
 - [ ] The GitHub release of the RC is a prerelease, and v1.26.9 is still the latest release:
   ```bash
   gh release view v1.26.12-rc1 --json isPrerelease,tagName
