@@ -9,8 +9,8 @@ on macOS Apple Silicon. It is intended as a reference while building.
 > this note's source — but only for the *component* build.** The
 > **plugin** distribution (what `build-docker-local.sh` below builds, and
 > what this whole page is about) is intentionally scoped to MySQL 8.0,
-> 8.4, and 9.0 — see `CLAUDE.md`'s project overview. The **component**
-> distribution additionally supports MySQL 9.7.0 and **26.10.0** (the
+> 8.4, and 9.7 — see `CLAUDE.md`'s project overview. The **component**
+> distribution supports MySQL 8.4, 9.7 and additionally **26.10.0** (the
 > current latest; see `.github/workflows/ci.yml` and
 > `scripts/build-component-26.10-docker.sh`), but those are built via
 > Docker Linux containers in CI, not locally on macOS — there is no
@@ -19,7 +19,7 @@ on macOS Apple Silicon. It is intended as a reference while building.
 > observations below are from the cited external source and only cover
 > 8.0.45/8.4.8/9.6.0 (plugin-equivalent versions); nobody has published or
 > verified equivalent Apple Silicon toolchain compatibility data for a
-> newer plugin-eligible point release (e.g. a future 9.0.x) yet. If you
+> newer plugin-eligible point release (e.g. 9.7.x) yet. If you
 > hit a toolchain issue not listed below, please file it so this note can
 > be updated with real findings rather than assumptions.
 
@@ -50,9 +50,11 @@ on macOS Apple Silicon. It is intended as a reference while building.
 
 ## MyVector releases vs local builds
 
-**Releases are built on GitHub Actions** (ubuntu-22.04, x86_64 Linux), not on
-your Mac. When you push a tag (e.g. `v1.0.3`), CI builds amd64 and arm64 images
-and publishes to ghcr.io. You do not need to build locally for releases.
+**Releases are built on GitHub Actions** (ubuntu-22.04 runners, x86_64 and
+arm64 Linux), not on your Mac. When you push a tag (e.g. `v1.26.12`), CI builds
+the `linux-amd64` and `linux-arm64` release archives, then the amd64 and arm64
+images, and publishes those to ghcr.io. You do not need to build locally for
+releases.
 
 **For local testing on Apple Silicon:** Use the prebuilt image:
 

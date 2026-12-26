@@ -87,9 +87,17 @@ Update relevant documentation:
 cd mysql-server/bld/plugin/myvector
 make
 
-# Run the demo tests
-mysql -u root -p test < demo/stanford50d/create.sql
-mysql -u root -p test < demo/stanford50d/search.sql
+# Run the demo tests from the root of the myvector repository, against a server
+# that has the plugin installed and a myvector.cnf (docs/CONFIGURATION.md).
+# The index build over the 400,000 words takes several minutes.
+cd /path/to/myvector
+mysql -u root -p test < examples/stanford50d/create.sql
+gunzip -c examples/stanford50d/insert50d.sql.gz | mysql -u root -p test
+mysql -u root -p test -e "CALL mysql.myvector_index_build('test.words50d.wordvec', 'wordid');"
+# --force: the script's ANN query is written as lower-case myvector_is_ann(...),
+# which the query rewrite does not match (it needs MYVECTOR_IS_ANN), so that one
+# statement fails with "FUNCTION test.myvector_is_ann does not exist".
+mysql -u root -p --force test < examples/stanford50d/search.sql
 ```
 
 **Test Checklist:**
@@ -188,7 +196,7 @@ $$
 
 - 📖 [README.md](README.md) - Build and installation
 - 🎥 [FOSDEM Talk](https://fosdem.org/2025/schedule/event/fosdem-2025-4230-boosting-mysql-with-vector-search-introducing-the-myvector-plugin/) - Overview and demos
-- 💬 [GitHub Issues](https://github.com/pulbdb-ai/myvector/issues) - Questions and discussions
+- 💬 [GitHub Issues](https://github.com/askdba/myvector/issues) - Questions and discussions
 
 ## License
 

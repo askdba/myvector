@@ -37,8 +37,9 @@ embeddings to complex image and audio analysis.
 supported for building and running MyVector. **Microsoft Windows is not a
 supported build target at this time** — use Linux containers or a Unix-like
 host for production builds and deployments. See `docs/BUILDING_MACOS.md` for
-macOS notes. For what MyVector does not do today (ANN on components, filtered
-search, option matching rules, and more), see [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md).
+macOS notes. For what MyVector does not do today (option matching rules,
+uninstalling a component, platforms and versions, and more), see
+[`docs/LIMITATIONS.md`](docs/LIMITATIONS.md).
 
 ---
 
@@ -88,6 +89,26 @@ docker run -d \
   ghcr.io/askdba/myvector:mysql8.4
 ```
 
+The image has no `myvector.cnf` (the connection MyVector uses to read the table
+when it builds an index), and the plugin's default index directory, `/mysqldata`,
+does not exist in it. Once the server is up (about 30 seconds on the first
+start), create the file and set the directory:
+
+```bash
+docker exec myvector-db bash -c "cat >/var/lib/mysql/myvector.cnf <<'EOF'
+myvector_host=127.0.0.1
+myvector_port=3306
+myvector_user_id=root
+myvector_user_password=myvector
+EOF
+chown mysql:mysql /var/lib/mysql/myvector.cnf && chmod 600 /var/lib/mysql/myvector.cnf"
+docker exec myvector-db mysql -uroot -pmyvector \
+  -e "SET PERSIST myvector_index_dir='/var/lib/mysql';"
+```
+
+Without the file, step 4 returns
+`ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket ''`.
+
 ### 2. Connect to MySQL
 
 ```bash
@@ -101,9 +122,9 @@ Let's use a simple example with 50-dimensional word vectors.
 ```sql
 -- Create a table for our word vectors
 CREATE TABLE words50d (
-  wordid INT PRIMARY KEY,
-  word VARCHAR(50),
-  wordvec VARBINARY(200) COMMENT 'MYVECTOR(type=HNSW,dim=50,size=100000,dist=L2)'
+  wordid INT AUTO_INCREMENT PRIMARY KEY,
+  word VARCHAR(200),
+  wordvec MYVECTOR(type=HNSW,dim=50,size=400000,dist=L2)
 );
 
 -- Download and insert the data (from the examples/stanford50d directory)
@@ -126,7 +147,7 @@ Find words similar to "school":
 ```sql
 SET @school_vec = (SELECT wordvec FROM words50d WHERE word = 'school');
 
-SELECT word, myvector_row_distance() as distance
+SELECT word, myvector_row_distance(wordid) as distance
 FROM words50d
 WHERE MYVECTOR_IS_ANN('vectordb.words50d.wordvec', 'wordid', @school_vec, 10);
 ```
@@ -213,7 +234,7 @@ We provide official Docker images for various MySQL versions.
 
 ### Manual Plugin Installation
 
-If you are running your own MySQL instance (not using the Docker images), install the plugin manually:
+If you are running your own MySQL instance (not using the Docker images), install the plugin manually. From a source checkout, with `myvector.so` already in the plugin directory:
 
 ```bash
 mysql -u root -p < sql/myvectorplugin.sql
@@ -223,8 +244,42 @@ mysql -u root -p < sql/myvectorplugin.sql
 UDFs and stored procedures) — don't run `INSTALL PLUGIN` separately first, or the
 script's own `INSTALL PLUGIN` fails as a duplicate.
 
+The script needs `myvector.so` in the server's plugin directory. Each
+[release](https://github.com/askdba/myvector/releases) attaches prebuilt archives
+for `linux-amd64` and `linux-arm64`, each built and tested for the one MySQL release
+in its name (v1.26.12: plugin for MySQL 8.0.46, 8.4.13 and 9.7.4, component for
+8.4.13, 9.7.4 and 26.10.0):
+
+- `myvector-plugin-mysql<release>-linux-<arch>.tar.gz`: `myvector.so` and
+  `myvectorplugin.sql`.
+- `myvector-component-mysql<release>-linux-<arch>.tar.gz`: `myvector.so` and
+  `myvector.json` (both go into the plugin directory),
+  `myvector_install_component.sql` and `myvector_uninstall_component.sql`.
+  `libmyvector_component.so` in it is the same library under its build name.
+- `checksums.txt`: check the downloads with `sha256sum -c --ignore-missing checksums.txt`.
+
+To install from an archive, copy the library into the server's plugin directory
+(`SELECT @@plugin_dir;`) and run the installer that is next to it in the extracted
+directory:
+
+```bash
+tar -xzf myvector-plugin-mysql8.4.13-linux-amd64.tar.gz
+cd myvector-plugin-mysql8.4.13-linux-amd64
+cp myvector.so /path/to/plugin_dir/
+mysql -u root -p < myvectorplugin.sql
+```
+
+For the component, copy `myvector.so` and `myvector.json` and run
+`mysql -u root -p < myvector_install_component.sql` instead.
+
+For another MySQL release, build for it, and give the script your server's exact
+release as the tag: `./scripts/build-plugin-8.4-docker.sh mysql-<x.y.z> build/plugin`
+(or `scripts/build-component-<8.4|9.7|26.10>-docker.sh mysql-<x.y.z> build/component`).
+Without the tag a script builds for its default release (8.4.8 for the plugin script),
+and a library built for one release can crash another.
+
 > **Installation paths:**
-> The **plugin** (`INSTALL PLUGIN`) is the current stable path and supports MySQL 8.0, 8.4, and 9.0.
+> The **plugin** (`INSTALL PLUGIN`) is the current stable path and supports MySQL 8.0, 8.4, and 9.7.
 > The **component** (`INSTALL COMPONENT`) is the forward path for MySQL 8.4, 9.7 (LTS), and 26.10 (Innovation).
 > MySQL 8.0 plugin support will be maintained through MySQL 8.0 EOL; no component build is planned for 8.0.
 > MySQL 26.10 is component-only — its newer ABI is not supported by the legacy plugin build.

@@ -41,7 +41,7 @@ mysql -u root -p < sql/myvectorplugin.sql
 
 ## Testing
 
-Integration tests run against a live MySQL server. There is no unit test runner — correctness is validated through SQL smoke tests.
+Integration tests run against a live MySQL server. Standalone C++ unit tests cover only option/column-comment and GTID-set parsing (`tests/test_myvector_options.cc`, `tests/test_myvector_gtid.cc`; CI job `unit-tests` in `ci.yml`) — everything else is validated through SQL smoke tests and the Docker-based `scripts/test-*.py` scripts.
 
 See docs/DEV_TEST_ENVIRONMENT.md for a from-scratch host setup.
 
@@ -96,12 +96,14 @@ Docker images are only pushed to GHCR for `v*` release tags: `release.yml` (job 
 ```bash
 # Run benchmark against a pre-built component artifact:
 python3 scripts/myvectorbench.py \
-    --mysql-version 8.4 --build component \
+    --mysql-version 8.4 --build-path component \
     --artifact-dir dist/component-8.4
 
-# Auto-resolve artifact from latest GitHub Release:
+# Resolve the artifact by key: uses dist/component-8.4/ if it holds the library.
+# (The fallback download of "component-8.4.tar.gz" from the latest GitHub Release
+# matches no release asset: those are myvector-component-mysql<release>-linux-<arch>.tar.gz.)
 python3 scripts/myvectorbench.py \
-    --mysql-version 8.4 --build component \
+    --mysql-version 8.4 --build-path component \
     --artifact component-8.4
 
 # Run every cell against a real host mysqld (official tarball, no Docker in the
@@ -154,14 +156,14 @@ MySQL Server
 
 | File | Role |
 |---|---|
-| `src/myvector.cc` | UDFs, index management, search logic (~2500 lines) |
+| `src/myvector.cc` | UDFs, index management, search logic (~7700 lines) |
 | `src/myvector_binlog.cc` | Binlog event listener for real-time index updates |
 | `src/myvector_plugin.cc` | Plugin init/deinit, system variable registration |
 | `include/hnswdisk.h` | HNSW algorithm with disk persistence |
 | `include/hnswalg.h` | In-memory HNSW implementation |
 | `include/bruteforce.h` | Exact brute-force KNN fallback |
 
-**Index abstraction:** `AbstractVectorIndex` is the interface; `VectorIndexCollection` manages all open indexes with thread-safe access. Row keys are `KeyTypeInteger` (INT/BIGINT only). Vector dimensions use `FP32` (32-bit float). Supported distance metrics: L2 (Euclidean), Cosine, Inner Product.
+**Index abstraction:** `AbstractVectorIndex` is the interface; `VectorIndexCollection` manages all open indexes with thread-safe access. Row keys are `KeyTypeInteger` (integer columns only, `TINYINT` to `BIGINT`). Vector dimensions use `FP32` (32-bit float). Supported distance metrics: L2 (Euclidean), Cosine, Inner Product.
 
 **Multi-arch:** CI produces `linux/amd64` and `linux/arm64` artifacts. macOS (Apple Silicon) is supported — see `docs/BUILDING_MACOS.md`.
 
@@ -172,9 +174,9 @@ Workflows under `.github/workflows/`:
 - **docker-publish.yml** — builds and pushes multi-arch Docker images; `workflow_dispatch` only, started by `release.yml` on `v*` tags (dispatching on a non-version ref is refused by its guard)
 - **linter.yml** — actionlint only (no super-linter); see lessons below
 - **release.yml** — release automation
-- **pre-release-gate.yml** — runs `scripts/pre-release-test.sh` (Phase 1 smoke, Phase 2 RFC-004/edge cases, Phase 3 lifecycle regression) against a freshly built component per MySQL version, on push/PR to `main` touching `src/`, `include/`, `sql/`, or the build scripts; non-blocking, catches regressions before a release tag instead of only at manual pre-release-gate time
+- **pre-release-gate.yml** — runs `scripts/pre-release-test.sh` (Phase 1 smoke, Phase 2 RFC-004/edge cases, Phase 3 lifecycle regression) against a freshly built component per MySQL version, on push/PR to `main` touching `src/`, `include/`, `sql/`, or the build scripts; blocking for 8.4 and 9.7, non-blocking for 26.10; catches regressions before a release tag instead of only at manual pre-release-gate time
 - **myvectorbench.yml** — runs the ANN benchmark (`scripts/myvectorbench.py`) on `v*` tags, or manually via `workflow_dispatch`
-- **integration-scripts.yml** — runs the Docker-based test scripts (`scripts/test-filtered-ann.py`, `test-filtered-ann-broad.py`, `test-ef-search.py`, `test-online-updates-idle.py`) against the plugin (8.4) and components (8.4, 9.7, 26.10) built with the Docker build scripts, on push/PR to `main` touching `src/`, `include/`, `sql/`, the build scripts or `scripts/test-*.py`; blocking
+- **integration-scripts.yml** — runs the Docker-based test scripts (`scripts/test-*.py`: filtered search, `ef_search`, online updates, input validation, loader hardening, `storage=innodb` and replicated mode; the list is at the top of the workflow file) against the plugin (8.4) and components (8.4, 9.7, 26.10) built with the Docker build scripts, on push/PR to `main` touching `src/`, `include/`, `sql/`, the build scripts or `scripts/test-*.py`; blocking
 - **deploy-docs.yml** — builds the MkDocs Material site and deploys it to GitHub Pages on push to `main` touching `docs/**` or `mkdocs.yml`
 - **benchmark-issue79.yml** — legacy, scoped to the old `fix/issue-79` branch only; not part of the general CI surface
 

@@ -57,7 +57,7 @@ FLUSH PRIVILEGES;
 
 ### 4. Configuration File
 
-The binlog thread uses a config file for connection parameters. Set the path via the `myvector_config_file` system variable (default: `myvector.cnf`).
+The binlog thread uses a config file for connection parameters. On the plugin, set the path via the `myvector_config_file` system variable (default: `myvector.cnf`). The component has no system variables: it reads `myvector.cnf` in the data directory. Its binlog listener reads the file when the component starts (at `INSTALL COMPONENT`, and at each server start), not when the file changes. If the file has no connection settings then, the error log says `MyVector: no connection settings in myvector.cnf; online index updates (online=Y) are off.`, and the listener stays off, although a later `myvector_index_build` reads the file again and succeeds: rows changed afterwards do not reach the index. Create the file before the component is installed, or restart the server after creating it, before you build an online index.
 
 > **Security:** The config file contains credentials. On Unix, it must be mode `0600` or `0400` and owned by the MySQL process user. The plugin refuses to load files with insecure permissions. See [CONFIGURATION.md](CONFIGURATION.md) for full details.
 
@@ -94,7 +94,7 @@ myvector_config_file=/path/to/myvector.cnf
 
 ### 5. Feature Level
 
-The binlog thread is disabled when `myvector_feature_level` is 1. Ensure it is 0 or 2+ (default is 2):
+On the plugin, the binlog thread is disabled when `myvector_feature_level` is odd (bit 0 set), for example 1, which is also the lowest value: `SET GLOBAL myvector_feature_level = 0` sets it to 1. Keep an even value (default is 2). The component has no such variable and always uses 2:
 
 ```sql
 SHOW VARIABLES LIKE 'myvector_feature_level';
@@ -107,25 +107,33 @@ SHOW VARIABLES LIKE 'myvector_feature_level';
 
 Add `online=Y` and `idcol=<primary_key_column>` to the MYVECTOR column options. The `idcol` tells the binlog processor which column is the primary key for mapping rows to index entries.
 
-**Example: VARBINARY column (MySQL 8.0)**
+**Example: VARBINARY column (MySQL 8.0 and 8.4)**
+
+A `myvector_construct()` value of 768 dimensions is 3080 bytes (4 per dimension, plus 8).
 
 ```sql
 CREATE TABLE products (
   id INT PRIMARY KEY,
   name VARCHAR(255),
-  embedding VARBINARY(3072) COMMENT 'MYVECTOR(type=HNSW,dim=768,size=100000,online=Y,idcol=id,dist=L2)'
+  embedding VARBINARY(3080) COMMENT 'MYVECTOR COLUMN type=HNSW,dim=768,size=100000,online=Y,idcol=id,dist=L2'
 );
 ```
 
-**Example: VECTOR column (MySQL 8.4+)**
+**Example: VECTOR column (MySQL 9.x; MySQL 8.0 and 8.4 have no `VECTOR` type)**
 
 ```sql
 CREATE TABLE products (
   id INT PRIMARY KEY,
   name VARCHAR(255),
-  embedding VECTOR(768) COMMENT 'MYVECTOR(type=HNSW,dim=768,size=100000,online=Y,idcol=id,dist=L2)'
+  embedding VECTOR(768) COMMENT 'MYVECTOR COLUMN type=HNSW,dim=768,size=100000,online=Y,idcol=id,dist=L2'
 );
 ```
+
+The comment must start with `MYVECTOR COLUMN`. A comment written as `'MYVECTOR(type=...)'`
+does not declare a vector column: the index procedures answer
+`The specified column is not a MYVECTOR column.` Or declare the column with the
+`MYVECTOR(type=HNSW,dim=768,size=100000,online=Y,idcol=id,dist=L2)` column type and no
+comment (see [Declaring a Vector Column](usage.md#declaring-a-vector-column)).
 
 ### Step 2: Build the Initial Index
 
@@ -169,7 +177,7 @@ SET GLOBAL binlog_format = 'ROW';
 CREATE TABLE embeddings (
   id INT PRIMARY KEY,
   text VARCHAR(512),
-  vec VARBINARY(3072) COMMENT 'MYVECTOR(type=HNSW,dim=768,size=100000,online=Y,idcol=id,dist=L2)'
+  vec VARBINARY(3080) COMMENT 'MYVECTOR COLUMN type=HNSW,dim=768,size=100000,online=Y,idcol=id,dist=L2'
 );
 
 -- 3. Build initial index
@@ -205,7 +213,7 @@ If you omit `online=Y`:
 | `myvector_index_status` shows `Online events skipped : N (...)`; the server log has `Online updates for db.t: skipping row events (...)` | The listener received row events for the table that it cannot apply, and the reason says why: `binlog_row_image is not FULL` (set it back to `FULL`, the default), `key column is not an integer` (`idcol` must be an integer column), or a column type it cannot read. The skipped changes are not in the index: fix the cause, then rebuild the index with `myvector_index_build`. The count resets when the server restarts; the warning is logged once per reason, and again after the index is rebuilt or reloaded |
 | "Binlog thread failed to connect" | Wrong credentials in config file; user lacks REPLICATION CLIENT |
 | Plugin: the index stops updating soon after install; the server log shows `Binlog fetch failed:` with no error text, then `Exiting binlog func` | Plugin builds before the #166 fix: the binlog listener exited when the server was idle for a second. Upgrade the plugin, then rebuild the index with `myvector_index_build` so it includes the rows changed while the listener was stopped |
-| Index not found after restart | Index not saved; ensure `myvector_index_save` or automatic save runs; check `myvector_index_dir` |
+| Index not found after restart | Index not saved. There is no separate save call: `myvector_index_build` saves the index, and online indexes are saved at checkpoints. Check the build's status text and, on the plugin, that `myvector_index_dir` exists and is writable. A saved index that is not online is loaded with `myvector_index_load` after a restart |
 | Wrong database for myvector_columns | The `myvector_columns` view is created in `mysql` by the installation script; ensure it exists and the plugin can query it |
 | Index not loaded at startup; the server log shows `Online index db.t.v not loaded: ERROR: unknown index type 'hnws' ...` (or `missing index type`) | The column comment's `type` is misspelled or missing. The column is not registered for online updates and searches fail with "not open". Correct the comment and rebuild (example below) |
 

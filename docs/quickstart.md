@@ -19,6 +19,27 @@ docker run -d \
     run it this way on a shared or internet-facing host. Use a real secret
     and bind to `127.0.0.1:3306:3306` for anything beyond local testing.
 
+The image has no `myvector.cnf` (the connection MyVector uses to read the table
+when it builds an index), and the plugin's default index directory, `/mysqldata`,
+does not exist in it. Once the server is up (about 30 seconds on the first
+start), create the file and set the directory:
+
+```bash
+docker exec myvector-db bash -c "cat >/var/lib/mysql/myvector.cnf <<'EOF'
+myvector_host=127.0.0.1
+myvector_port=3306
+myvector_user_id=root
+myvector_user_password=myvector
+EOF
+chown mysql:mysql /var/lib/mysql/myvector.cnf && chmod 600 /var/lib/mysql/myvector.cnf"
+docker exec myvector-db mysql -uroot -pmyvector \
+  -e "SET PERSIST myvector_index_dir='/var/lib/mysql';"
+```
+
+Without the file, step 4 returns
+`ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket ''`.
+See [Configuration](CONFIGURATION.md) for the file and its required permissions.
+
 ## 2. Connect to MySQL
 
 ```bash
@@ -37,7 +58,7 @@ the plugin can rewrite the table's DDL correctly:
 CREATE TABLE words50d (
   wordid INT AUTO_INCREMENT PRIMARY KEY,
   word VARCHAR(200),
-  wordvec MYVECTOR(type=HNSW,dim=50,size=400000,dist=L2,m=64,ef=100)
+  wordvec MYVECTOR(type=HNSW,dim=50,size=400000,dist=L2,M=64,ef=100)
 );
 ```
 
@@ -76,7 +97,7 @@ that easy!
 
 ## Manual Installation
 
-If you are running your own MySQL instance (not using the Docker images), install the plugin manually:
+If you are running your own MySQL instance (not using the Docker images), install the plugin manually. From a source checkout, with `myvector.so` already in the plugin directory:
 
 ```bash
 mysql -u root -p < sql/myvectorplugin.sql
@@ -86,8 +107,45 @@ mysql -u root -p < sql/myvectorplugin.sql
 UDFs and stored procedures) — don't run `INSTALL PLUGIN` separately first, or the
 script's own `INSTALL PLUGIN` fails as a duplicate.
 
+The script needs `myvector.so` in the server's plugin directory. Each
+[release](https://github.com/askdba/myvector/releases) attaches prebuilt archives
+for `linux-amd64` and `linux-arm64`, each built and tested for the one MySQL release
+in its name (v1.26.12: plugin for MySQL 8.0.46, 8.4.13 and 9.7.4, component for
+8.4.13, 9.7.4 and 26.10.0):
+
+- `myvector-plugin-mysql<release>-linux-<arch>.tar.gz`: `myvector.so` and
+  `myvectorplugin.sql`.
+- `myvector-component-mysql<release>-linux-<arch>.tar.gz`: `myvector.so` and
+  `myvector.json` (both go into the plugin directory),
+  `myvector_install_component.sql` and `myvector_uninstall_component.sql`.
+  `libmyvector_component.so` in it is the same library under its build name.
+- `checksums.txt`: check the downloads with `sha256sum -c --ignore-missing checksums.txt`.
+
+To install from an archive, copy the library into the server's plugin directory
+(`SELECT @@plugin_dir;`) and run the installer that is next to it in the extracted
+directory:
+
+```bash
+tar -xzf myvector-plugin-mysql8.4.13-linux-amd64.tar.gz
+cd myvector-plugin-mysql8.4.13-linux-amd64
+cp myvector.so /path/to/plugin_dir/
+mysql -u root -p < myvectorplugin.sql
+```
+
+For the component, copy `myvector.so` and `myvector.json` and run
+`mysql -u root -p < myvector_install_component.sql` instead.
+
+For another MySQL release, build for it, and give the script your server's exact
+release as the tag: `./scripts/build-plugin-8.4-docker.sh mysql-<x.y.z> build/plugin`
+(or `scripts/build-component-<8.4|9.7|26.10>-docker.sh mysql-<x.y.z> build/component`).
+Without the tag a script builds for its default release (8.4.8 for the plugin script),
+and a library built for one release can crash another. Index builds need a `myvector.cnf`, and the
+plugin needs an existing index directory (`myvector_index_dir`, default
+`/mysqldata`): see [Configuration](CONFIGURATION.md) and
+[Known limitations](LIMITATIONS.md#building-and-running-an-index).
+
 !!! note "Plugin vs. Component"
-    The **plugin** (`INSTALL PLUGIN`) is the current stable path and supports MySQL 8.0, 8.4, and 9.0.
+    The **plugin** (`INSTALL PLUGIN`) is the current stable path and supports MySQL 8.0, 8.4, and 9.7.
     The **component** (`INSTALL COMPONENT`) is the forward path for MySQL 8.4, 9.7 (LTS), and 26.10 (Innovation).
     MySQL 8.0 plugin support will be maintained through MySQL 8.0 EOL; no component build is planned for 8.0.
     MySQL 26.10 is component-only — newer MySQL releases break the legacy plugin ABI.
