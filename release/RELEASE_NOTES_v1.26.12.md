@@ -1,6 +1,6 @@
 # Release Notes - v1.26.12
 
-Release date: TBD
+Release date: 2026-12-26
 Previous release: v1.26.9
 
 ## Summary
