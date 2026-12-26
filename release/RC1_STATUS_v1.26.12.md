@@ -189,8 +189,8 @@ decision.
 
 ### Cause of the x86 slowdown ([run 51934874953](https://github.com/askdba/myvector/actions/runs/51934874953))
 
-One x86 runner builds four components (mysql-8.4.8) and benchmarks them alternately, three
-times: v1.26.9, `v1.26.12-rc2`, rc2 without the fill of a node's links from pruned candidates
+One x86 runner builds four components (against mysql-8.4.8, as the benchmark workflow does;
+the server is the `mysql:8.4` image, 8.4.13) and benchmarks them alternately, three times: v1.26.9, `v1.26.12-rc2`, rc2 without the fill of a node's links from pruned candidates
 (`keepPrunedConnections`, `include/hnswdisk.h`), and rc2 without the vectorization pragma on
 the scalar distance loops (`include/space_l2.h`, `include/space_ip.h`). Index build time,
 median of three, and its change against v1.26.9 on that runner:
@@ -213,7 +213,8 @@ library).
 What the denser graphs buy in this benchmark (random vectors, the benchmark's `ef_search`):
 recall@10 is 0.98 with and without the fill at 10,000 rows, and 0.914 against 0.900 at 50,000
 rows. The larger gain measured for the change itself was on fashion-mnist-784 (release notes).
-Insert throughput and ANN queries per second do not differ beyond run-to-run variation.
+Insert throughput does not differ between the four beyond run-to-run variation, nor do ANN
+queries per second between the three rc2 builds (v1.26.9's component has no ANN figure).
 
 ## `v1.26.12-rc2` (2026-12-26)
 
