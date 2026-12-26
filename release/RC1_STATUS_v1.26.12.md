@@ -274,6 +274,39 @@ steps; the separate runs by hand on `mysql26.10.0-…` and `mysql9.7-…` were n
 The in-tree plugin job that failed on the rc1 tag (#363) no longer exists: #369 replaced it
 with the six plugin jobs, and all six passed on the rc2 tag.
 
+## `v1.26.12` final (2026-12-26)
+
+Tag `v1.26.12` on `0f0d0971013c796f2c84dab263f0e598be114e66`, pushed on the maintainer's
+word. Against rc2 it changes documents only (#370, #371, #372, #373); MyVector CI passed on
+the tagged commit.
+
+- `release.yml` ([run 51963968898](https://github.com/askdba/myvector/actions/runs/51963968898)):
+  success. The release is final and the latest release, with twelve archives and
+  `checksums.txt`; downloaded, `sha256sum -c checksums.txt` reports `OK` for all twelve.
+- `docker-publish.yml` ([run 51964809721](https://github.com/askdba/myvector/actions/runs/51964809721)):
+  success. `latest`, `mysql8.0`, `mysql8.4`, `mysql9.7`, `mysql8.4-component` and
+  `mysql9.7-component` moved; `mysql26.10` is new; `mysql26.7` did not change. The tags with
+  the full MySQL release (`mysql8.0.46`, `mysql8.4.13`, `mysql9.7.4`,
+  `mysql8.4.13-component`, `mysql9.7.4-component`, `mysql26.10.0`) exist.
+- Smoke tests on the public tags (arm64): `./scripts/smoke-published-images.sh` passed for all
+  six images; `./scripts/test-online-updates.sh ghcr.io/askdba/myvector:mysql8.4` passed.
+- Not repeated on the final tag: loading the downloaded archives by hand and the upgrade from
+  v1.26.9 (the product source is that of rc1 and rc2).
+
+### Benchmark baselines and the run on the tag
+
+Before the tag the baselines on the `benchmarks` branch were replaced by release-candidate
+results (commit `7f48559`), per cell the one from the slowest runner CPU seen: plugin 8.4,
+component 8.4 and component 26.7 from an AMD EPYC 7763; component 9.7 from an Intel Xeon
+Platinum 8573C, because none of 15 runs of that cell landed on a 7763. The compare step
+therefore no longer measures v1.26.12 against v1.26.9; that comparison is in the sections
+above. Baselines and runs still come from different CPUs (#364).
+
+`myvectorbench` on the tag ([run 51963968909](https://github.com/askdba/myvector/actions/runs/51963968909)):
+index build time was within the threshold in all four cells. The first attempt failed in one
+cell, component 8.4 on an AMD EPYC 9V74, on insert throughput only (3,950 → 2,727 rows/s,
+−31.0%, threshold −25%); the re-run of that cell passed.
+
 ## Not done
 
 - Concurrent stress gate (optional for RC1).
@@ -283,6 +316,7 @@ with the six plugin jobs, and all six passed on the rc2 tag.
 ## Decision
 
 Go for RC1: the tag was pushed on the maintainer's word on 2026-12-25. rc2 followed on
-2026-12-26, also on the maintainer's word. Open before the final `v1.26.12`: whether to accept
-the index build time on x86 (its cause is known, above) and whatever the RC soak brings. The in-tree plugin job of `release.yml`,
+2026-12-26, also on the maintainer's word. The final `v1.26.12` followed on 2026-12-26 on the maintainer's word, with the index build
+time on x86 accepted as documented (its cause is known, above) and no soak period beyond the
+day between rc1 and the final. The in-tree plugin job of `release.yml`,
 open after rc1, is closed by rc2 (above).
