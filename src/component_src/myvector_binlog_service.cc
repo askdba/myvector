@@ -3390,10 +3390,16 @@ private:
                 break;
             }
 
+            /* The heartbeat period (nanoseconds) makes the server send a
+             * heartbeat event every 0.5 s while there is nothing new in the
+             * binlog, so an idle server does not trip the 1 s read timeout
+             * above and force a reconnect every second (#358; the plugin's
+             * listener does the same since #166). */
             std::string initQuery =
                 "SET @master_binlog_checksum = 'NONE', @source_binlog_checksum = "
                 "'NONE', @net_read_timeout = 3000, @replica_net_timeout = 3000,"
-                " @master_heartbeat_period = 1000000000;";
+                " @master_heartbeat_period = 500000000,"
+                " @source_heartbeat_period = 500000000;";
             if (mysql_real_query(&mysql, initQuery.c_str(), initQuery.length())) {
                 log_listener_stop("session setup query failed", &mysql);
                 close_binlog_mysql_conn();

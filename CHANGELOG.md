@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The component's binlog listener no longer reconnects on an idle server** ([#358](https://github.com/askdba/myvector/issues/358)).
+  Its connection has a 1 s read timeout, so that a stop is noticed quickly, and it asked the
+  server for a heartbeat every 1 s (`@master_heartbeat_period`). The two raced: on a server
+  with no writes the timeout often fired first and the listener opened a new binlog dump
+  session, about once a second as reported in #319, every 4 to 61 s in our own test. Each
+  time the error log got `MY-001159 - Got timeout reading communication packets` (inside an
+  `[ERROR] [MY-013129]` line, at any `log_error_verbosity`) and, at `log_error_verbosity=3`,
+  the notes for the new dump session. The listener now asks for a heartbeat every 0.5 s and
+  also sets `@source_heartbeat_period`, as the plugin's listener does since #166: in our test
+  an idle listener kept one session for more than six minutes with no such log line.
+  `scripts/test-online-updates-idle.py` now checks that the binlog dump session asks for a
+  heartbeat period shorter than the read timeout, that its connection id is the same after
+  the test's idle periods and binlog rotations as before them, and that the server log has no
+  `MY-001159` from that time.
+
 ## [1.26.12] - 2026-12-26
 
 ### Added
