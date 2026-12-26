@@ -53,6 +53,17 @@ docker run --rm \
     set -e
     ARCH=$(uname -m)
 
+    # Hand what this run wrote back to the calling user, also when a step
+    # fails: the container runs as root, and a failed build would otherwise
+    # leave trees on the host that only root can remove.
+    restore_ownership() {
+      chown -R "${HOST_UID}:${HOST_GID}" \
+        "/workspace/percona-server-${PS_TAG}" \
+        "/workspace/build-comp-percona-${ARCH}" \
+        "/workspace/${OUTPUT_DIR}" 2>/dev/null || true
+    }
+    trap restore_ownership EXIT
+
     echo "==> Installing build dependencies..."
     dnf install -y oraclelinux-developer-release-el9 dnf-plugins-core >/dev/null 2>&1
     dnf config-manager --enable ol9_codeready_builder >/dev/null 2>&1
@@ -181,9 +192,4 @@ docker run --rm \
     cp "$COMPONENT_BUILD/libmyvector_component.so" "/workspace/$OUTPUT_DIR/"
     cp src/component_src/myvector.json "/workspace/$OUTPUT_DIR/"
     echo "==> Built: /workspace/$OUTPUT_DIR/libmyvector_component.so"
-
-    # Restore host ownership so runner can use the result and cache can save the source.
-    chown -R "${HOST_UID}:${HOST_GID}" "/workspace/percona-server-${PS_TAG}" 2>/dev/null || true
-    chown -R "${HOST_UID}:${HOST_GID}" "/workspace/$COMPONENT_BUILD" 2>/dev/null || true
-    chown -R "${HOST_UID}:${HOST_GID}" "/workspace/${OUTPUT_DIR}" 2>/dev/null || true
   '
