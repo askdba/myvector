@@ -57,7 +57,7 @@ FLUSH PRIVILEGES;
 
 ### 4. Configuration File
 
-The binlog thread uses a config file for connection parameters. On the plugin, set the path via the `myvector_config_file` system variable (default: `myvector.cnf`). The component has no system variables: it reads `myvector.cnf` in the data directory.
+The binlog thread uses a config file for connection parameters. On the plugin, set the path via the `myvector_config_file` system variable (default: `myvector.cnf`). The component has no system variables: it reads `myvector.cnf` in the data directory. Its binlog listener reads the file when the component starts (at `INSTALL COMPONENT`, and at each server start), not when the file changes. If the file has no connection settings then, the error log says `MyVector: no connection settings in myvector.cnf; online index updates (online=Y) are off.`, and the listener stays off, although a later `myvector_index_build` reads the file again and succeeds: rows changed afterwards do not reach the index. Create the file before the component is installed, or restart the server after creating it, before you build an online index.
 
 > **Security:** The config file contains credentials. On Unix, it must be mode `0600` or `0400` and owned by the MySQL process user. The plugin refuses to load files with insecure permissions. See [CONFIGURATION.md](CONFIGURATION.md) for full details.
 

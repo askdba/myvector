@@ -30,7 +30,7 @@ myvector_config_file=/path/to/myvector.cnf
 
 If the file has insecure permissions or wrong ownership, the plugin **refuses to load** it and logs an error. The binlog thread will not start with credentials from that file.
 
-**Missing file:** If the config file does not exist, MyVector proceeds with empty credentials. The connection then fails: the `MYVECTOR_INDEX_*` procedures return `ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket '' ...`, and the binlog listener does not connect. Deployments that do not use online updates need the file too, for index builds. With a file that is refused, the procedures return `ERROR: Error loading config file for index validation.`
+**Missing file:** If the config file does not exist, MyVector proceeds with empty credentials. The connection then fails: the `MYVECTOR_INDEX_*` procedures return `ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket '' ...`, and the binlog listener does not connect. Deployments that do not use online updates need the file too, for index builds. With a file that is refused (permissions or ownership, above), the plugin's procedures return `ERROR: Error loading config file for index validation.` The component has no such error: it logs the refusal and connects with the settings it has in memory. Those are empty if it never read the file (the connection error above), and otherwise what it read earlier: a file that goes missing or becomes unreadable later does not reliably turn the connection off, so do not use that to revoke access.
 
 **Example:**
 
@@ -45,13 +45,17 @@ sudo -u mysql nano /etc/myvector.cnf
 
 ## Configuration Options
 
-All options use `key=value` format, one per line. Lines starting with `#` are comments. The component also splits a line at commas, so a value (a password, for one) cannot contain a comma there.
+All options use `key=value` format, one per line. Lines starting with `#` are comments. The component parses the file differently from the plugin, with three consequences there:
+
+- A value (a password, for one) cannot contain a comma: the line is split at it.
+- A value cannot contain `|`: everything before the first `|` in the file is discarded, the user name included.
+- Do not write an option with an empty value (`myvector_socket=`): parsing stops at that line, and every option after it is ignored. Leave an unused option out instead. The plugin accepts empty values.
 
 | Option | Required | Default | Description |
 |--------|----------|---------|-------------|
 | `myvector_user_id` | Yes* | (empty) | MySQL user for the binlog connection. |
 | `myvector_user_password` | Yes* | (empty) | Password for the binlog user. |
-| `myvector_host` | No | (empty) | Host for TCP connection. Use empty for socket-only. |
+| `myvector_host` | No | (empty) | Host for TCP connection. Leave it out for socket-only. |
 | `myvector_port` | No | 0 | Port for TCP connection. Ignored if using socket. |
 | `myvector_socket` | No | (empty) | Unix socket path for local connection. |
 | `myvector_binlog_server_id` | No | derived from the host name and the server's process id | Component build: the server id the binlog listener's connection reports to the server, a positive integer. |
@@ -69,14 +73,14 @@ All options use `key=value` format, one per line. Lines starting with `#` are co
 
 - **myvector_user_id**: Non-empty string. User must have `REPLICATION SLAVE`, `REPLICATION CLIENT` and `SELECT` on relevant tables.
 - **myvector_user_password**: Any string. Stored in plain text in the config file—protect with file permissions.
-- **myvector_host**: Hostname or IP. Use `127.0.0.1` for local TCP; empty for socket.
+- **myvector_host**: Hostname or IP. Use `127.0.0.1` for local TCP; leave the option out for socket.
 - **myvector_port**: Integer 1–65535. Default 0 when using socket.
 - **myvector_socket**: Path to MySQL socket. Use for local connections without TCP.
 
 ### Connection Mode
 
 - **Socket:** Set `myvector_socket` (e.g. `/tmp/mysql.sock`). `myvector_host` and `myvector_port` are ignored.
-- **TCP:** Set `myvector_host` and optionally `myvector_port` (default 3306). Leave `myvector_socket` empty.
+- **TCP:** Set `myvector_host` and optionally `myvector_port` (default 3306). Leave `myvector_socket` out (on the component a line `myvector_socket=` with no value stops the parsing, see above).
 
 ## Examples
 
