@@ -190,8 +190,10 @@ decision.
 ## `v1.26.12-rc2` (2026-12-26)
 
 Tag `v1.26.12-rc2` on `5ba8526f5f982f3cb38e7050e9d69292d6bd0f6f`. Against rc1 it changes no
-product source: the release workflow and its archives (#369), one package in
-`scripts/build-plugin-8.4-docker.sh`, and documents (#362, #367, #368). The gates on
+product source: the release workflow and its archives (#369, which also adds one package to
+`scripts/build-plugin-8.4-docker.sh` and removes the unused `scripts/build-release.sh`),
+release documents (#362, #367, #368), an RFC document (#281) and stored benchmark dashboard
+results (#366). The gates on
 `b207d65` above therefore still describe the code; on the tagged commit **MyVector CI**
 ([run 51909863075](https://github.com/askdba/myvector/actions/runs/51909863075)) and
 **Integration scripts** ([run 51909863011](https://github.com/askdba/myvector/actions/runs/51909863011),
