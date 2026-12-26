@@ -20,6 +20,9 @@ online=Y HNSW index and checks that INSERTs reach it:
 It also checks the server log up to stage 7: no "Binlog fetch failed", no
 exit of the listener, and no checkpoint per idle second ("CheckPoint line" count over an
 idle window stays small).
+From stage 1 to stage 6 the listener must also keep one binlog dump session
+(#358): the same connection id at both ends, no read timeout in the server log,
+and a heartbeat period shorter than the listener's 1 s read timeout.
 
 Component builds (8.4, 9.7, 26.10) currently fail from the first stage after a
 binlog rotation: the component strips no checksum from rotate events, so the
@@ -148,6 +151,35 @@ def install_component(srv, component_dir):
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# The listener reads the binlog with this timeout (MYSQL_OPT_READ_TIMEOUT).
+READ_TIMEOUT_NS = 1_000_000_000
+# The client library's read timeout as the server logs it: the listener's
+# connection runs inside mysqld, with no client session to send the error to.
+READ_TIMEOUT_LOG = "MY-001159"
+
+
+def dump_sessions(srv):
+    """Connection ids of the binlog dump sessions. The listener uses
+    mysql_binlog_open (non-GTID), so its session shows as 'Binlog Dump'."""
+    return [i for (i,) in srv.sql(
+        "SELECT id FROM information_schema.processlist "
+        "WHERE command='Binlog Dump';", db=None)]
+
+
+def heartbeat_period_ns(srv, conn_id):
+    """The heartbeat period a dump session asked the server for, in
+    nanoseconds; None if it set none. The server reads
+    @source_heartbeat_period, and @master_heartbeat_period without it."""
+    rows = dict(srv.sql(
+        "SELECT v.variable_name, v.variable_value "
+        "FROM performance_schema.user_variables_by_thread v "
+        "JOIN performance_schema.threads t USING (thread_id) "
+        f"WHERE t.processlist_id = {int(conn_id)} AND v.variable_name IN "
+        "('source_heartbeat_period', 'master_heartbeat_period');", db=None))
+    value = rows.get("source_heartbeat_period",
+                     rows.get("master_heartbeat_period"))
+    return int(value) if value is not None else None
+
 
 def vec(rnd):
     return ("myvector_construct('[" +
@@ -238,6 +270,25 @@ def main():
         insert(10)
         check("1. right after the build")
 
+        # From here to the end of stage 6 nothing ends the listener's binlog
+        # dump session, so it must stay the same one. The server sends a
+        # heartbeat when it has had nothing to send for the period the
+        # session asked for; with a period as long as the read timeout, the
+        # timeout often came first and the listener connected again, as
+        # often as every idle second (#358).
+        dumps_start = dump_sessions(srv)
+        timeouts_start = srv.log().count(READ_TIMEOUT_LOG)
+        period = (heartbeat_period_ns(srv, dumps_start[0])
+                  if dumps_start else None)
+        period_ok = period is not None and 0 < period < READ_TIMEOUT_NS
+        results.append(("binlog dump session: heartbeat period (ns)",
+                        f"< {READ_TIMEOUT_NS}", period, period_ok))
+        if not period_ok:
+            failures.append(f"binlog dump session asks for a heartbeat every "
+                            f"{period} ns, not less than the listener's read "
+                            f"timeout ({READ_TIMEOUT_NS} ns): an idle "
+                            "listener times out and reconnects")
+
         time.sleep(args.idle)
         insert(10)
         check(f"2. after {args.idle}s idle")
@@ -289,6 +340,22 @@ def main():
 
         # log checks cover stages 1-6; stage 7 kills the connection on purpose
         log = srv.log()
+
+        dumps_end = dump_sessions(srv)
+        same = len(dumps_start) == 1 and dumps_end == dumps_start
+        results.append(("stages 1-6: binlog dump session ids",
+                        ",".join(dumps_start), ",".join(dumps_end), same))
+        if not same:
+            failures.append(f"binlog dump session ids were {dumps_start} "
+                            f"after stage 1 and {dumps_end} after stage 6: "
+                            "expected one session, the same at both ends "
+                            "(the listener reconnected)")
+        n = log.count(READ_TIMEOUT_LOG) - timeouts_start
+        results.append((f"stages 1-6: server log: '{READ_TIMEOUT_LOG}' "
+                        "(read timeout)", 0, n, n == 0))
+        if n:
+            failures.append(f"server log has {n} x '{READ_TIMEOUT_LOG}' "
+                            "(read timeout) between stage 1 and stage 6")
 
         # 7. reconnect path: kill the listener's binlog dump connection, with
         # and without a rotation while it is down; rows must not be skipped or

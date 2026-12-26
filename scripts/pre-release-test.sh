@@ -1023,9 +1023,9 @@ run_lifecycle_reload_persistence() {
 
 # 0 if the binlog listener thread is running: it opens a new dump connection within
 # $1 seconds. One look at the processlist cannot tell (#264). A running listener
-# reconnects every few seconds when idle (its 1s read timeout races the server's 1s
-# heartbeat), and has no dump session for up to 200ms when a binlog event is written
-# just then. A stopped listener's last dump session stays in the processlist for a
+# has no dump session while it reconnects (after a read that takes longer than its
+# 1s timeout; until #358 every few seconds when idle, as the server's heartbeat was
+# 1s too). A stopped listener's last dump session stays in the processlist for a
 # second or two, until the server writes to it. So this ends the dump sessions that
 # are older than its own first session and waits for a newer one.
 listener_reconnects() {
