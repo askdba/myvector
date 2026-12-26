@@ -128,7 +128,12 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
 | MySQL 26.10 (Innovation) | no (ABI) | yes; new, short track record |
 
 - **Windows is not supported** (#80).
-- **MariaDB and Percona Server are not built or tested.**
+- **Percona Server:** the component is built for Percona Server 8.4
+  (`scripts/build-component-percona-8.4-docker.sh`) and tested in CI on the
+  `percona/percona-server` 8.4 image: the smoke test and the pre-release gate, in a job
+  that does not block merges yet (#359). No Percona binaries or images are published;
+  build it yourself. The plugin and other Percona Server versions are not built or tested.
+- **MariaDB is not built or tested.**
 - **macOS:** no prebuilt binaries; use the Docker images, or see
   [Building on macOS](BUILDING_MACOS.md). There is no Homebrew formula.
 - **Prebuilt archives are for Linux** (`linux-amd64` and `linux-arm64`), each built and
