@@ -187,6 +187,64 @@ component has no query rewrite, so no ANN figure to compare).
 notes state the figures. Whether it is acceptable for the final release is the maintainer's
 decision.
 
+## `v1.26.12-rc2` (2026-12-26)
+
+Tag `v1.26.12-rc2` on `5ba8526f5f982f3cb38e7050e9d69292d6bd0f6f`. Against rc1 it changes no
+product source: the release workflow and its archives (#369, which also adds one package to
+`scripts/build-plugin-8.4-docker.sh` and removes the unused `scripts/build-release.sh`),
+release documents (#362, #367, #368), an RFC document (#281) and stored benchmark dashboard
+results (#366). The gates on
+`b207d65` above therefore still describe the code; on the tagged commit **MyVector CI**
+([run 51909863075](https://github.com/askdba/myvector/actions/runs/51909863075)) and
+**Integration scripts** ([run 51909863011](https://github.com/askdba/myvector/actions/runs/51909863011),
+plugin 8.4, component 8.4, 9.7 and 26.10) passed.
+
+### Release and images
+
+- `release.yml` ([run 51916958787](https://github.com/askdba/myvector/actions/runs/51916958787)):
+  success, all twelve build jobs and the release step. The release is a prerelease with
+  twelve archives and `checksums.txt`; v1.26.9 is still the latest release. Downloaded:
+  `sha256sum -c checksums.txt` reports `OK` for all twelve.
+- `docker-publish.yml` ([run 51917686546](https://github.com/askdba/myvector/actions/runs/51917686546)):
+  success. The twelve tags ending in `-v1.26.12-rc2` exist; `Tag and push latest` was skipped
+  in all three jobs; the manifests of `latest`, `mysql8.0`, `mysql8.4`, `mysql9.7`,
+  `mysql8.4-component`, `mysql9.7-component` and `mysql26.7` are the same before and after.
+
+### Smoke tests (arm64)
+
+- `TAG_SUFFIX=-v1.26.12-rc2 ./scripts/smoke-published-images.sh`: all six passed.
+- Each downloaded `linux-arm64` archive in the stock `mysql:<release>` image: the component
+  for 8.4.13, 9.7.4 and 26.10.0 passes `smoke-component.sh` (no warning) and
+  `test-ef-search.py`; the plugin for 8.0.46, 8.4.13 and 9.7.4 passes `test-ef-search.py` and
+  `test-online-dml.py`.
+- The `linux-amd64` archives were not loaded by hand (no x86 machine here). Their evidence is
+  the release run, which ran these tests (and, for the component, `test-online-dml.py` too,
+  which the check by hand above left out) on each job's build output and then packed that
+  output; it does not unpack and test the archive itself.
+
+### Benchmark on the tag ([run 51916958746](https://github.com/askdba/myvector/actions/runs/51916958746))
+
+Failed in two of four jobs, on index build time against the v1.26.9 baselines only: plugin 8.4
+2.749 s → 3.547 s (+29.0%), component 26.7 2.357 s → 3.468 s (+47.2%). Component 8.4 and 9.7
+stayed within the threshold, and so did every other metric that was compared. Recall and the ANN
+figures were compared for the plugin only: all three component comparisons (8.4, 9.7, 26.7)
+show `N/A` for them. rc2's code is rc1's, so this is no new change. It is
+consistent with the x86 slowdown measured above, but that measurement covers the component on
+MySQL 8.4 only: for the plugin and for 26.7 there is no same-runner pair, and these figures
+compare against baselines whose CPU model was not recorded (#364).
+
+### Not repeated for rc2
+
+The upgrade from v1.26.9 and `test-online-updates.sh` were run on rc1 and not again: the
+libraries are built from the same source. `smoke-readme.sh` did run on rc2, as part of
+`smoke-published-images.sh` (above) for its six images and in the publish run's own smoke
+steps; the separate runs by hand on `mysql26.10.0-…` and `mysql9.7-…` were not repeated.
+
+### Closed by rc2
+
+The in-tree plugin job that failed on the rc1 tag (#363) no longer exists: #369 replaced it
+with the six plugin jobs, and all six passed on the rc2 tag.
+
 ## Not done
 
 - Concurrent stress gate (optional for RC1).
@@ -195,6 +253,7 @@ decision.
 
 ## Decision
 
-Go for RC1: the tag was pushed on the maintainer's word on 2026-12-25. Open before the final
-`v1.26.12`: the index build time on x86 (above), the in-tree plugin job of `release.yml`, and
-whatever the RC soak brings.
+Go for RC1: the tag was pushed on the maintainer's word on 2026-12-25. rc2 followed on
+2026-12-26, also on the maintainer's word. Open before the final `v1.26.12`: the index build
+time on x86 (above) and whatever the RC soak brings. The in-tree plugin job of `release.yml`,
+open after rc1, is closed by rc2 (above).
