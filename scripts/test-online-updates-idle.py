@@ -100,7 +100,9 @@ def write_config(srv, paths):
     cnf = (f"myvector_host=127.0.0.1\\nmyvector_port=3306\\n"
            f"myvector_user_id=root\\nmyvector_user_password={PW}\\n")
     for path in paths:
-        sh(["docker", "exec", srv.name, "bash", "-c",
+        # As root: an image may run as another user (percona/percona-server:
+        # uid 1001), which cannot write to /.
+        sh(["docker", "exec", "-u", "0", srv.name, "bash", "-c",
             f"printf '{cnf}' > {path} && chown mysql:mysql {path} && "
             f"chmod 600 {path}"])
 

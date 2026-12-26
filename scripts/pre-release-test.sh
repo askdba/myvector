@@ -7,6 +7,14 @@
 #   ./scripts/pre-release-test.sh 8.4      # 8.4 only
 #   ./scripts/pre-release-test.sh 9.7      # 9.7 only
 #   ./scripts/pre-release-test.sh 26.10     # 26.10 only
+#
+# Env overrides, with exactly one version given:
+#   MYSQL_IMAGE    server image to test instead of mysql:<version>
+#   COMPONENT_DIR  component build to test instead of dist/component-<version>
+# Percona Server 8.4 (#359):
+#   ./scripts/build-component-percona-8.4-docker.sh Percona-Server-8.4.13-13 dist/component-percona-8.4
+#   MYSQL_IMAGE=percona/percona-server:8.4.13-13 COMPONENT_DIR=dist/component-percona-8.4 \
+#     ./scripts/pre-release-test.sh 8.4
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,6 +38,16 @@ declare -A COMPONENT_DIRS=(
   ["9.7"]="dist/component-9.7"
   ["26.10"]="dist/component-26.10"
 )
+if [[ -n "${MYSQL_IMAGE:-}" || -n "${COMPONENT_DIR:-}" ]]; then
+  if [[ "${#VERSIONS[@]}" -ne 1 ]]; then
+    echo "MYSQL_IMAGE and COMPONENT_DIR need exactly one version: $0 [8.4|9.7|26.10]" >&2
+    exit 1
+  fi
+  [[ -z "${COMPONENT_DIR:-}" ]] || COMPONENT_DIRS["${VERSIONS[0]}"]="$COMPONENT_DIR"
+fi
+
+# The server image for a version: mysql:<version> unless MYSQL_IMAGE names another.
+image_for() { echo "${MYSQL_IMAGE:-mysql:$1}"; }
 
 # ── counters ──────────────────────────────────────────────────────────────────
 PASS_COUNT=0
@@ -70,6 +88,7 @@ trap on_exit EXIT
 echo "=== MyVector Pre-Release Test Suite ==="
 echo "MySQL versions : ${VERSIONS[*]}"
 for VER in "${VERSIONS[@]}"; do
+  echo "Server image   : $(image_for "$VER")"
   echo "Component dir  : ${COMPONENT_DIRS[$VER]}"
 done
 echo ""
@@ -90,7 +109,7 @@ done
 for VER in "${VERSIONS[@]}"; do
   DIR="${COMPONENT_DIRS[$VER]}"
   echo "--- Phase 1 Smoke ($VER) ---"
-  COMPONENT_DIR="$DIR" bash scripts/smoke-component.sh "$VER" 50000 \
+  MYSQL_IMAGE="$(image_for "$VER")" COMPONENT_DIR="$DIR" bash scripts/smoke-component.sh "$VER" 50000 \
     || die "Phase 1 smoke failed for MySQL $VER — fix before proceeding"
   echo ""
 done
@@ -105,13 +124,20 @@ mq_stdin() {
     mysql -uroot -h 127.0.0.1 "$@"
 }
 
+# The myvector row of mysql.component, empty when the component is not installed.
+# Not "is mysql.component empty": a server may come with other components
+# (Percona Server preinstalls component_percona_telemetry).
+myvector_component_urn() {
+  mq -N -e "SELECT component_urn FROM mysql.component WHERE component_urn LIKE '%myvector%';" 2>/dev/null
+}
+
 start_container() {
   local VER="$1"
   CONTAINER="myvector-prerelease-$$-${VER//./}"
   docker run -d --name "$CONTAINER" \
     -e MYSQL_ROOT_PASSWORD="$ROOT_PW" \
     -e MYSQL_ROOT_HOST=% \
-    "mysql:$VER" >/dev/null
+    "$(image_for "$VER")" >/dev/null
 
   local READY=0
   for _i in $(seq 1 60); do
@@ -161,7 +187,9 @@ myvector_user_id=root
 myvector_user_password=${ROOT_PW}
 myvector_port=3306
 "
-  docker exec "$CONTAINER" bash -c "
+  # As root (-u 0), then handed to the datadir's owner: an image may run as
+  # another user (percona/percona-server: uid 1001), which cannot write to /.
+  docker exec -u 0 "$CONTAINER" bash -c "
     printf '%s' '$CNF' > '${DATADIR}myvector.cnf'
     chmod 0600 '${DATADIR}myvector.cnf' && chown '${OWNER}' '${DATADIR}myvector.cnf'
     printf '%s' '$CNF' > /myvector.cnf
@@ -769,7 +797,7 @@ run_distance_udf_checks() {
   echo "  [Edge] myvector_distance NULL and error handling ($VER)"
   local OUT RC=0
   OUT=$(python3 "$REPO_ROOT/scripts/test-distance-udf.py" \
-          --component-dir "$COMP_DIR" --image "mysql:$VER" 2>&1) || RC=$?
+          --component-dir "$COMP_DIR" --image "$(image_for "$VER")" 2>&1) || RC=$?
   if [[ "$RC" -eq 0 ]]; then
     pass "myvector_distance: NULL rows, unknown metric and dimension mismatch handled ($(echo "$OUT" | grep -c '^\[PASS')/7 checks)"
   else
@@ -1069,7 +1097,7 @@ run_lifecycle_binlog_cleanup() {
   else
     fail "binlog sessions after MYVECTOR_BINLOG_STOP: ${REMAINING} (${STOP_OUT})"
   fi
-  if [[ "$UNINSTALL_RC" -eq 0 && -z "$(mq -N -e "SELECT component_urn FROM mysql.component;" 2>/dev/null)" ]]; then
+  if [[ "$UNINSTALL_RC" -eq 0 && -z "$(myvector_component_urn)" ]]; then
     pass "UNINSTALL succeeded after MYVECTOR_BINLOG_STOP"
   else
     fail "UNINSTALL failed after MYVECTOR_BINLOG_STOP (#189): ${STOP_OUT}"
@@ -1118,7 +1146,7 @@ run_lifecycle_prepare_uninstall() {
 
   OUT=$(mq mysql -e "CALL MYVECTOR_PREPARE_UNINSTALL(0);" 2>&1 || true)
   if echo "$OUT" | grep -q "Other sessions may block UNINSTALL COMPONENT (#155): ${OTHER_ID}" \
-     && [[ -n "$(mq -N -e "SELECT component_urn FROM mysql.component;" 2>/dev/null)" ]]; then
+     && [[ -n "$(myvector_component_urn)" ]]; then
     pass "MYVECTOR_PREPARE_UNINSTALL(0) reports session ${OTHER_ID} as an error; component intact"
   else
     fail "MYVECTOR_PREPARE_UNINSTALL(0) with another session: ${OUT}"
@@ -1139,7 +1167,7 @@ run_lifecycle_prepare_uninstall() {
     sh -c "mysql -uroot -h 127.0.0.1 < /tmp/uninstall.sql" 2>&1 || true)
   if echo "$OUT" | grep -q "Other sessions may block UNINSTALL" \
      && [[ -n "$(mq -N -e "SELECT ROUTINE_NAME FROM information_schema.routines WHERE ROUTINE_SCHEMA='mysql' AND ROUTINE_NAME='MYVECTOR_INDEX_BUILD';" 2>/dev/null)" ]] \
-     && [[ -n "$(mq -N -e "SELECT component_urn FROM mysql.component;" 2>/dev/null)" ]]; then
+     && [[ -n "$(myvector_component_urn)" ]]; then
     pass "uninstall script stops before dropping procedures while another session exists"
   else
     fail "uninstall script with another session (should stop, procedures and component intact): ${OUT}"
@@ -1157,7 +1185,7 @@ run_lifecycle_prepare_uninstall() {
   local RC=0
   OUT=$(mq mysql -e "CALL MYVECTOR_PREPARE_UNINSTALL(1); UNINSTALL COMPONENT 'file://myvector';" 2>&1) || RC=$?
   if [[ "$RC" -eq 0 ]] && echo "$OUT" | grep -q "SUCCESS: run UNINSTALL COMPONENT now" \
-     && [[ -z "$(mq -N -e "SELECT component_urn FROM mysql.component;" 2>/dev/null)" ]] \
+     && [[ -z "$(myvector_component_urn)" ]] \
      && [[ -z "$(mq -N -e "SELECT ID FROM information_schema.processlist WHERE ID = ${OTHER_ID};" 2>/dev/null)" ]]; then
     pass "MYVECTOR_PREPARE_UNINSTALL(1) killed session ${OTHER_ID}; UNINSTALL succeeded"
   else
