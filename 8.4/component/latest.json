@@ -1,21 +1,21 @@
 {
-  "git_ref": "v1.26.12",
+  "git_ref": "1a8195d",
   "mysql_version": "8.4",
   "mysqld_version": "8.4.13",
   "build_path": "component",
   "server_mode": "docker",
   "connection": "docker-cli",
-  "timestamp": "2026-12-26T15:35:40Z",
-  "runner": "GitHub Actions 1000030824",
+  "timestamp": "2026-12-26T17:36:12Z",
+  "runner": "GitHub Actions 1000030955",
   "host": {
     "arch": "x86_64",
-    "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
     "cpu_cores": 4,
     "cpu_governor": null,
     "mem_total_gb": 15.6,
     "kernel": "6.8.0-1077-azure",
     "os": "Ubuntu 22.04.5 LTS",
-    "machine_key": "x86_64-amd-epyc-9v74-80-core-processor-4c"
+    "machine_key": "x86_64-amd-epyc-7763-64-core-processor-4c"
   },
   "dataset": "synthetic",
   "workload_params": {
@@ -30,54 +30,54 @@
     "distance": "L2"
   },
   "metrics": {
-    "index_build_time_s": 3.352599859237671,
-    "insert_qps": 4293.731800436815,
-    "knn_qps": 180.03842019887045,
-    "knn_p50_ms": 5.485,
-    "knn_p99_ms": 5.794,
-    "knn_ann_qps": 1459.3533605259506,
-    "knn_ann_p50_ms": 0.603,
-    "knn_ann_p99_ms": 1.089,
+    "index_build_time_s": 3.4813239574432373,
+    "insert_qps": 3929.6771808361827,
+    "knn_qps": 174.28510428784918,
+    "knn_p50_ms": 5.61,
+    "knn_p99_ms": 6.193,
+    "knn_ann_qps": 1300.2717567971717,
+    "knn_ann_p50_ms": 0.7035,
+    "knn_ann_p99_ms": 0.852,
     "ann_rewrite_active": true,
     "recall_at_10": 0.9799999999999998,
     "ef_search_sweep": [
       {
         "ef_search": 10,
         "recall_at_10": 0.64,
-        "qps": 1451.2103093980381,
-        "p50_ms": 0.4295,
-        "p99_ms": 13.124
+        "qps": 1379.5767458543714,
+        "p50_ms": 0.4575,
+        "p99_ms": 13.324000000000002
       },
       {
         "ef_search": 20,
         "recall_at_10": 0.7499999999999999,
-        "qps": 1400.3640946646128,
-        "p50_ms": 0.4375,
-        "p99_ms": 13.555
+        "qps": 1323.0313293818797,
+        "p50_ms": 0.482,
+        "p99_ms": 13.672
       },
       {
         "ef_search": 50,
         "recall_at_10": 0.8919999999999998,
-        "qps": 1311.6818384532646,
-        "p50_ms": 0.494,
-        "p99_ms": 13.107000000000001
+        "qps": 1282.5116708562045,
+        "p50_ms": 0.508,
+        "p99_ms": 13.443999999999999
       },
       {
         "ef_search": 100,
         "recall_at_10": 0.9419999999999997,
-        "qps": 1217.6115332164425,
-        "p50_ms": 0.5375,
-        "p99_ms": 13.584999999999999
+        "qps": 1200.1056092936176,
+        "p50_ms": 0.5645,
+        "p99_ms": 13.391
       },
       {
         "ef_search": 200,
         "recall_at_10": 0.99,
-        "qps": 1081.2914945611037,
-        "p50_ms": 0.646,
-        "p99_ms": 13.357000000000001
+        "qps": 1003.1498906566618,
+        "p50_ms": 0.7195,
+        "p99_ms": 13.953999999999999
       }
     ],
-    "select1_p50_ms": 0.085,
-    "select1_p99_ms": 0.152
+    "select1_p50_ms": 0.126,
+    "select1_p99_ms": 0.206
   }
 }
