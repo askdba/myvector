@@ -5,9 +5,10 @@
 <https://github.com/askdba/myvector/pkgs/container/myvector>
 
 The MyVector Docker images are published to the GitHub Container Registry (see
-the link above). They are built on top of community MySQL Docker images from:
+the link above). They are built on top of the MySQL Docker Official Images
+(`mysql:<release>`) from:
 
-<https://hub.docker.com/r/mysql/mysql-server/>
+<https://hub.docker.com/_/mysql>
 
 ## What is in the docker image?
 
@@ -39,8 +40,10 @@ The uninstall script is deliberately kept out of `/docker-entrypoint-initdb.d/`
 install). Run it by hand only when tearing the component down.
 
 NOTE: The MySQL image entrypoint runs the initdb SQL script automatically on
-first startup. To re-run installation manually, source the install script for
-your image variant:
+first startup. To run the installation manually where it has not run (with the
+plugin already installed, `myvectorplugin.sql` stops at its `INSTALL PLUGIN`
+with `ERROR 1125 ... Function 'myvector' already exists`), source the install
+script for your image variant:
 - Plugin image: `mysql -u root -p < /docker-entrypoint-initdb.d/myvectorplugin.sql`
 - Component image: `mysql -u root -p < /docker-entrypoint-initdb.d/myvector_install_component.sql`
   (clean teardown: `mysql -u root -p < /usr/share/myvector/myvector_uninstall_component.sql`)
@@ -74,6 +77,31 @@ docker exec myvector-test mysql -uroot -pmyvector -e \
 
 ## Stanford50d Sample Dataset (Working Example)
 
+The images have no `myvector.cnf` (the connection MyVector uses for index builds
+and online updates), and the plugin's default index directory, `/mysqldata`,
+does not exist in them. Create the file, owned by `mysql` with mode `0600`
+(MyVector refuses a file that another user owns or that group or others can
+access, see [Configuration](CONFIGURATION.md)), and set the index directory:
+
+```bash
+docker exec myvector-test bash -c "cat >/var/lib/mysql/myvector.cnf <<'EOF'
+myvector_host=127.0.0.1
+myvector_port=3306
+myvector_user_id=root
+myvector_user_password=myvector
+EOF
+chown mysql:mysql /var/lib/mysql/myvector.cnf && chmod 600 /var/lib/mysql/myvector.cnf"
+docker exec myvector-test mysql -uroot -pmyvector \
+  -e "SET PERSIST myvector_index_dir='/var/lib/mysql';"
+```
+
+Without the file every `MYVECTOR_INDEX_*` procedure returns
+`ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket ''`;
+without the directory a build returns
+`ERROR: index built but could not be saved to disk (see the server log)`.
+The component images have no `myvector_index_dir` variable (index files go to
+the data directory) and need only the file.
+
 Create a table with a MYVECTOR column (note: use the MYVECTOR column syntax,
 not a COMMENT, so the plugin can rewrite the DDL properly):
 
@@ -83,7 +111,7 @@ DROP TABLE IF EXISTS words50d;
 CREATE TABLE words50d (
   wordid INT AUTO_INCREMENT PRIMARY KEY,
   word VARCHAR(200),
-  wordvec MYVECTOR(type=HNSW,dim=50,size=400000,dist=L2,m=64,ef=100)
+  wordvec MYVECTOR(type=HNSW,dim=50,size=400000,dist=L2,M=64,ef=100)
 );
 SQL
 ```
@@ -115,11 +143,11 @@ docker exec myvector-test mysql -uroot -pmyvector -e \
 
 ## MySQL 9.x (Native VECTOR Type Example)
 
-Start a MySQL 9.x container (use `--platform linux/amd64` on Apple Silicon):
+Start a MySQL 9.x container (the images are published for `linux/amd64` and
+`linux/arm64`):
 
 ```bash
 docker run -d \
-  --platform linux/amd64 \
   --name myvector-test-97 \
   -e MYSQL_ROOT_PASSWORD=myvector \
   -e MYSQL_DATABASE=vectordb \
@@ -127,18 +155,18 @@ docker run -d \
   ghcr.io/askdba/myvector:mysql9.7
 ```
 
-Configure MyVector to use TCP and set the index directory, then restart:
+Configure MyVector to use TCP and set the index directory:
 
 ```bash
-docker exec myvector-test-97 bash -lc "cat >/var/lib/mysql/myvector.cnf <<'EOF'
+docker exec myvector-test-97 bash -c "cat >/var/lib/mysql/myvector.cnf <<'EOF'
 myvector_host=127.0.0.1
 myvector_port=3306
 myvector_user_id=root
 myvector_user_password=myvector
-EOF"
-docker restart myvector-test-97
+EOF
+chown mysql:mysql /var/lib/mysql/myvector.cnf && chmod 600 /var/lib/mysql/myvector.cnf"
 docker exec myvector-test-97 mysql -uroot -pmyvector -e \
-  "SET GLOBAL myvector_index_dir='/var/lib/mysql';"
+  "SET PERSIST myvector_index_dir='/var/lib/mysql';"
 ```
 
 Create the table and load the sample vectors (native `VECTOR` type):
@@ -149,7 +177,7 @@ DROP TABLE IF EXISTS words50d;
 CREATE TABLE words50d (
   wordid INT AUTO_INCREMENT PRIMARY KEY,
   word VARCHAR(200),
-  wordvec VECTOR(50) COMMENT 'MYVECTOR Column |type=HNSW,dim=50,size=400000,dist=L2,m=64,ef=100'
+  wordvec VECTOR(50) COMMENT 'MYVECTOR Column |type=HNSW,dim=50,size=400000,dist=L2,M=64,ef=100'
 );
 SQL
 
@@ -171,7 +199,8 @@ docker exec myvector-test-97 mysql -uroot -pmyvector -e \
    WHERE MYVECTOR_IS_ANN('vectordb.words50d.wordvec','wordid',@school_vec,10);" vectordb
 ```
 
-Confirm the DDL was rewritten to the native `VECTOR` type:
+Show the table definition (a column declared as `MYVECTOR(...)` on MySQL 9.x
+is rewritten to the native `VECTOR` type with this comment):
 
 ```bash
 docker exec myvector-test-97 mysql -uroot -pmyvector -e \
@@ -180,25 +209,20 @@ docker exec myvector-test-97 mysql -uroot -pmyvector -e \
 
 ## Index Build Connection Notes
 
-If index build fails with a socket connection error, configure MyVector to use
-TCP inside the container and restart it:
+If an index build fails with a socket connection error
+(`Can't connect to local MySQL server through socket ''`) or with
+`Error loading config file for index validation`, `myvector.cnf` is missing,
+or it is not owned by `mysql` with mode `0600`: write it as shown under
+[Stanford50d Sample Dataset](#stanford50d-sample-dataset-working-example).
+An index build reads the file each time. The binlog listener for online
+updates (`online=Y`) reads it when the server starts, so restart the container
+for those:
 
 ```bash
-docker exec myvector-test bash -lc "cat >/var/lib/mysql/myvector.cnf <<'EOF'
-myvector_host=127.0.0.1
-myvector_port=3306
-myvector_user_id=root
-myvector_user_password=myvector
-EOF"
 docker restart myvector-test
 ```
 
-Then reinstall the plugin/UDFs once after restart:
-
-```bash
-docker exec myvector-test mysql -uroot -pmyvector -e \
-  "SOURCE /docker-entrypoint-initdb.d/myvectorplugin.sql;"
-```
+The plugin, its functions and its procedures stay installed across a restart.
 
 After the plugin is installed/registered above, please follow the usage
 instructions in the main README:
@@ -225,6 +249,10 @@ Each plugin image is based on the exact MySQL release its plugin was built again
 plugin or component built for one release can crash another. The image is also
 tagged with that release (`mysql8.0.46`, `mysql8.4.13`, `mysql9.7.4`); `mysql8.0`,
 `mysql8.4`, `mysql9.7` and `latest` move to the new release when the build is updated.
+All tags are published for `linux/amd64` and `linux/arm64`.
+
+`ghcr.io/askdba/myvector:mysql26.7` (the component for the earlier Innovation
+release) still exists but is no longer built: it stays at v1.26.9. Use `mysql26.10`.
 
 Each component image is based on the exact MySQL release its component was built
 against: a component built for one patch release can crash another (an 8.4.8 build
