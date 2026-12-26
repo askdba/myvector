@@ -5,17 +5,17 @@
   "build_path": "component",
   "server_mode": "docker",
   "connection": "docker-cli",
-  "timestamp": "2026-12-26T14:16:36Z",
-  "runner": "GitHub Actions 1000030682",
+  "timestamp": "2026-12-26T14:23:22Z",
+  "runner": "GitHub Actions 1000030724",
   "host": {
     "arch": "x86_64",
-    "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
     "cpu_cores": 4,
-    "cpu_governor": null,
+    "cpu_governor": "schedutil",
     "mem_total_gb": 15.6,
     "kernel": "6.8.0-1077-azure",
     "os": "Ubuntu 22.04.5 LTS",
-    "machine_key": "x86_64-amd-epyc-9v45-96-core-processor-4c"
+    "machine_key": "x86_64-intel-r-xeon-r-platinum-8573c-4c"
   },
   "dataset": "synthetic",
   "workload_params": {
@@ -30,54 +30,54 @@
     "distance": "L2"
   },
   "metrics": {
-    "index_build_time_s": 2.36126446723938,
-    "insert_qps": 5821.634117244543,
-    "knn_qps": 359.91225339262286,
-    "knn_p50_ms": 2.7375,
-    "knn_p99_ms": 3.1,
-    "knn_ann_qps": 1909.9642836678952,
-    "knn_ann_p50_ms": 0.47100000000000003,
-    "knn_ann_p99_ms": 0.874,
+    "index_build_time_s": 3.1295182704925537,
+    "insert_qps": 4328.855655925298,
+    "knn_qps": 332.7670746945615,
+    "knn_p50_ms": 2.9365,
+    "knn_p99_ms": 3.352,
+    "knn_ann_qps": 1255.0752103819825,
+    "knn_ann_p50_ms": 0.72,
+    "knn_ann_p99_ms": 1.15,
     "ann_rewrite_active": true,
     "recall_at_10": 0.9799999999999998,
     "ef_search_sweep": [
       {
         "ef_search": 10,
         "recall_at_10": 0.64,
-        "qps": 2700.07560211686,
-        "p50_ms": 0.2505,
-        "p99_ms": 5.3
+        "qps": 1589.3197711379528,
+        "p50_ms": 0.39399999999999996,
+        "p99_ms": 11.575000000000001
       },
       {
         "ef_search": 20,
         "recall_at_10": 0.7499999999999999,
-        "qps": 2574.267620861864,
-        "p50_ms": 0.272,
-        "p99_ms": 5.287
+        "qps": 1489.2032762472077,
+        "p50_ms": 0.435,
+        "p99_ms": 11.286
       },
       {
         "ef_search": 50,
         "recall_at_10": 0.8919999999999998,
-        "qps": 2148.2277121374864,
-        "p50_ms": 0.34,
-        "p99_ms": 5.625
+        "qps": 1304.0529967137863,
+        "p50_ms": 0.535,
+        "p99_ms": 11.202
       },
       {
         "ef_search": 100,
         "recall_at_10": 0.9419999999999997,
-        "qps": 1998.4012789768183,
-        "p50_ms": 0.352,
-        "p99_ms": 5.804
+        "qps": 1206.3890363364378,
+        "p50_ms": 0.598,
+        "p99_ms": 11.364
       },
       {
         "ef_search": 200,
         "recall_at_10": 0.99,
-        "qps": 1769.4104324439097,
-        "p50_ms": 0.40700000000000003,
-        "p99_ms": 5.723
+        "qps": 1060.6478437029339,
+        "p50_ms": 0.705,
+        "p99_ms": 11.618
       }
     ],
-    "select1_p50_ms": 0.05,
-    "select1_p99_ms": 0.097
+    "select1_p50_ms": 0.08600000000000001,
+    "select1_p99_ms": 0.13799999999999998
   }
 }
