@@ -1,0 +1,83 @@
+{
+  "git_ref": "1a8195d",
+  "mysql_version": "8.4",
+  "mysqld_version": "8.4.13",
+  "build_path": "plugin",
+  "server_mode": "docker",
+  "connection": "docker-cli",
+  "timestamp": "2026-12-26T17:35:38Z",
+  "runner": "GitHub Actions 1000030954",
+  "host": {
+    "arch": "x86_64",
+    "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+    "cpu_cores": 4,
+    "cpu_governor": null,
+    "mem_total_gb": 15.6,
+    "kernel": "6.8.0-1077-azure",
+    "os": "Ubuntu 22.04.5 LTS",
+    "machine_key": "x86_64-amd-epyc-9v74-80-core-processor-4c"
+  },
+  "dataset": "synthetic",
+  "workload_params": {
+    "rows": 10000,
+    "dim": 128,
+    "M": 16,
+    "ef_construction": 200,
+    "knn_queries": 200,
+    "knn_ann_queries": 200,
+    "recall_queries": 50,
+    "holdout_queries": 0,
+    "distance": "L2"
+  },
+  "metrics": {
+    "index_build_time_s": 3.2697367668151855,
+    "insert_qps": 4018.701608887566,
+    "knn_qps": 225.2079795691321,
+    "knn_p50_ms": 4.346,
+    "knn_p99_ms": 5.671,
+    "knn_ann_qps": 1726.7429311461228,
+    "knn_ann_p50_ms": 0.518,
+    "knn_ann_p99_ms": 0.762,
+    "ann_rewrite_active": true,
+    "recall_at_10": 0.9799999999999998,
+    "ef_search_sweep": [
+      {
+        "ef_search": 10,
+        "recall_at_10": 0.64,
+        "qps": 1821.4272704090927,
+        "p50_ms": 0.3105,
+        "p99_ms": 11.717
+      },
+      {
+        "ef_search": 20,
+        "recall_at_10": 0.7499999999999999,
+        "qps": 1711.7425539198905,
+        "p50_ms": 0.34450000000000003,
+        "p99_ms": 11.463
+      },
+      {
+        "ef_search": 50,
+        "recall_at_10": 0.8919999999999998,
+        "qps": 1565.9254619480112,
+        "p50_ms": 0.386,
+        "p99_ms": 11.823
+      },
+      {
+        "ef_search": 100,
+        "recall_at_10": 0.9419999999999997,
+        "qps": 1447.8904236527378,
+        "p50_ms": 0.448,
+        "p99_ms": 11.530000000000001
+      },
+      {
+        "ef_search": 200,
+        "recall_at_10": 0.99,
+        "qps": 1329.3276260867253,
+        "p50_ms": 0.48949999999999994,
+        "p99_ms": 11.976
+      }
+    ],
+    "select1_p50_ms": 0.073,
+    "select1_p99_ms": 0.12999999999999998
+  }
+}
