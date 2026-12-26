@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.12.1] - 2026-12-27
+
 ### Added
 - **The component is built and tested on Percona Server 8.4 in CI** (#359, from the report in #319). New `scripts/build-component-percona-8.4-docker.sh` builds it in an Oracle Linux 9 container against the headers of a `Percona-Server-8.4.x-y` source tag and the static `libmysqlclient.a` of Percona's EL9 `percona-server-devel` RPM of the same version; the `.so` needs no client library at run time (libz, libm and libc only). The `Pre-release gate` workflow has a new job, `gate (percona-8.4)`, which builds for `Percona-Server-8.4.13-13` and runs `scripts/pre-release-test.sh` (the smoke test is its first phase) on `percona/percona-server:8.4.13-13`. The job does not block merges yet. Component only: the plugin and other Percona Server versions are not built or tested, and no Percona binaries are published ([docs/LIMITATIONS.md](docs/LIMITATIONS.md)).
   - `scripts/smoke-component.sh` and `scripts/pre-release-test.sh` take `MYSQL_IMAGE` (a server image other than `mysql:<version>`); `pre-release-test.sh` also takes `COMPONENT_DIR`.

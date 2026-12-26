@@ -307,6 +307,58 @@ index build time was within the threshold in all four cells. The first attempt f
 cell, component 8.4 on an AMD EPYC 9V74, on insert throughput only (3,950 → 2,727 rows/s,
 −31.0%, threshold −25%); the re-run of that cell passed.
 
+## `v1.26.12-rc3` (2026-12-26), the candidate for v1.26.12.1
+
+Tag on `02c987d`: v1.26.12 plus the listener heartbeat fix (#358, PR #375, the only change in
+the product source), the Percona Server 8.4 build and gate job (#359, PR #376) and a
+documentation sweep (PR #377). It does not change v1.26.12, which stays as released; the fix
+ships in a new final release.
+
+### Before the tag
+
+- Local pre-release gate (aarch64, components built from PR #376's head, whose tree is that of
+  `aca711e`): 8.4 and 9.7 `109 passed, 0 failed, 11 skipped`; 26.10 `55 passed, 0 failed,
+  5 skipped`; the symbol check passed for all three. The same totals as on the commit of
+  v1.26.12.
+- On `aca711e`: MyVector CI, Pre-release gate and Integration scripts green. On `02c987d`
+  (documents only on top): MyVector CI green.
+- The new `gate (percona-8.4)` job, x86_64, not blocking: `53 passed, 0 failed, 7 skipped`.
+- v1.26.12 and `main` at `1a8195d` on the same x86 runner
+  ([run 51982602615](https://github.com/askdba/myvector/actions/runs/51982602615), component
+  8.4, two attempts of two jobs): index build +2.0%, −1.8%, −0.8%, +0.8%; insert throughput
+  −6.7%, +0.1%, −4.6%, +4.4%; KNN within about 3%; recall 0.98. No measurable change.
+
+### Release and images
+
+- Release run [52002670033](https://github.com/askdba/myvector/actions/runs/52002670033):
+  success. Prerelease with twelve archives and `checksums.txt`; `sha256sum -c` OK for all
+  twelve; v1.26.12 stayed the latest release.
+- Image run [52003643575](https://github.com/askdba/myvector/actions/runs/52003643575):
+  success. The twelve `-v1.26.12-rc3` tags exist; the manifests of the 14 public tags were the
+  same before and after; no suffixed `latest`.
+
+### Smoke tests (arm64)
+
+- `TAG_SUFFIX=-v1.26.12-rc3 ./scripts/smoke-published-images.sh`: all six images OK. This
+  script does not build an index (#378).
+- The downloaded arm64 archives, each in the stock `mysql:<release>` image of its name:
+  plugin 8.0.46, 8.4.13 and 9.7.4 `test-ef-search.py` and `test-online-dml.py` passed, and
+  `test-online-updates-idle.py` on 8.4.13; component 8.4.13, 9.7.4 and 26.10.0
+  `smoke-component.sh`, `test-ef-search.py`, `test-online-dml.py` and
+  `test-online-updates-idle.py` passed. In the idle test of each component the binlog dump
+  session asked for a heartbeat period of 500000000 ns, kept its connection id through the
+  idle stages, and the server log had no `MY-001159`.
+- Not run: the amd64 archives by hand (the release run tests each build output on its own
+  architecture), and the upgrade from v1.26.9.
+
+### Benchmark on the tag ([run 52002670066](https://github.com/askdba/myvector/actions/runs/52002670066))
+
+Plugin 8.4, component 8.4 and component 9.7 passed. Component 26.7 failed the first attempt
+on one metric, ANN p99 latency (0.919 → 1.236 ms, +34.5%, threshold +30%), on an AMD EPYC
+9V74 against a baseline from an EPYC 7763; every other metric of that cell was better than
+the baseline (index build −12.6%, insert throughput +5.3%, ANN queries per second +21.5%).
+The re-run of that cell passed.
+
 ## Not done
 
 - Concurrent stress gate (optional for RC1).
