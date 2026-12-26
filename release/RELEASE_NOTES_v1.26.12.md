@@ -139,11 +139,15 @@ succeed silently are now errors, and some indexes must be rebuilt.
   gains it when it is rebuilt.
 - **Distance computations are vectorized** (L2, inner product and cosine; NEON on arm64, SSE on
   x86). As measured for the change on arm64, the fashion-mnist-784 index build took 48.3 s
-  instead of 82.5 s. On x86 this is not confirmed: in the benchmark workflow's run for this
-  release (10,000 synthetic rows, GitHub's x86 runners) index build time was 12% to 52% above
-  the v1.26.9 baselines, while the same benchmark on one arm64 machine was about 25% faster
-  than v1.26.9. Not explained yet; the graphs with more links per node (above) cost build time
-  on every architecture.
+  instead of 82.5 s.
+- **Index build time against v1.26.9 depends on the architecture.** With both libraries
+  measured on the same machine (component, MySQL 8.4, 10,000 synthetic rows of 128
+  dimensions, three runs each): on x86 the build is **about 20% to 28% slower** than v1.26.9
+  (1.51–1.59 s → 1.87–1.91 s on an AMD EPYC 9V45, 2.27–2.42 s → 2.97–3.00 s on an EPYC 9V74);
+  on arm64 it is about 25% faster (6.4–6.8 s → 4.8–4.9 s). Insert throughput is the same on
+  x86. The cause was not isolated: the graphs with more links per node (above) cost build time
+  on every architecture, and the vectorized distances gain more on arm64. An x86 build uses
+  SSE only; there is no run-time dispatch to AVX (#173).
 - **Component: `myvector_construct()` with constant arguments is converted once per statement**,
   not per row (issue #214). Brute-force KNN over 10,000 rows went from about 157 ms to about
   10 ms, the plugin's speed.

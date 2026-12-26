@@ -169,6 +169,24 @@ this run nor the one on `main` shows that the build is slower on x86. It does no
 opposite either: both libraries on one x86 machine are still to be measured before the final
 tag.
 
+### v1.26.9 and `v1.26.12-rc1` on the same x86 runner ([run 51896294207](https://github.com/askdba/myvector/actions/runs/51896294207))
+
+One job builds both components (mysql-8.4.8) and runs the benchmark of the RC's harness on
+each, alternating, three times; two such jobs ran, on two CPU models.
+
+| Runner CPU | v1.26.9 index build (s) | rc1 index build (s) | Change | insert QPS, v1.26.9 → rc1 |
+|------------|-------------------------|---------------------|--------|---------------------------|
+| AMD EPYC 9V45 | 1.59, 1.51, 1.57 | 1.91, 1.90, 1.87 | about +21% | 7120, 6988, 6625 → 7009, 6797, 6757 |
+| AMD EPYC 9V74 | 2.30, 2.42, 2.27 | 3.00, 3.00, 2.97 | about +28% | 4588, 4510, 4419 → 4672, 4352, 4653 |
+
+Brute-force KNN: 13–15 QPS → 211–329 QPS. rc1 recall@10 0.98 and ANN QPS 1535–3000 (v1.26.9's
+component has no query rewrite, so no ANN figure to compare).
+
+**This settles the open point: on x86 the index build is slower than v1.26.9, by about 20% to
+28% in this benchmark,** and faster on arm64 (above). The cause was not isolated; the release
+notes state the figures. Whether it is acceptable for the final release is the maintainer's
+decision.
+
 ## Not done
 
 - Concurrent stress gate (optional for RC1).
