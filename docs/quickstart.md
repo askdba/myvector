@@ -97,7 +97,7 @@ that easy!
 
 ## Manual Installation
 
-If you are running your own MySQL instance (not using the Docker images), install the plugin manually:
+If you are running your own MySQL instance (not using the Docker images), install the plugin manually. From a source checkout, with `myvector.so` already in the plugin directory:
 
 ```bash
 mysql -u root -p < sql/myvectorplugin.sql
@@ -121,8 +121,25 @@ in its name (v1.26.12: plugin for MySQL 8.0.46, 8.4.13 and 9.7.4, component for
   `libmyvector_component.so` in it is the same library under its build name.
 - `checksums.txt`: check the downloads with `sha256sum -c --ignore-missing checksums.txt`.
 
-For another MySQL release, build for it (`scripts/build-plugin-8.4-docker.sh`,
-`scripts/build-component-*-docker.sh`). Index builds need a `myvector.cnf`, and the
+To install from an archive, copy the library into the server's plugin directory
+(`SELECT @@plugin_dir;`) and run the installer that is next to it in the extracted
+directory:
+
+```bash
+tar -xzf myvector-plugin-mysql8.4.13-linux-amd64.tar.gz
+cd myvector-plugin-mysql8.4.13-linux-amd64
+cp myvector.so /path/to/plugin_dir/
+mysql -u root -p < myvectorplugin.sql
+```
+
+For the component, copy `myvector.so` and `myvector.json` and run
+`mysql -u root -p < myvector_install_component.sql` instead.
+
+For another MySQL release, build for it, and give the script your server's exact
+release as the tag: `./scripts/build-plugin-8.4-docker.sh mysql-<x.y.z> build/plugin`
+(or `scripts/build-component-<8.4|9.7|26.10>-docker.sh mysql-<x.y.z> build/component`).
+Without the tag a script builds for its default release (8.4.8 for the plugin script),
+and a library built for one release can crash another. Index builds need a `myvector.cnf`, and the
 plugin needs an existing index directory (`myvector_index_dir`, default
 `/mysqldata`): see [Configuration](CONFIGURATION.md) and
 [Known limitations](LIMITATIONS.md#building-and-running-an-index).
