@@ -15,6 +15,9 @@
 #   COMPONENT_DIR  directory containing libmyvector_component.so + myvector.json
 #                  (default: build/component)
 #   MYSQL_DATABASE test database name (default: vectordb)
+#   MYSQL_IMAGE    server image to test instead of mysql:<mysql-version>, e.g.
+#                  percona/percona-server:8.4.13-13 with a component built by
+#                  scripts/build-component-percona-8.4-docker.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,6 +28,7 @@ MYSQL_VERSION="${1:-8.4}"
 LOAD_ROWS="${2:-50000}"
 COMPONENT_DIR="${COMPONENT_DIR:-build/component}"
 DB="${MYSQL_DATABASE:-vectordb}"
+IMAGE="${MYSQL_IMAGE:-mysql:$MYSQL_VERSION}"
 CONTAINER="myvector-smoke-component-$$"
 ROOT_PW="smokeroot"
 STANFORD_DIR="examples/stanford50d"
@@ -63,6 +67,7 @@ trap cleanup EXIT
 
 echo "=== MyVector Component Smoke Test ==="
 echo "MySQL version : $MYSQL_VERSION"
+echo "Server image  : $IMAGE"
 echo "Component dir : $COMPONENT_DIR"
 echo "Stanford rows : $LOAD_ROWS"
 echo ""
@@ -72,6 +77,7 @@ echo ""
   MySQL 8.4: ./scripts/build-component-8.4-docker.sh mysql-8.4.8
   MySQL 9.7: ./scripts/build-component-9.7-docker.sh mysql-9.7.0
   MySQL 26.10: ./scripts/build-component-26.10-docker.sh mysql-26.10.0
+  Percona Server 8.4: ./scripts/build-component-percona-8.4-docker.sh Percona-Server-8.4.13-13
   macOS/local: ./scripts/build-component.sh mysql-8.4.8 <mysql-source-dir>"
 
 [[ -f "$COMPONENT_DIR/myvector.json" ]] || \
@@ -82,11 +88,11 @@ echo ""
 
 # ── start container ──────────────────────────────────────────────────────────
 
-echo "Starting mysql:$MYSQL_VERSION container..."
+echo "Starting $IMAGE container..."
 docker run -d --name "$CONTAINER" \
     -e MYSQL_ROOT_PASSWORD="$ROOT_PW" \
     -e MYSQL_ROOT_HOST=% \
-    "mysql:$MYSQL_VERSION" >/dev/null
+    "$IMAGE" >/dev/null
 
 echo "Waiting for MySQL to be ready (TCP)..."
 READY=0
@@ -152,6 +158,8 @@ pass "INSTALL COMPONENT"
 # ── write myvector.cnf so index-build thread can connect back via TCP ────────
 # The component reads "myvector.cnf" (relative path from mysqld's CWD).
 # mysqld CWD is typically the datadir; write there and also to / as fallback.
+# Written as root (-u 0) and handed to the datadir's owner: an image may run as
+# another user (percona/percona-server: uid 1001), which cannot write to /.
 
 DATADIR=$(mq -N -e "SELECT @@datadir;" 2>/dev/null | tr -d '[:space:]')
 CNF_CONTENT="myvector_host=127.0.0.1
@@ -160,8 +168,8 @@ myvector_user_password=${ROOT_PW}
 myvector_port=3306
 "
 DATADIR_OWNER=$(docker exec "$CONTAINER" stat -c '%U' "$DATADIR" 2>/dev/null || echo "mysql")
-docker exec "$CONTAINER" bash -c "printf '%s' '$CNF_CONTENT' > '${DATADIR}myvector.cnf' && chmod 0600 '${DATADIR}myvector.cnf' && chown '${DATADIR_OWNER}' '${DATADIR}myvector.cnf'"
-docker exec "$CONTAINER" bash -c "printf '%s' '$CNF_CONTENT' > /myvector.cnf && chmod 0600 /myvector.cnf && chown '${DATADIR_OWNER}' /myvector.cnf"
+docker exec -u 0 "$CONTAINER" bash -c "printf '%s' '$CNF_CONTENT' > '${DATADIR}myvector.cnf' && chmod 0600 '${DATADIR}myvector.cnf' && chown '${DATADIR_OWNER}' '${DATADIR}myvector.cnf'"
+docker exec -u 0 "$CONTAINER" bash -c "printf '%s' '$CNF_CONTENT' > /myvector.cnf && chmod 0600 /myvector.cnf && chown '${DATADIR_OWNER}' /myvector.cnf"
 
 # ── set index directory ──────────────────────────────────────────────────────
 
