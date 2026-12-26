@@ -1036,7 +1036,7 @@ myvector_checkpoint_interval = 300      (seconds; storage=innodb only)
 - **Applies only to `storage=innodb`.** File-backed indexes keep today's
   rotation-triggered checkpoints, so this RFC doesn't change how they behave.
 - **Checked often enough.** The listener's binlog session asks for a heartbeat
-  every second (`@master_heartbeat_period`), but under write load no heartbeats
+  every 0.5 s (`@source_heartbeat_period`), but under write load no heartbeats
   arrive, so the timer is also checked after every applied event. When it fires, the
   checkpoint waits for the next transaction boundary (§4.4).
 - **Idle indexes still advance.** An index with no dirty nodes writes no chunks, but
