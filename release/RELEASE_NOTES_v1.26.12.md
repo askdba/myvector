@@ -142,9 +142,10 @@ succeed silently are now errors, and some indexes must be rebuilt.
   instead of 82.5 s.
 - **Index build time against v1.26.9 depends on the architecture.** With both libraries
   measured on the same machine (component, MySQL 8.4, 10,000 synthetic rows of 128
-  dimensions, three runs each): on x86 the build is **about 20% to 28% slower** than v1.26.9
-  (1.51–1.59 s → 1.87–1.91 s on an AMD EPYC 9V45, 2.27–2.42 s → 2.97–3.00 s on an EPYC 9V74);
-  on arm64 it is about 25% faster (6.4–6.8 s → 4.8–4.9 s). Insert throughput is the same on
+  dimensions): on x86 the build is **about 20% to 28% slower** than v1.26.9 (three runs of
+  each: 1.51–1.59 s → 1.87–1.91 s on an AMD EPYC 9V45, 2.27–2.42 s → 2.97–3.00 s on an EPYC
+  9V74); on arm64 it is about 25% faster (two runs of v1.26.9, 6.4 and 6.8 s, against three
+  of this release, 4.8–4.9 s). Insert throughput is the same on
   x86. The cause was not isolated: the graphs with more links per node (above) cost build time
   on every architecture, and the vectorized distances gain more on arm64. An x86 build uses
   SSE only; there is no run-time dispatch to AVX (#173).
