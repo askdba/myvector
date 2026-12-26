@@ -225,15 +225,23 @@ plugin 8.4, component 8.4, 9.7 and 26.10) passed.
 
 Failed in two of four jobs, on index build time against the v1.26.9 baselines only: plugin 8.4
 2.749 s → 3.547 s (+29.0%), component 26.7 2.357 s → 3.468 s (+47.2%). Component 8.4 and 9.7
-passed, and so did every other metric. rc2's code is rc1's, so this is no new change. It is
+stayed within the threshold, and so did every other metric that was compared (the 26.7
+baseline has no recall and no ANN figures, so those were not compared there). rc2's code is rc1's, so this is no new change. It is
 consistent with the x86 slowdown measured above, but that measurement covers the component on
 MySQL 8.4 only: for the plugin and for 26.7 there is no same-runner pair, and these figures
 compare against baselines from other CPUs (#364).
 
 ### Not repeated for rc2
 
-The upgrade from v1.26.9, `smoke-readme.sh` and `test-online-updates.sh` were run on rc1 and
-not again: the libraries are built from the same source.
+The upgrade from v1.26.9 and `test-online-updates.sh` were run on rc1 and not again: the
+libraries are built from the same source. `smoke-readme.sh` did run on rc2, as part of
+`smoke-published-images.sh` (above) for its six images and in the publish run's own smoke
+steps; the separate runs by hand on `mysql26.10.0-…` and `mysql9.7-…` were not repeated.
+
+### Closed by rc2
+
+The in-tree plugin job that failed on the rc1 tag (#363) no longer exists: #369 replaced it
+with the six plugin jobs, and all six passed on the rc2 tag.
 
 ## Not done
 
@@ -243,6 +251,7 @@ not again: the libraries are built from the same source.
 
 ## Decision
 
-Go for RC1: the tag was pushed on the maintainer's word on 2026-12-25. Open before the final
-`v1.26.12`: the index build time on x86 (above), the in-tree plugin job of `release.yml`, and
-whatever the RC soak brings.
+Go for RC1: the tag was pushed on the maintainer's word on 2026-12-25. rc2 followed on
+2026-12-26, also on the maintainer's word. Open before the final `v1.26.12`: the index build
+time on x86 (above) and whatever the RC soak brings. The in-tree plugin job of `release.yml`,
+open after rc1, is closed by rc2 (above).
