@@ -217,15 +217,18 @@ plugin 8.4, component 8.4, 9.7 and 26.10) passed.
   for 8.4.13, 9.7.4 and 26.10.0 passes `smoke-component.sh` (no warning) and
   `test-ef-search.py`; the plugin for 8.0.46, 8.4.13 and 9.7.4 passes `test-ef-search.py` and
   `test-online-dml.py`.
-- The `linux-amd64` archives were not loaded by hand (no x86 machine here): their evidence is
-  the release run, which ran the same tests on each before attaching it.
+- The `linux-amd64` archives were not loaded by hand (no x86 machine here). Their evidence is
+  the release run, which ran the same tests on each job's build output and then packed that
+  output; it does not unpack and test the archive itself.
 
 ### Benchmark on the tag ([run 51916958746](https://github.com/askdba/myvector/actions/runs/51916958746))
 
 Failed in two of four jobs, on index build time against the v1.26.9 baselines only: plugin 8.4
 2.749 s → 3.547 s (+29.0%), component 26.7 2.357 s → 3.468 s (+47.2%). Component 8.4 and 9.7
-passed, and so did every other metric. This is the x86 slowdown measured above, seen through
-baselines from other CPUs (#364); rc2's code is rc1's.
+passed, and so did every other metric. rc2's code is rc1's, so this is no new change. It is
+consistent with the x86 slowdown measured above, but that measurement covers the component on
+MySQL 8.4 only: for the plugin and for 26.7 there is no same-runner pair, and these figures
+compare against baselines from other CPUs (#364).
 
 ### Not repeated for rc2
 
