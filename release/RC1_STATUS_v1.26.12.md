@@ -218,7 +218,8 @@ plugin 8.4, component 8.4, 9.7 and 26.10) passed.
   `test-ef-search.py`; the plugin for 8.0.46, 8.4.13 and 9.7.4 passes `test-ef-search.py` and
   `test-online-dml.py`.
 - The `linux-amd64` archives were not loaded by hand (no x86 machine here). Their evidence is
-  the release run, which ran the same tests on each job's build output and then packed that
+  the release run, which ran these tests (and, for the component, `test-online-dml.py` too,
+  which the check by hand above left out) on each job's build output and then packed that
   output; it does not unpack and test the archive itself.
 
 ### Benchmark on the tag ([run 51916958746](https://github.com/askdba/myvector/actions/runs/51916958746))
