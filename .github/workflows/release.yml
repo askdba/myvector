@@ -5,99 +5,143 @@ on:
   push:
     tags:
       - 'v[0-9]*.[0-9]*.[0-9]*'
+  # A dry run: builds, tests and packages every archive, creates no release
+  # and publishes no image. Safe from any branch.
+  workflow_dispatch:
 
 permissions: read-all
 
+# Every archive is built in an Oracle Linux 9 container, as the published
+# images and the test gates are, for the MySQL releases the images run, and
+# is loaded into the stock mysql:<release> image and tested before it is
+# packaged. An archive built on the runner itself needs the runner's glibc
+# and does not load in the official MySQL image.
 jobs:
-  # Plugin build (in-tree). Requires a plugin CMakeLists.txt when copied into server tree.
-  build-and-release:
-    name: Build Plugin (in-tree)
-    runs-on: ${{ matrix.os }}
-    continue-on-error: true  # in-tree build uses MYSQL_ADD_PLUGIN path; keep non-blocking until CI validates
+  # Plugin (in-tree build, INSTALL PLUGIN). A plugin works only on the exact
+  # MySQL release it was built against.
+  build-plugin:
+    name: Build Plugin (${{ matrix.mysql-release }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     strategy:
+      fail-fast: false
       matrix:
+        mysql-release: ['8.0.46', '8.4.13', '9.7.4']
+        arch: [amd64, arm64]
         include:
-          - os: ubuntu-latest
-            mysql-version: '8.0.35'
-          - os: ubuntu-latest
-            mysql-version: '8.4.8'
-          - os: ubuntu-latest
-            mysql-version: '9.7.0'
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Build release artifact
+      - name: Build plugin
+        env:
+          MYSQL_RELEASE: ${{ matrix.mysql-release }}
         run: |
-          mkdir -p release
-          ./scripts/build-release.sh ${{ matrix.mysql-version }} release
+          chmod +x scripts/build-plugin-8.4-docker.sh
+          ./scripts/build-plugin-8.4-docker.sh "mysql-${MYSQL_RELEASE}" build/plugin
+          ls -la build/plugin
+
+      - name: Test the plugin in mysql:${{ matrix.mysql-release }}
+        env:
+          MYSQL_RELEASE: ${{ matrix.mysql-release }}
+        run: |
+          python3 scripts/test-ef-search.py --plugin-dir build/plugin --image "mysql:${MYSQL_RELEASE}"
+          python3 scripts/test-online-dml.py --plugin-dir build/plugin --image "mysql:${MYSQL_RELEASE}"
+
+      - name: Package plugin artifact
+        env:
+          MYSQL_RELEASE: ${{ matrix.mysql-release }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$(uname -m)" in
+            x86_64) BUILT=amd64 ;;
+            aarch64) BUILT=arm64 ;;
+            *) BUILT=$(uname -m) ;;
+          esac
+          [ "$BUILT" = "$ARCH" ] || { echo "built on $BUILT, expected $ARCH"; exit 1; }
+          ARTIFACT_NAME="myvector-plugin-mysql${MYSQL_RELEASE}-linux-${ARCH}"
+          PACK_DIR="release/${ARTIFACT_NAME}"
+          mkdir -p "$PACK_DIR"
+          cp build/plugin/myvector.so "$PACK_DIR/"
+          cp sql/myvectorplugin.sql "$PACK_DIR/"
+          tar -czf "release/${ARTIFACT_NAME}.tar.gz" -C release "$ARTIFACT_NAME"
+          echo "Created release/${ARTIFACT_NAME}.tar.gz"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: myvector-mysql${{ matrix.mysql-version }}-${{ runner.os }}-${{ runner.arch }}
+          name: myvector-plugin-mysql${{ matrix.mysql-release }}-linux-${{ matrix.arch }}
           path: release/*.tar.gz
+          if-no-files-found: error
 
-  # Component build (out-of-tree, MYSQL_SOURCE_DIR). Mirrors plugin release flow.
-  build-and-release-component:
-    name: Build Component (out-of-tree)
-    runs-on: ubuntu-latest
-    continue-on-error: ${{ matrix.continue-on-error || false }}
+  # Component (out-of-tree build, INSTALL COMPONENT).
+  build-component:
+    name: Build Component (${{ matrix.mysql-release }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
+        mysql-release: ['8.4.13', '9.7.4', '26.10.0']
+        arch: [amd64, arm64]
         include:
-          - mysql-version: '8.4.8'
-            mysql-tag: 'mysql-8.4.8'
-          - mysql-version: '9.7.0'
-            mysql-tag: 'mysql-9.7.0'
-            continue-on-error: true
-          # 26.10 (Innovation) is validated in CI (build-component-26-10 /
-          # test-component-26-10) but intentionally kept OUT of the release
-          # matrix until its component build is proven end-to-end. Adding it
-          # here (even with continue-on-error) would let create-release publish
-          # a GitHub Release with no usable 26.10 archive. Re-add once proven.
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+          - mysql-release: '8.4.13'
+            build-script: scripts/build-component-8.4-docker.sh
+          - mysql-release: '9.7.4'
+            build-script: scripts/build-component-9.7-docker.sh
+          - mysql-release: '26.10.0'
+            build-script: scripts/build-component-26.10-docker.sh
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake libmysqlclient-dev pkg-config
-
-      - name: Cache MySQL source
-        id: cache-mysql
-        if: matrix.mysql-version != '9.7.0'
-        uses: actions/cache@v4
         with:
-          path: mysql-server
-          key: release-mysql-${{ matrix.mysql-tag }}-v1
-
-      - name: Clone MySQL source
-        if: matrix.mysql-version != '9.7.0' && steps.cache-mysql.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch ${{ matrix.mysql-tag }} \
-            https://github.com/mysql/mysql-server.git mysql-server
+          persist-credentials: false
 
       - name: Build component
+        env:
+          BUILD_SCRIPT: ${{ matrix.build-script }}
+          MYSQL_RELEASE: ${{ matrix.mysql-release }}
         run: |
-          case "${{ matrix.mysql-version }}" in
-            9.7.0)  ./scripts/build-component-9.7-docker.sh  "${{ matrix.mysql-tag }}" ;;
-            *)      ./scripts/build-component.sh "${{ matrix.mysql-tag }}" "$(pwd)/mysql-server" ;;
-          esac
+          chmod +x "$BUILD_SCRIPT"
+          "$BUILD_SCRIPT" "mysql-${MYSQL_RELEASE}" build/component
+          ls -la build/component
+
+      # The component must not export its service placeholders, and must
+      # export the UDFs the install script creates by SONAME (#301).
+      - name: Check exported symbols
+        run: ./scripts/check-component-symbols.sh build/component/libmyvector_component.so
+
+      - name: Test the component in mysql:${{ matrix.mysql-release }}
+        env:
+          MYSQL_RELEASE: ${{ matrix.mysql-release }}
+        run: |
+          chmod +x scripts/smoke-component.sh
+          COMPONENT_DIR=build/component ./scripts/smoke-component.sh "$MYSQL_RELEASE"
 
       - name: Package component artifact
+        env:
+          MYSQL_RELEASE: ${{ matrix.mysql-release }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          mkdir -p release
           case "$(uname -m)" in
-            x86_64) ARCH=amd64 ;;
-            aarch64) ARCH=arm64 ;;
-            *) ARCH=$(uname -m) ;;
+            x86_64) BUILT=amd64 ;;
+            aarch64) BUILT=arm64 ;;
+            *) BUILT=$(uname -m) ;;
           esac
-          ARTIFACT_NAME="myvector-component-mysql${{ matrix.mysql-version }}-linux-${ARCH}"
+          [ "$BUILT" = "$ARCH" ] || { echo "built on $BUILT, expected $ARCH"; exit 1; }
+          ARTIFACT_NAME="myvector-component-mysql${MYSQL_RELEASE}-linux-${ARCH}"
           PACK_DIR="release/${ARTIFACT_NAME}"
           mkdir -p "$PACK_DIR"
           # Ship both names: myvector.so is the deployed plugin-dir filename
@@ -109,12 +153,11 @@ jobs:
           cp build/component/myvector.json "$PACK_DIR/"
           # These are component artifacts (myvector.so is the component library,
           # installed via INSTALL COMPONENT). Bundle the component install/uninstall
-          # scripts, NOT myvectorplugin.sql — that script's first statement is
-          # INSTALL PLUGIN, which cannot load a component and would leave the
-          # artifact unusable.
+          # scripts, NOT myvectorplugin.sql: that script's first statement is
+          # INSTALL PLUGIN, which cannot load a component.
           for sql_file in myvector_install_component.sql myvector_uninstall_component.sql; do
             if [ -f "sql/${sql_file}" ]; then
-              cp "sql/${sql_file}" "$PACK_DIR/" || { echo "Error: failed to copy sql/${sql_file} (check permissions/disk)"; exit 1; }
+              cp "sql/${sql_file}" "$PACK_DIR/"
             else
               echo "Error: sql/${sql_file} missing, cannot package a usable component artifact"; exit 1
             fi
@@ -125,41 +168,48 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: myvector-component-mysql${{ matrix.mysql-version }}-${{ runner.os }}-${{ runner.arch }}
+          name: myvector-component-mysql${{ matrix.mysql-release }}-linux-${{ matrix.arch }}
           path: release/*.tar.gz
+          if-no-files-found: error
 
-  # Wait for both jobs; release uses component artifacts only. Plugin has continue-on-error
-  # so it does not block release when plugin build is disabled or failing.
+  # Every archive must have been built and tested: a failed cell stops the
+  # release, so that no release is published with an archive missing.
   create-release:
     name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
-    needs: [build-and-release, build-and-release-component]
+    needs: [build-plugin, build-component]
     permissions:
       contents: write
     steps:
-      - name: Download component artifacts
+      - name: Download the archives
         uses: actions/download-artifact@v4
         with:
-          pattern: 'myvector-component-*'
+          pattern: 'myvector-*'
           path: artifacts
 
       - name: Generate checksums
         run: |
-          cd artifacts
-          # upload-artifact with path: release/*.tar.gz preserves release/ subdir
-          # in each artifact; use find to handle both flat and nested layouts
-          find . -type f -name '*.tar.gz' -exec sha256sum {} \; > checksums.txt
-          if [ ! -s checksums.txt ]; then
-            echo "No .tar.gz files found in artifacts"
+          # One flat directory, so that "sha256sum -c checksums.txt" works
+          # next to the downloaded archives.
+          mkdir dist
+          find artifacts -type f -name '*.tar.gz' -exec cp {} dist/ \;
+          cd dist
+          ls -la
+          count=$(find . -maxdepth 1 -name '*.tar.gz' | wc -l)
+          if [ "$count" -ne 12 ]; then
+            echo "Expected 12 archives (6 plugin, 6 component), found $count"
             exit 1
           fi
+          sha256sum -- *.tar.gz > checksums.txt
+          cat checksums.txt
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/**/*.tar.gz
-            artifacts/checksums.txt
+            dist/*.tar.gz
+            dist/checksums.txt
           generate_release_notes: true
           # A tag with a suffix (v1.26.12-rc1) is a release candidate: a
           # prerelease, which GitHub never shows as the latest release.
@@ -172,6 +222,7 @@ jobs:
   # docker-publish.yml (refs/tags/v*).
   publish-images:
     name: Dispatch Docker image publish
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     needs: [create-release]
     permissions:
