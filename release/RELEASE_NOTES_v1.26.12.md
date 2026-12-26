@@ -339,12 +339,13 @@ Install, uninstall and loading:
      after the uninstall the old library was still loaded, a following `INSTALL COMPONENT` used
      it again, and this release's functions (`myvector_binlog_stop`, for one) did not exist.
   4. Run this release's `sql/myvector_install_component.sql`.
-  5. **Rebuild every `online=Y` index** with `MYVECTOR_INDEX_BUILD`. In the test the index
-     written by v1.26.9 loaded, but a row inserted after its last build was missing from it
-     (the index files carried a newer binlog position than the rows saved in them; v1.26.9 does
-     not replay the binary log after a restart either).
-     After the rebuild the row was found, and a row inserted afterwards was still in the index
-     after another restart.
+  5. **Rebuild every `online=Y` index** with `MYVECTOR_INDEX_BUILD`. The index written by
+     v1.26.9 loaded in every test run, but in one run of three a row inserted after its last
+     build was missing from it (the index files carried a newer binlog position than the rows
+     saved in them; v1.26.9 does not replay the binary log after a restart either). In the
+     other two runs, made with a build of `v1.26.12-rc1`, the row was there. Do not rely on it.
+     After the rebuild every row was found in all three runs, and a row inserted afterwards
+     was still in the index after another restart.
   6. Bring back the other indexes as after any restart: `MYVECTOR_INDEX_LOAD` for an HNSW
      index (one built by v1.26.9 without `online=Y` loaded and answered in the test), and
      `MYVECTOR_INDEX_BUILD` for a KNN index, which is kept in memory only and has no files to
