@@ -183,9 +183,38 @@ Brute-force KNN: 13–15 QPS → 211–329 QPS. rc1 recall@10 0.98 and ANN QPS 1
 component has no query rewrite, so no ANN figure to compare).
 
 **This settles the open point: on x86 the index build is slower than v1.26.9, by about 20% to
-28% in this benchmark,** and faster on arm64 (above). The cause was not isolated; the release
+28% in this benchmark,** and faster on arm64 (above). The cause was isolated afterwards (below); the release
 notes state the figures. Whether it is acceptable for the final release is the maintainer's
 decision.
+
+### Cause of the x86 slowdown ([run 51934874953](https://github.com/askdba/myvector/actions/runs/51934874953))
+
+One x86 runner builds four components (against mysql-8.4.8, as the benchmark workflow does;
+the server is the `mysql:8.4` image, 8.4.13) and benchmarks them alternately, three times: v1.26.9, `v1.26.12-rc2`, rc2 without the fill of a node's links from pruned candidates
+(`keepPrunedConnections`, `include/hnswdisk.h`), and rc2 without the vectorization pragma on
+the scalar distance loops (`include/space_l2.h`, `include/space_ip.h`). Index build time,
+median of three, and its change against v1.26.9 on that runner:
+
+| Runner CPU, rows | v1.26.9 | rc2 | rc2 without the fill | rc2 without the pragma |
+|------------------|---------|-----|----------------------|------------------------|
+| AMD EPYC 9V74, 10,000 | 2.40 s | 3.03 s (+26%) | 2.40 s (0%) | 3.15 s (+31%) |
+| AMD EPYC 7763, 10,000 | 2.71 s | 3.53 s (+30%) | 2.75 s (+1%) | 3.56 s (+31%) |
+| AMD EPYC 9V45, 50,000 | 13.89 s | 15.54 s (+12%) | 13.30 s (−4%) | 16.11 s (+16%) |
+
+**In this benchmark (L2, 128 dimensions, the component on MySQL 8.4) the denser graphs account
+for the whole x86 slowdown:** without the fill, rc2 builds as fast as v1.26.9. This does not
+rule out other changes that are slower and faster by amounts that cancel, and it says nothing
+about other metrics, dimensions or the plugin, which were not measured.
+The pragma changes nothing measurable on x86: the L2 distance for 128 dimensions runs
+hnswlib's hand-written SSE function in every one of the four libraries. The 50,000-row job is
+noisier (rc2's three runs: 19.5, 15.5 and 14.8 s; the first round was the slowest for every
+library).
+
+What the denser graphs buy in this benchmark (random vectors, the benchmark's `ef_search`):
+recall@10 is 0.98 with and without the fill at 10,000 rows, and 0.914 against 0.900 at 50,000
+rows. The larger gain measured for the change itself was on fashion-mnist-784 (release notes).
+Insert throughput does not differ between the four beyond run-to-run variation, nor do ANN
+queries per second between the three rc2 builds (v1.26.9's component has no ANN figure).
 
 ## `v1.26.12-rc2` (2026-12-26)
 
@@ -254,6 +283,6 @@ with the six plugin jobs, and all six passed on the rc2 tag.
 ## Decision
 
 Go for RC1: the tag was pushed on the maintainer's word on 2026-12-25. rc2 followed on
-2026-12-26, also on the maintainer's word. Open before the final `v1.26.12`: the index build
-time on x86 (above) and whatever the RC soak brings. The in-tree plugin job of `release.yml`,
+2026-12-26, also on the maintainer's word. Open before the final `v1.26.12`: whether to accept
+the index build time on x86 (its cause is known, above) and whatever the RC soak brings. The in-tree plugin job of `release.yml`,
 open after rc1, is closed by rc2 (above).

@@ -146,9 +146,13 @@ succeed silently are now errors, and some indexes must be rebuilt.
   each: 1.51–1.59 s → 1.87–1.91 s on an AMD EPYC 9V45, 2.27–2.42 s → 2.97–3.00 s on an EPYC
   9V74); on arm64 it is about 25% faster (two runs of v1.26.9, 6.4 and 6.8 s, against three
   of this release, 4.8–4.9 s). Insert throughput is the same on
-  x86. The cause was not isolated: the graphs with more links per node (above) cost build time
-  on every architecture, and the vectorized distances gain more on arm64. An x86 build uses
-  SSE only; there is no run-time dispatch to AVX (#173).
+  x86. In that benchmark the cause on x86 is the graphs with more links per node (above):
+  this release built without that change builds as fast as v1.26.9 on the same machine (0%
+  and +1% at 10,000 rows, against +26% and +30% with it). The vectorized distances make no
+  measurable difference on x86, where a hand-written SSE path was already in use; on arm64
+  they outweigh the cost of the denser graphs. At 50,000 rows the build was 12% slower than v1.26.9 on x86
+  (one machine, three runs of each, wide spread). An x86 build uses SSE only; there is no
+  run-time dispatch to AVX (#173).
 - **Component: `myvector_construct()` with constant arguments is converted once per statement**,
   not per row (issue #214). Brute-force KNN over 10,000 rows went from about 157 ms to about
   10 ms, the plugin's speed.
