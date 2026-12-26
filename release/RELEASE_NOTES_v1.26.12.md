@@ -405,8 +405,11 @@ Install, uninstall and loading:
   Each archive is built in an Oracle Linux 9 container and, before it is attached, loaded into
   the stock `mysql:<release>` image and tested there; a release is not created if one is
   missing. `checksums.txt` can be checked with `sha256sum -c` next to the downloaded files.
-  A plugin or component runs only on the MySQL release it was built for: on another release
-  build for it (`scripts/build-component-*-docker.sh`, `scripts/build-plugin-8.4-docker.sh`).
+  Each archive is built and tested for the one MySQL release in its name. One other pairing
+  is exercised: the benchmark workflow builds the component against 8.4.8 and runs its
+  workload in 8.4.13, and that works. No test gate covers a release other than the one built
+  for, so on another release build for it (`scripts/build-component-*-docker.sh`,
+  `scripts/build-plugin-8.4-docker.sh`).
 - **The archives of v1.26.9 and of `v1.26.12-rc1` were for MySQL 8.4.8 and 9.7.0, amd64 only,
   and the 8.4.8 one did not load in the official MySQL image**: it was built on the Ubuntu
   runner, so it needed glibc 2.38 and a separate `libmysqlclient.so.24`, which Oracle Linux 9
