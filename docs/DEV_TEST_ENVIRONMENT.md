@@ -65,23 +65,25 @@ you're testing.
 | Install method | `INSTALL COMPONENT 'file://myvector'` | `INSTALL PLUGIN myvector SONAME 'myvector.so'` |
 | Artifact | `libmyvector_component.so` + `myvector.json` | `myvector.so` + `sql/myvectorplugin.sql` |
 | UDFs, KNN brute-force, HNSW index build/status/load/drop, online updates (binlog) | Yes | Yes |
-| Inline `col MYVECTOR(...)` DDL annotation | Yes since #156 (verified on MySQL 8.4.8, 8.4.11, 9.7.0 and 26.7.0); no in v1.26.9 and earlier | Yes (verified) |
-| `WHERE MYVECTOR_IS_ANN(...)` query rewrite | Yes since #156 (verified on MySQL 8.4.8, 8.4.11, 9.7.0 and 26.7.0); no in v1.26.9 and earlier | Yes (verified) |
+| Inline `col MYVECTOR(...)` DDL annotation | Yes since v1.26.12 (#156; verified on MySQL 8.4.8, 8.4.11, 9.7.0 and 26.7.0); no in v1.26.9 and earlier | Yes (verified) |
+| `WHERE MYVECTOR_IS_ANN(...)` query rewrite | Yes since v1.26.12 (#156; verified on MySQL 8.4.8, 8.4.11, 9.7.0 and 26.7.0); no in v1.26.9 and earlier | Yes (verified) |
 | Distribution used by published `ghcr.io/askdba/myvector:mysql8.4` images | No — component images are published as separate `-component` tags (e.g. `mysql8.4-component`) | Yes — this is the classic/original distribution form and still the default published tags (`mysql8.0`, `mysql8.4`, `mysql9.7`, `latest`; see `docs/DOCKER_IMAGES.md`). See `docs/COMPONENT_MIGRATION_PLAN.md` for the migration direction |
 
-There is currently only one local plugin-build script, `scripts/build-plugin-8.4-docker.sh`
-(MySQL 8.4). There is no `build-plugin-9.7-docker.sh` or `build-plugin-8.0-docker.sh` in
-this repo — if you need to test the plugin build against 8.0 or 9.7, use the
-published `ghcr.io/askdba/myvector:mysql8.0` / `:mysql9.7` images instead of
-looking for a local script that does not exist.
+There is currently only one local plugin-build script, `scripts/build-plugin-8.4-docker.sh`.
+There is no `build-plugin-9.7-docker.sh` or `build-plugin-8.0-docker.sh` in
+this repo. Despite its name the script takes the MySQL tag as its first argument, and
+`.github/workflows/release.yml` builds the release's 8.0.46, 8.4.13 and 9.7.4 plugin
+archives with it (`./scripts/build-plugin-8.4-docker.sh mysql-9.7.4 build/plugin`). To
+test the plugin against 8.0 or 9.7 you can also use the published
+`ghcr.io/askdba/myvector:mysql8.0` / `:mysql9.7` images.
 
 **Why component query rewrite depends on the version.** Until #156, the
 component's query-rewrite source was only compiled when a
 `query_rewrite.h` services header existed in the MySQL source tree, and no
 supported MySQL version has that header. So component builds had *no*
 query rewrite (issue #144). #156 ported the rewrite to the Event Tracking
-Parse service, which all three supported versions have. A component built
-from `main` after #156 supports both the DDL annotation and
+Parse service, which all three supported versions have. A component from
+v1.26.12 on (#156) supports both the DDL annotation and
 `MYVECTOR_IS_ANN`; this was verified on MySQL 8.4.8, 8.4.11, 9.7.0 and 26.7.0. Components from
 v1.26.9 or earlier releases don't. The plugin build rewrites queries
 through a different mechanism, the Audit Plugin pre-parse hook in
@@ -99,7 +101,7 @@ see [Uninstalling the component](usage.md#uninstalling-the-component).
   sufficient and is what those scripts already default to.
 - Testing the inline `MYVECTOR(...)` DDL annotation or
   `WHERE MYVECTOR_IS_ANN(...)` → either build, as long as the component
-  is built from `main` after #156. For v1.26.9 or earlier, use the
+  is v1.26.12 or later. For v1.26.9 or earlier, use the
   **plugin** build (or a published image, which also uses the plugin form).
 
 ## 3. Quickstart
@@ -213,15 +215,17 @@ docker exec myv-manual chmod 755 "$PLUGIN_DIR/myvector.so"
 docker cp dist/plugin-8.4/myvectorplugin.sql myv-manual:/tmp/myvectorplugin.sql
 docker exec myv-manual bash -c "mysql -uroot -pmyvector < /tmp/myvectorplugin.sql"
 
-# 4. Index dir: on a RAW mysql:<ver> image (not a published myvector
-#    image), myvector_index_dir defaults to /mysqldata, which doesn't
-#    exist. Point it at a writable, existing directory instead:
+# 4. Index dir (PLUGIN only): myvector_index_dir defaults to /mysqldata,
+#    which doesn't exist in a mysql:<ver> image (nor in the published
+#    myvector plugin images). Point it at a writable, existing directory
+#    instead. The component has no such variable (this SET GLOBAL fails
+#    there with ERROR 1193) and writes index files to the data directory:
 docker exec myv-manual mysql -uroot -pmyvector -e \
   "SET GLOBAL myvector_index_dir='/var/lib/mysql';"
 
 # 5. myvector.cnf: required for the background index-build thread's
 #    self-connection (myvector_host/myvector_user_id/myvector_user_password/
-#    myvector_port). Published images bake this in; a raw image needs it
+#    myvector_port). No image has it, raw or published: it has to be
 #    written by hand. See docs/CONFIGURATION.md and docs/DOCKER_IMAGES.md
 #    for the full variable reference — this is their documented recipe:
 docker exec myv-manual bash -lc "cat >/var/lib/mysql/myvector.cnf <<'EOF'
@@ -231,14 +235,16 @@ myvector_user_id=root
 myvector_user_password=myvector
 EOF
 chown mysql:mysql /var/lib/mysql/myvector.cnf; chmod 600 /var/lib/mysql/myvector.cnf"
+# (PLUGIN only, and already the default; the component always reads
+#  myvector.cnf in the data directory and has no such variable.)
 docker exec myv-manual mysql -uroot -pmyvector -e \
   "SET GLOBAL myvector_config_file='myvector.cnf';"
 
-# 6. Now run whatever single query you wanted, e.g. (plugin, or a component after #156):
+# 6. Now run whatever single query you wanted, e.g. (plugin, or a component of v1.26.12 or later):
 docker exec myv-manual mysql -uroot -pmyvector -e "
 CREATE DATABASE IF NOT EXISTS vtest; USE vtest;
 CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY,
-  v MYVECTOR(type=HNSW,dim=3,size=100,m=16,ef=50));
+  v MYVECTOR(type=HNSW,dim=3,size=100,M=16,ef=50));
 SHOW CREATE TABLE t\G"
 
 # Clean up:
