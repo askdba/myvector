@@ -307,12 +307,14 @@ index build time was within the threshold in all four cells. The first attempt f
 cell, component 8.4 on an AMD EPYC 9V74, on insert throughput only (3,950 → 2,727 rows/s,
 −31.0%, threshold −25%); the re-run of that cell passed.
 
-## `v1.26.12-rc3` (2026-12-26), the candidate for v1.26.12.1
+## `v1.26.12-rc3` (2026-12-26), a candidate after the release
 
 Tag on `02c987d`: v1.26.12 plus the listener heartbeat fix (#358, PR #375, the only change in
 the product source), the Percona Server 8.4 build and gate job (#359, PR #376) and a
-documentation sweep (PR #377). It does not change v1.26.12, which stays as released; the fix
-ships in a new final release.
+documentation sweep (PR #377). It does not change v1.26.12, which stays as released and as the
+latest release: on 2026-12-27 the maintainer decided not to cut a final from this candidate.
+Its changes stay under Unreleased in the changelog and ship with the next release; until
+then they are available as the rc3 prerelease archives and the `-v1.26.12-rc3` images.
 
 ### Before the tag
 
