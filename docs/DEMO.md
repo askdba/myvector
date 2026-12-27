@@ -11,8 +11,8 @@ simulated, and long waits (the first start, loading the words) are shortened.
 Use the markers on the progress bar to jump to a chapter.
 
 The recording was made with the v1.26.9 image (MySQL 9.7.2). It reinstalls the
-component after the build, a workaround that image needed. The current image
-(v1.26.12) does not need it; the steps under "Run it yourself" are for the
+component after the build, a workaround that image needed. Images of v1.26.12
+and later do not need it; the steps under "Run it yourself" are for the
 current image.
 
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/asciinema-player@3.17.0/dist/bundle/asciinema-player.css">
@@ -103,7 +103,7 @@ remove the container with `docker rm -f myvector-demo`.
 
 !!! note "Component images up to v1.26.9"
     The published component images of v1.26.9 and earlier differ from the
-    plugin images and from the current component images (v1.26.12). The
+    plugin images and from the component images of v1.26.12 and later. The
     recording, and the choice of statements above, work around this:
 
     - The vector column is declared with a `MYVECTOR COLUMN` comment. The
@@ -164,7 +164,7 @@ default) or `full` (all 1,035,695 movies) picks how many films to load. The app 
 features that are newer than the v1.26.9 images (filtered search, `MYVECTOR_ANN_FILTERED`,
 per-query `ef_search`, online updates that survive a restart); v1.26.12 is the first
 release that has them. Its `docker-compose.yml` uses
-`ghcr.io/askdba/myvector:mysql9.7-component`, which is v1.26.12 now, unless
+`ghcr.io/askdba/myvector:mysql9.7-component`, which follows the latest release, unless
 `MYVECTOR_IMAGE` names another image; its README also shows how to build a local image. See
 [examples/movie-finder](https://github.com/askdba/myvector/tree/main/examples/movie-finder)
 for the details, timings and licensing: the movie data comes from TMDB, is downloaded on
