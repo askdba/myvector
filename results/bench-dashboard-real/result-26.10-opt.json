@@ -1,9 +1,9 @@
 {
   "version": "26.10-opt",
   "container": "mv-26.10",
-  "host_label": "A1 arm64 cores 12-15 \u2014 QPS corrected 2026-12-25: re-measured on current main with the committed single-client harness (1/p50), cross-checked by a from-source rebuild; consistent with the other engines. Prior stored QPS was a ~2.4x recording artifact.",
+  "host_label": "A1 arm64 \u00b7 cores 12-15 \u00b7 cache-parity \u00b7 official v1.26.12 GA \u00b7 single-client, re-measured",
   "arch": "aarch64",
-  "timestamp": "2026-12-25T12:07:47.119630+00:00",
+  "timestamp": "2026-12-27T09:43:01.084893+00:00",
   "dataset": "fashion-mnist-784-euclidean.hdf5",
   "rows_indexed": 60000,
   "query_set": "held-out test set (published)",
@@ -16,69 +16,69 @@
     "distance": "L2",
     "holdout_queries": 1000
   },
-  "wall_seconds": 207.0,
+  "wall_seconds": 203.3,
   "metrics": {
-    "index_build_time_s": 69.2525086402893,
-    "insert_qps": 1127.4729844208496,
-    "knn_qps": 12.110085521423953,
-    "knn_p50_ms": 82.537,
-    "knn_p99_ms": 83.118,
-    "knn_ann_qps": 544.350997523203,
-    "knn_ann_p50_ms": 1.7625,
-    "knn_ann_p99_ms": 3.07,
+    "index_build_time_s": 67.02939176559448,
+    "insert_qps": 1130.6969100446859,
+    "knn_qps": 12.359778315016142,
+    "knn_p50_ms": 81.01899999999999,
+    "knn_p99_ms": 81.135,
+    "knn_ann_qps": 587.2732024301365,
+    "knn_ann_p50_ms": 1.6404999999999998,
+    "knn_ann_p99_ms": 2.2009999999999996,
     "ann_rewrite_active": true,
     "recall_at_10": 0.9997,
     "ef_search_sweep": [
       {
         "ef_search": 10,
         "recall_at_10": 0.9643999999999999,
-        "qps": 1099.3480865846552,
-        "p50_ms": 0.897,
-        "p99_ms": 1.127
+        "qps": 1136.6813904796113,
+        "p50_ms": 0.8685,
+        "p99_ms": 0.9940000000000001
       },
       {
         "ef_search": 20,
         "recall_at_10": 0.9886,
-        "qps": 970.414017436399,
-        "p50_ms": 1.017,
-        "p99_ms": 1.194
+        "qps": 1023.515263171362,
+        "p50_ms": 0.966,
+        "p99_ms": 1.116
       },
       {
         "ef_search": 50,
         "recall_at_10": 0.9983,
-        "qps": 864.2026520650987,
-        "p50_ms": 1.145,
-        "p99_ms": 1.361
+        "qps": 877.0760389842758,
+        "p50_ms": 1.129,
+        "p99_ms": 1.357
       },
       {
         "ef_search": 100,
         "recall_at_10": 0.9993,
-        "qps": 704.2923094801266,
-        "p50_ms": 1.4055,
-        "p99_ms": 1.784
+        "qps": 741.9080093421056,
+        "p50_ms": 1.3325,
+        "p99_ms": 1.6720000000000002
       },
       {
         "ef_search": 200,
         "recall_at_10": 0.9997,
-        "qps": 581.1662612063384,
-        "p50_ms": 1.692,
-        "p99_ms": 2.2569999999999997
+        "qps": 605.4683479311751,
+        "p50_ms": 1.6280000000000001,
+        "p99_ms": 2.16
       },
       {
         "ef_search": 400,
         "recall_at_10": 0.9999,
-        "qps": 446.047638779917,
-        "p50_ms": 2.205,
-        "p99_ms": 3.018
+        "qps": 447.65963542599286,
+        "p50_ms": 2.2030000000000003,
+        "p99_ms": 2.973
       },
       {
         "ef_search": 800,
         "recall_at_10": 0.9999,
-        "qps": 309.5639791353878,
-        "p50_ms": 3.181,
-        "p99_ms": 4.436
+        "qps": 327.08171155318024,
+        "p50_ms": 2.9989999999999997,
+        "p99_ms": 4.144
       }
     ]
   },
-  "label": "MyVector 26.10 \u00b7 current main (#278+#280)"
+  "label": "MyVector 26.10 \u00b7 v1.26.12 (#278+#280)"
 }
