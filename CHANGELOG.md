@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.12.1] - 2026-12-29
+
 ### Security
 - **Building, loading and dropping an index from SQL needs a privilege** ([#387](https://github.com/askdba/myvector/issues/387)). The `MYVECTOR_INDEX_*` procedures call the function `myvector_search_open_udf`, and MySQL has no `EXECUTE` privilege for loadable functions: any account that could connect could call it directly and build, reload or drop the index of a table it had no privileges on, because the work runs through the `myvector.cnf` connection. Table data was not affected. The function now requires `MYVECTOR_ADMIN`, a dynamic privilege the plugin and the component register, or `SUPER`, of the account the statement runs as. Inside the procedures that is their definer, so `EXECUTE` on a procedure is what lets an account use it. `scripts/test-index-admin-privilege.py` covers it, on the plugin and the component.
   - **Upgrade:** nothing to do when the procedures were installed by `root` or another account with `SUPER`, and are called as before. If they were installed by an account without `SUPER`, every index procedure fails with `requires the MYVECTOR_ADMIN privilege` until you run `GRANT MYVECTOR_ADMIN ON *.* TO` that account. An account that calls `MYVECTOR_INDEX_MIGRATE` (`SQL SECURITY INVOKER`) now needs `MYVECTOR_ADMIN` as well as `ALTER` on the table. A script that calls `myvector_search_open_udf` directly needs it too.
