@@ -1,19 +1,58 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+## Supported versions
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+Security fixes are developed on `main` and shipped in the next release. Only the [latest final release](https://github.com/askdba/myvector/releases/latest) receives security fixes: earlier releases and release candidates do not, so upgrade to get a fix.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.0.x   | :white_check_mark: |
-| < 1.0   | :x:                |
+A fix covers the builds that release ships, which are listed under [Platforms and versions](LIMITATIONS.md#platforms-and-versions). Each prebuilt plugin or component is built for the one MySQL release in its name. Loading it into another MySQL release is unsupported and may be unsafe: build MyVector for the release you run.
 
-## Reporting a Vulnerability
+## Report a vulnerability privately
 
-Use this section to tell people how to report a vulnerability.
+Email the maintainer, [Alkin Tezuysal](mailto:alkin.tezuysal@gmail.com). Do not open a public issue, pull request or discussion that contains the details of a vulnerability or a working reproduction.
 
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-rejected, etc.
+Include:
+
+- the MyVector release, whether it is the plugin or the component, and where the binary came from (a Docker image tag, a release archive, or your own build);
+- the exact MySQL version and the platform;
+- the privileges of the account that triggers the problem;
+- what an attacker gains, and the steps to reproduce it;
+- the relevant configuration, without secrets.
+
+Remove passwords, the contents of `myvector.cnf`, and any data that is not yours to share. If you get no answer within a week, send the report again: it may not have arrived.
+
+We may ask for a private reproduction, or ask you to test a patched build. Please keep the details private until a release with the fix is out. The release notes credit the reporter, unless you prefer otherwise.
+
+## What counts as a vulnerability
+
+MyVector runs inside `mysqld`, so a memory-safety bug in it is a bug in the database server. We treat these as vulnerabilities when an SQL user without administrative privileges can cause them:
+
+- a crash or hang of `mysqld`, or memory corruption, through MyVector's functions, procedures, query rewrite or index options;
+- reading or changing data, files or index contents beyond what this page and the documentation describe;
+- getting the credentials in `myvector.cnf`;
+- running SQL with privileges other than the caller's.
+
+Also in scope: the binlog listener's handling of the events it reads, the install and uninstall scripts in `sql/`, and the published Docker images and release archives.
+
+These are generally not vulnerabilities in MyVector:
+
+- anything that needs an account that is already a database administrator, or the operating-system account that runs `mysqld`;
+- the fixed, publicly known passwords of the quick start and example setups, which are for local trials only;
+- vulnerabilities in MySQL Server or Percona Server themselves: report those to their vendors;
+- the MCP components, which have their own repository and policy: [askdba/mysql-mcp-components](https://github.com/askdba/mysql-mcp-components/blob/main/SECURITY.md).
+
+A bug in a bundled dependency (see [NOTICE](https://github.com/askdba/myvector/blob/main/NOTICE)) is in scope when it can be reached through MyVector. Please report it to the dependency's maintainers as well.
+
+The demo and benchmark sites (`demo.myvector.online`, `bench.myvector.online`) are shared, public instances. Report a problem you notice there the same way, but do not run load tests or destructive tests against them.
+
+## Security model
+
+MySQL's grants are the access control. MyVector adds SQL functions, stored procedures and a background connection to the server, and a deployment has to account for each:
+
+- **Search functions read the index, not the table.** `myvector_ann_set()` and the other search functions return keys and distances from an index without checking the caller's privileges on the indexed table. Anyone who can run them can learn which rows are near a vector they supply. Do not index a column whose neighbours must stay secret from other accounts of the same server.
+- **The index procedures act as the `myvector.cnf` user.** `MYVECTOR_INDEX_BUILD`, `_REFRESH`, `_LOAD`, `_STATUS` and `_DROP` reach the table through the connection configured in `myvector.cnf`, not with the caller's privileges. Grant `EXECUTE` on them only to accounts you trust to build and drop indexes, and give the configured user no more than it needs: `REPLICATION SLAVE`, `REPLICATION CLIENT`, and `SELECT` on the tables that have vector indexes (see [Online index updates](ONLINE_INDEX_UPDATES.md)). It does not need to be `root`.
+- **`myvector.cnf` holds a password in plain text.** MyVector refuses a file that is not mode `0600` or `0400`, or that the MySQL process user does not own (see [Configuration](CONFIGURATION.md#security-file-permissions)). Ownership is not checked when `mysqld` runs as root. Removing the file or making it unreadable does not reliably revoke the component's access: change the account's password or grants instead.
+- **`MYVECTOR_ANN_FILTERED` runs its predicate as the caller.** The predicate is SQL text and the procedure is `SQL SECURITY INVOKER`, so it can do what the caller could do in a query. Do not build it from untrusted input (see [Usage](usage.md)).
+- **Index files are not encrypted.** A `storage=file` index is written under the data directory (the plugin: `myvector_index_dir`) and contains the vectors and their keys. Protect it and back it up like the table data. A `storage=innodb` index is stored in InnoDB tables and is covered by whatever protects those.
+- **The quick start is not a production setup.** It uses a fixed, public password and publishes the MySQL port. Set your own passwords and restrict network access before you put real data in it.
+
+For what MyVector does not do, and the behaviours that differ between the plugin and the component, see [Known limitations](LIMITATIONS.md).
