@@ -53,6 +53,7 @@ my_service<SERVICE_TYPE(mysql_udf_metadata)>* h_udf_metadata_service = nullptr;
 #include "my_inttypes.h"
 #include "my_thread.h"
 #include "myvector.h"
+#include "myvector_log.h"
 
 MYSQL_PLUGIN gplugin;
 std::atomic<bool> shutdown_binlog_thread(false);
@@ -109,12 +110,17 @@ static void myvector_admin_privilege(bool add) {
         return;
     my_service<SERVICE_TYPE(dynamic_privilege_register)> reg("dynamic_privilege_register",
                                                              h_registry);
-    if (!reg.is_valid())
+    if (!add) {
+        if (reg.is_valid())
+            reg->unregister_privilege(MYVECTOR_ADMIN_PRIVILEGE,
+                                      strlen(MYVECTOR_ADMIN_PRIVILEGE));
         return;
-    if (add)
-        reg->register_privilege(MYVECTOR_ADMIN_PRIVILEGE, strlen(MYVECTOR_ADMIN_PRIVILEGE));
-    else
-        reg->unregister_privilege(MYVECTOR_ADMIN_PRIVILEGE, strlen(MYVECTOR_ADMIN_PRIVILEGE));
+    }
+    if (!reg.is_valid() ||
+        reg->register_privilege(MYVECTOR_ADMIN_PRIVILEGE, strlen(MYVECTOR_ADMIN_PRIVILEGE)))
+        MYVEC_LOG_WARN("The " MYVECTOR_ADMIN_PRIVILEGE
+                       " privilege could not be registered and cannot be granted."
+                       " Index administration needs SUPER.");
 }
 
 static int plugin_deinit(MYSQL_PLUGIN plugin_info) {

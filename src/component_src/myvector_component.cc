@@ -10,6 +10,7 @@
 #include "myvector_binlog_service.h"
 #include "myvector_index_store.h"
 #include "myvector_innodb_store.h"
+#include "myvector_log.h"
 #include "myvector_udf_service.h"
 #include <mysql/components/services/mysql_command_services.h>
 #ifdef MYVECTOR_HAS_EVENT_TRACKING_PARSE_SERVICE
@@ -88,9 +89,12 @@ static int myvector_component_init() {
 
   /* So that MYVECTOR_ADMIN can be granted. Registering it again is not an
      error. A failure only means it cannot be granted: SUPER still passes. */
-  if (mysql_service_dynamic_privilege_register)
-    mysql_service_dynamic_privilege_register->register_privilege(
-        MYVECTOR_ADMIN_PRIVILEGE, strlen(MYVECTOR_ADMIN_PRIVILEGE));
+  if (!mysql_service_dynamic_privilege_register ||
+      mysql_service_dynamic_privilege_register->register_privilege(
+          MYVECTOR_ADMIN_PRIVILEGE, strlen(MYVECTOR_ADMIN_PRIVILEGE)))
+    MYVEC_LOG_WARN("The " MYVECTOR_ADMIN_PRIVILEGE
+                   " privilege could not be registered and cannot be granted."
+                   " Index administration needs SUPER.");
 
   ret = myvector_component::s_udf_service.register_udfs(
       mysql_service_udf_registration);
