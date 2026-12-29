@@ -165,7 +165,9 @@ GRANT EXECUTE ON PROCEDURE mysql.MYVECTOR_INDEX_BUILD  TO 'app'@'%';
 GRANT EXECUTE ON PROCEDURE mysql.MYVECTOR_INDEX_STATUS TO 'app'@'%';
 ```
 
-The procedures call an internal function, `myvector_search_open_udf`. MySQL has no `EXECUTE` privilege for loadable functions, so the function checks the account it runs as: it needs the `MYVECTOR_ADMIN` privilege, or `SUPER`. Inside the procedures that account is their definer. An account that calls the function directly, or through a routine of its own, is refused:
+An account that was granted `EXECUTE` on `*.*` or on the `mysql` schema can already call all of them.
+
+The procedures call an internal function, `myvector_search_open_udf`. MySQL has no `EXECUTE` privilege for loadable functions, so the function checks the account it runs as: it needs the `MYVECTOR_ADMIN` privilege, or `SUPER`. Inside the procedures that account is their definer. An account that has neither privilege and calls the function directly, or through a routine of its own, is refused:
 
 ```text
 ERROR 1123 (HY000): Can't initialize function 'myvector_search_open_udf'; myvector_search_open_udf() requires the MYVECTOR_ADMIN privilege. Use the MYVECTOR_INDEX_* procedures.
@@ -175,6 +177,8 @@ ERROR 1123 (HY000): Can't initialize function 'myvector_search_open_udf'; myvect
 
 - the account that installed MyVector, if the procedures return the error above for everyone. That happens when that account has neither `SUPER` nor `MYVECTOR_ADMIN`; `root` has `SUPER`.
 - an account that calls `MYVECTOR_INDEX_MIGRATE`, which runs as its caller (below).
+
+`MYVECTOR_ADMIN` is an administrative privilege, not a narrower form of `EXECUTE`: an account that holds it (or `SUPER`) can call the function directly, for any action on any index of the server, without `EXECUTE` on a procedure. Grant it only to accounts you would let build and drop every index.
 
 Searching needs none of this.
 
