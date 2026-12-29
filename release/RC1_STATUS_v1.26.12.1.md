@@ -27,6 +27,8 @@ Gate policy: MySQL 26.10 is **blocking**, as for v1.26.12.
 - The same totals as on the commits of v1.26.12 and `v1.26.12-rc3`. The skips are the standing
   ones: `myvector_max_vector_dim` (plugin-only variable, and its DDL check on 8.4), two
   `myvector_construct` parser notes, crash injection (needs a debug build).
+- `scripts/test-index-admin-privilege.py` on the same three components (`mysql:8.4`, `mysql:9.7`,
+  `mysql:26.10`): passed on each.
 
 ## CI on `dbc1905`
 

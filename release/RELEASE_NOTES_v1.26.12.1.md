@@ -126,6 +126,10 @@ procedures were not installed by `root` or another account with `SUPER` needs on
   release (`mysql8.4.13`, `mysql8.4.13-component`, ...) now point to the images of this
   release. A container started from one of them before this release still runs v1.26.12: pull
   the image again and recreate the container.
+- They move with the final tag `v1.26.12.1`, not with a release candidate. The images of the
+  candidate `v1.26.12.1-rc1` have the fix under their own tags, the same names with
+  `-v1.26.12.1-rc1` at the end (`mysql8.4-v1.26.12.1-rc1`, `mysql9.7-component-v1.26.12.1-rc1`,
+  ...).
 - The archives and the `-v1.26.12-rc3` images of the `v1.26.12-rc3` prerelease do not have the
   security fix.
 
