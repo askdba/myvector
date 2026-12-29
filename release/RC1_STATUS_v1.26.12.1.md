@@ -160,7 +160,8 @@ image until this release. To stay on one MyVector release, use the digest.
 
 ### Smoke tests on the public tags (arm64)
 
-- `./scripts/smoke-published-images.sh`: all six images OK, pulled with the digests above.
+- `./scripts/smoke-published-images.sh`: all six images OK. It pulls by tag; each pull reported
+  the digest in the table above.
 - `./scripts/test-online-updates.sh ghcr.io/askdba/myvector:mysql8.4`: passed.
 - The checks of "The security fix on the published images" above, on the six public tags and
   on `latest`: all passed.
