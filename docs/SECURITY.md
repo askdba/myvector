@@ -8,7 +8,11 @@ A fix covers the builds that release ships, which are listed under [Platforms an
 
 ## Report a vulnerability privately
 
-Email the maintainer, [Alkin Tezuysal](mailto:alkin.tezuysal@gmail.com). Do not open a public issue, pull request or discussion that contains the details of a vulnerability or a working reproduction.
+Use GitHub's private vulnerability reporting: [open a report](https://github.com/askdba/myvector/security/advisories/new), or choose **Report a vulnerability** on the repository's **Security** tab. Only you and the maintainers can read the report, and the fix can be discussed and prepared there.
+
+If you cannot use GitHub for this, email the maintainer, [Alkin Tezuysal](mailto:alkin.tezuysal@gmail.com).
+
+Do not open a public issue, pull request or discussion that contains the details of a vulnerability or a working reproduction.
 
 Include:
 
@@ -18,7 +22,7 @@ Include:
 - what an attacker gains, and the steps to reproduce it;
 - the relevant configuration, without secrets.
 
-Remove passwords, the contents of `myvector.cnf`, and any data that is not yours to share. If you get no answer within a week, send the report again: it may not have arrived.
+Remove passwords, the contents of `myvector.cnf`, and any data that is not yours to share. If you get no answer within a week, write again, by the other channel if you can: the report may not have arrived.
 
 We may ask for a private reproduction, or ask you to test a patched build. Please keep the details private until a release with the fix is out. The release notes credit the reporter, unless you prefer otherwise.
 
@@ -48,8 +52,9 @@ The demo and benchmark sites (`demo.myvector.online`, `bench.myvector.online`) a
 
 MySQL's grants are the access control. MyVector adds SQL functions, stored procedures and a background connection to the server, and a deployment has to account for each:
 
-- **Search functions read the index, not the table.** `myvector_ann_set()` and the other search functions return keys and distances from an index without checking the caller's privileges on the indexed table. Anyone who can run them can learn which rows are near a vector they supply. Do not index a column whose neighbours must stay secret from other accounts of the same server.
-- **The index procedures act as the `myvector.cnf` user.** `MYVECTOR_INDEX_BUILD`, `_REFRESH`, `_LOAD`, `_STATUS` and `_DROP` reach the table through the connection configured in `myvector.cnf`, not with the caller's privileges. Grant `EXECUTE` on them only to accounts you trust to build and drop indexes, and give the configured user no more than it needs: `REPLICATION SLAVE`, `REPLICATION CLIENT`, and `SELECT` on the tables that have vector indexes (see [Online index updates](ONLINE_INDEX_UPDATES.md)). It does not need to be `root`.
+- **MyVector's SQL functions are open to every account.** MySQL has no `EXECUTE` privilege for loadable functions, so any account that can connect can call them. The exceptions, both on the component, are stopping the binlog listener and `MYVECTOR_INDEX_TAKEOVER`, which check the caller for `CONNECTION_ADMIN` and `REPLICATION_SLAVE_ADMIN`. Treat every account of the server as able to do what the next two points describe.
+- **Search reads the index, not the table.** `myvector_ann_set()` returns the keys of the rows nearest to a vector, from the index, without checking the caller's privileges on the indexed table. An account with no `SELECT` on the table can learn which keys are near a vector it supplies. Do not index a column whose neighbours must stay secret from other accounts of the same server.
+- **Index operations act as the `myvector.cnf` user, for any caller.** `MYVECTOR_INDEX_BUILD`, `_REFRESH`, `_LOAD`, `_STATUS` and `_DROP` reach the table through the connection configured in `myvector.cnf`, not with the caller's privileges. Withholding `EXECUTE` on the procedures does not restrict this: they call a function that can be called directly. So any account can build, reload or drop the index of a MyVector column, which costs server resources and can take search away, though it does not change table data. Give the configured user no more than it needs: `REPLICATION SLAVE`, `REPLICATION CLIENT`, and `SELECT` on the tables that have vector indexes (see [Online index updates](ONLINE_INDEX_UPDATES.md)). It does not need to be `root`.
 - **`myvector.cnf` holds a password in plain text.** MyVector refuses a file that is not mode `0600` or `0400`, or that the MySQL process user does not own (see [Configuration](CONFIGURATION.md#security-file-permissions)). Ownership is not checked when `mysqld` runs as root. Removing the file or making it unreadable does not reliably revoke the component's access: change the account's password or grants instead.
 - **`MYVECTOR_ANN_FILTERED` runs its predicate as the caller.** The predicate is SQL text and the procedure is `SQL SECURITY INVOKER`, so it can do what the caller could do in a query. Do not build it from untrusted input (see [Usage](usage.md)).
 - **Index files are not encrypted.** A `storage=file` index is written under the data directory (the plugin: `myvector_index_dir`) and contains the vectors and their keys. Protect it and back it up like the table data. A `storage=innodb` index is stored in InnoDB tables and is covered by whatever protects those.
