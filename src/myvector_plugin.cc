@@ -24,7 +24,10 @@
 #include <mysql.h>
 #include <mysql/components/component_implementation.h>
 #include <mysql/components/my_service.h>
+#include <mysql/components/services/dynamic_privilege.h>
+#include <mysql/components/services/mysql_current_thread_reader.h>
 #include <mysql/components/services/mysql_string.h>
+#include <mysql/components/services/security_context.h>
 #include <mysql/components/services/udf_metadata.h>
 #include <mysql/plugin.h>
 #include <mysql/plugin_audit.h>
@@ -59,6 +62,61 @@ void myvector_binlog_loop(int id);
 
 static std::thread* binlog_thread = nullptr;
 
+/* See myvector.h. The services are taken from the registry for each call, not
+ * kept from plugin_init: the UDFs are created with CREATE FUNCTION ... SONAME
+ * and can be called while the plugin itself is not installed. An index
+ * operation is rare and long, so the lookups do not matter. */
+bool myvector_caller_is_index_admin() {
+    SERVICE_TYPE(registry)* reg = mysql_plugin_registry_acquire();
+    if (!reg)
+        return false;
+    bool allowed = false;
+    {
+        my_service<SERVICE_TYPE(mysql_current_thread_reader)> thread_reader(
+            "mysql_current_thread_reader", reg);
+        my_service<SERVICE_TYPE(mysql_thd_security_context)> thd_context(
+            "mysql_thd_security_context", reg);
+        my_service<SERVICE_TYPE(global_grants_check)> grants("global_grants_check", reg);
+        my_service<SERVICE_TYPE(mysql_security_context_options)> options(
+            "mysql_security_context_options", reg);
+        MYSQL_THD thd = nullptr;
+        Security_context_handle ctx = nullptr;
+        if (thread_reader.is_valid() && thd_context.is_valid() && !thread_reader->get(&thd) &&
+            thd && !thd_context->get(thd, &ctx) && ctx) {
+            if (grants.is_valid() &&
+                grants->has_global_grant(ctx, MYVECTOR_ADMIN_PRIVILEGE,
+                                         strlen(MYVECTOR_ADMIN_PRIVILEGE))) {
+                allowed = true;
+            } else {
+                /* SUPER, as for the server's own administrative functions: an
+                 * account granted ALL before MYVECTOR_ADMIN existed does not
+                 * hold the new privilege, and the definer of the procedures
+                 * is usually such an account. */
+                bool is_super = false;
+                allowed = options.is_valid() &&
+                          !options->get(ctx, "privilege_super", &is_super) && is_super;
+            }
+        }
+    } /* the services are released before the registry */
+    mysql_plugin_registry_release(reg);
+    return allowed;
+}
+
+/* So that MYVECTOR_ADMIN can be granted. Registering it again is not an error.
+ * A failure only means it cannot be granted: SUPER still passes. */
+static void myvector_admin_privilege(bool add) {
+    if (!h_registry)
+        return;
+    my_service<SERVICE_TYPE(dynamic_privilege_register)> reg("dynamic_privilege_register",
+                                                             h_registry);
+    if (!reg.is_valid())
+        return;
+    if (add)
+        reg->register_privilege(MYVECTOR_ADMIN_PRIVILEGE, strlen(MYVECTOR_ADMIN_PRIVILEGE));
+    else
+        reg->unregister_privilege(MYVECTOR_ADMIN_PRIVILEGE, strlen(MYVECTOR_ADMIN_PRIVILEGE));
+}
+
 static int plugin_deinit(MYSQL_PLUGIN plugin_info) {
     (void)plugin_info;
     shutdown_binlog_thread.store(true);
@@ -68,6 +126,9 @@ static int plugin_deinit(MYSQL_PLUGIN plugin_info) {
         binlog_thread = nullptr;
     }
 
+    /* Grants of MYVECTOR_ADMIN stay in mysql.global_grants and apply again
+     * when the plugin is installed again. */
+    myvector_admin_privilege(false);
     delete h_udf_metadata_service;
     if (h_registry)
         mysql_plugin_registry_release(h_registry);
@@ -82,6 +143,7 @@ static int plugin_init(MYSQL_PLUGIN plugin_info) {
     h_registry = mysql_plugin_registry_acquire();
     h_udf_metadata_service = new my_service<SERVICE_TYPE(mysql_udf_metadata)>(
         "mysql_udf_metadata", h_registry);
+    myvector_admin_privilege(true);
 
     binlog_thread = new std::thread(myvector_binlog_loop, 5);
     return 0; /* success */

@@ -6187,6 +6187,18 @@ PLUGIN_EXPORT double myvector_distance(UDF_INIT* initid,
 
 PLUGIN_EXPORT void myvector_distance_deinit(UDF_INIT* initid) {}
 
+/* See myvector.h. The message fits the buffer MySQL gives a UDF's init
+ * function (MYSQL_ERRMSG_SIZE bytes). */
+bool myvector_refuse_index_admin_udf(const char* udf_name, char* message) {
+    if (myvector_caller_is_index_admin())
+        return false;
+    snprintf(message, MYSQL_ERRMSG_SIZE,
+             "%s() requires the " MYVECTOR_ADMIN_PRIVILEGE
+             " privilege. Use the MYVECTOR_INDEX_* procedures.",
+             udf_name);
+    return true;
+}
+
 /* myvector_search_open_udf returns index status and messages that can be
  * longer than MySQL's 255-byte UDF result buffer (the status grew with the
  * online skip counts, #205), so it writes to its own MYVECTOR_BUFF_SIZE buffer,
@@ -6198,6 +6210,12 @@ PLUGIN_EXPORT bool myvector_search_open_udf_init(UDF_INIT* initid,
         strcpy(message, "Incorrect arguments to MyVector internal UDF.");
         return true;
     }
+    /* Every action: build, refresh, load, save, drop and the moves change the
+     * index, and status describes a table the caller may have no access to.
+     * The work runs through the myvector.cnf connection, so the caller's own
+     * table privileges are never consulted (#387). */
+    if (myvector_refuse_index_admin_udf("myvector_search_open_udf", message))
+        return true;
     initid->ptr = static_cast<char*>(malloc(MYVECTOR_BUFF_SIZE));
     if (!initid->ptr) {
         strcpy(message, "MyVector: out of memory.");
@@ -6711,6 +6729,10 @@ PLUGIN_EXPORT bool myvector_search_save_udf_init(UDF_INIT* initid,
         strcpy(message, "Incorrect arguments to MyVector internal UDF.");
         return true;
     }
+    /* Not created by the install scripts, but exported: whoever creates it
+     * with CREATE FUNCTION ... SONAME makes it callable by every account. */
+    if (myvector_refuse_index_admin_udf("myvector_search_save_udf", message))
+        return true;
     return false;
 }
 
@@ -6755,6 +6777,11 @@ PLUGIN_EXPORT bool myvector_search_add_row_udf_init(UDF_INIT* initid,
      * (review of audit run-1, Slice 3: PR #234). */
     if (args->arg_count >= 4)
         args->arg_type[3] = STRING_RESULT;
+
+    /* Exported but not created by the install scripts, like
+     * myvector_search_save_udf: it adds a row to an open index. */
+    if (myvector_refuse_index_admin_udf("myvector_search_add_row_udf", message))
+        return true;
 
     char* vecid = args->args[0];
     char* details = args->args[1];

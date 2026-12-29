@@ -78,7 +78,11 @@ CREATE FUNCTION myvector_is_valid RETURNS INTEGER  SONAME 'myvector.so';
 -- This function is used in the SELECT list when a MYVECTOR_IS_ANN query is run
 CREATE FUNCTION myvector_row_distance  RETURNS REAL   SONAME 'myvector.so';
 
--- myvector_search_open_udf() - internal function, not for direct use
+-- myvector_search_open_udf() - internal function, not for direct use.
+-- It requires MYVECTOR_ADMIN or SUPER of the account it runs as (#387). The
+-- MYVECTOR_INDEX_* procedures below are SQL SECURITY DEFINER (the default):
+-- they run as the account that runs this script, so EXECUTE on one of them
+-- is what lets another account use it.
 CREATE FUNCTION myvector_search_open_udf RETURNS STRING  SONAME 'myvector.so';
 
 DROP PROCEDURE IF EXISTS MYVECTOR_INDEX_BUILD;
