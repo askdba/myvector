@@ -10,6 +10,7 @@
 #include "myvector_binlog_service.h"
 #include "myvector_index_store.h"
 #include "myvector_innodb_store.h"
+#include "myvector_log.h"
 #include "myvector_udf_service.h"
 #include <mysql/components/services/mysql_command_services.h>
 #ifdef MYVECTOR_HAS_EVENT_TRACKING_PARSE_SERVICE
@@ -22,6 +23,8 @@ REQUIRES_SERVICE_PLACEHOLDER(mysql_udf_metadata);
 REQUIRES_SERVICE_PLACEHOLDER(mysql_current_thread_reader);
 REQUIRES_SERVICE_PLACEHOLDER(mysql_thd_security_context);
 REQUIRES_SERVICE_PLACEHOLDER(global_grants_check);
+REQUIRES_SERVICE_PLACEHOLDER(dynamic_privilege_register);
+REQUIRES_SERVICE_PLACEHOLDER(mysql_security_context_options);
 REQUIRES_SERVICE_PLACEHOLDER(mysql_runtime_error);
 /* Defined in myvector_innodb_store.cc, which uses them. */
 extern REQUIRES_SERVICE_PLACEHOLDER(mysql_command_factory);
@@ -50,6 +53,30 @@ bool myvector_current_user_has_global_grant(const char* priv) {
                                                              strlen(priv));
 }
 
+/* See myvector.h. */
+bool myvector_caller_is_index_admin() {
+  MYSQL_THD thd = nullptr;
+  Security_context_handle ctx = nullptr;
+  if (!mysql_service_mysql_current_thread_reader ||
+      !mysql_service_mysql_thd_security_context)
+    return false;
+  if (mysql_service_mysql_current_thread_reader->get(&thd) || !thd) return false;
+  if (mysql_service_mysql_thd_security_context->get(thd, &ctx) || !ctx)
+    return false;
+  if (mysql_service_global_grants_check &&
+      mysql_service_global_grants_check->has_global_grant(
+          ctx, MYVECTOR_ADMIN_PRIVILEGE, strlen(MYVECTOR_ADMIN_PRIVILEGE)))
+    return true;
+  /* SUPER, as for the server's own administrative functions: an account
+     granted ALL before MYVECTOR_ADMIN existed does not hold the new
+     privilege, and the definer of the procedures is usually such an account. */
+  bool is_super = false;
+  return mysql_service_mysql_security_context_options &&
+         !mysql_service_mysql_security_context_options->get(
+             ctx, "privilege_super", &is_super) &&
+         is_super;
+}
+
 static int myvector_component_init() {
   int ret = 0;
   bool udfs_registered = false;
@@ -59,6 +86,15 @@ static int myvector_component_init() {
   }
 
   myvector_component_udf_metadata = mysql_service_mysql_udf_metadata;
+
+  /* So that MYVECTOR_ADMIN can be granted. Registering it again is not an
+     error. A failure only means it cannot be granted: SUPER still passes. */
+  if (!mysql_service_dynamic_privilege_register ||
+      mysql_service_dynamic_privilege_register->register_privilege(
+          MYVECTOR_ADMIN_PRIVILEGE, strlen(MYVECTOR_ADMIN_PRIVILEGE)))
+    MYVEC_LOG_WARN("The " MYVECTOR_ADMIN_PRIVILEGE
+                   " privilege could not be registered and cannot be granted."
+                   " Index administration needs SUPER.");
 
   ret = myvector_component::s_udf_service.register_udfs(
       mysql_service_udf_registration);
@@ -123,6 +159,11 @@ static int myvector_component_deinit() {
   myvector_set_index_store(nullptr);
   myvector_store::stop();
   myvector_component_udf_metadata = nullptr;
+  /* Grants of MYVECTOR_ADMIN stay in mysql.global_grants and apply again when
+     the component is installed again. */
+  if (mysql_service_dynamic_privilege_register)
+    mysql_service_dynamic_privilege_register->unregister_privilege(
+        MYVECTOR_ADMIN_PRIVILEGE, strlen(MYVECTOR_ADMIN_PRIVILEGE));
   return ret;
 }
 
@@ -154,6 +195,8 @@ REQUIRES_SERVICE(mysql_udf_metadata),
 REQUIRES_SERVICE(mysql_current_thread_reader),
 REQUIRES_SERVICE(mysql_thd_security_context),
 REQUIRES_SERVICE(global_grants_check),
+REQUIRES_SERVICE(dynamic_privilege_register),
+REQUIRES_SERVICE(mysql_security_context_options),
 REQUIRES_SERVICE(mysql_runtime_error),
 REQUIRES_SERVICE(mysql_command_factory),
 REQUIRES_SERVICE(mysql_command_options),

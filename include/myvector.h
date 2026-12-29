@@ -501,6 +501,23 @@ private:
     AbstractVectorIndex* m_index{nullptr};
 };
 
+/* The dynamic privilege that allows index administration from SQL (#387).
+ * Registered when the plugin or the component starts. */
+#define MYVECTOR_ADMIN_PRIVILEGE "MYVECTOR_ADMIN"
+
+/* True if the account the calling statement runs as holds MYVECTOR_ADMIN, or
+ * SUPER. Inside a stored program with SQL SECURITY DEFINER that account is the
+ * definer, so a MYVECTOR_INDEX_* procedure passes for whoever may EXECUTE it;
+ * a direct call of the function is checked as the caller. False when it cannot
+ * be determined. Defined once per build: myvector_plugin.cc (plugin) and
+ * component_src/myvector_component.cc (component). */
+bool myvector_caller_is_index_admin();
+
+/* For the *_init function of a UDF that builds, loads, changes or drops an
+ * index: true, with the error in message, if the caller may not. MySQL has no
+ * EXECUTE privilege for loadable functions, so each one checks for itself. */
+bool myvector_refuse_index_admin_udf(const char* udf_name, char* message);
+
 extern long myvector_index_bg_threads;
 extern long myvector_feature_level;
 extern char* myvector_config_file;

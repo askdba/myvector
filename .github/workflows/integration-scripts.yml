@@ -15,6 +15,10 @@
 #                                       path traversal in index build/governance
 #                                       are closed, ordinary workflow unaffected
 #                                       (audit run-1)
+#   scripts/test-index-admin-privilege.py  the function behind the index
+#                                       procedures needs MYVECTOR_ADMIN or SUPER
+#                                       of the account it runs as; EXECUTE on a
+#                                       procedure is enough to use it (#387)
 #   scripts/test-udf-input-validation.py  myvector_construct/_bv stack and heap
 #                                       overflows, an undersized myvector_ann_set
 #                                       query vector, and an undersized vector
@@ -188,7 +192,8 @@ jobs:
                    "test-ef-search.py" "test-online-updates-idle.py" \
                    "test-online-dml.py" "test-online-dml.py --key-type bigint" \
                    "test-distance-udf.py" "test-crash-regressions.py" \
-                   "test-index-governance.py" "test-udf-input-validation.py" \
+                   "test-index-governance.py" "test-index-admin-privilege.py" \
+                   "test-udf-input-validation.py" \
                    "test-hnsw-loader-hardening.py" "test-ef-search-clamp.py" \
                    "test-unloaded-index.py" "test-stale-index-overflow.py" \
                    "test-innodb-storage.py" "test-innodb-online.py" \

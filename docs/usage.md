@@ -156,6 +156,32 @@ CALL mysql.myvector_index_load('database.table.column');
 
 If the index has no saved files, the load returns `ERROR: no saved index ...` and leaves the index in memory as it is. If the files exist but can't be read, it returns `ERROR: ... could not be loaded ...` and the index stays unloaded until a later load succeeds (once the files can be read) or it is rebuilt. Searching an index that isn't loaded fails with "Vector index is not loaded." A load or build waits for searches on that index to finish before it replaces the index's graph, and searches wait while the graph is replaced. A build then fills the new graph while searches run, so searches during a build can return partial or empty results until it finishes.
 
+### Who can manage an index
+
+The index procedures (`MYVECTOR_INDEX_BUILD`, `_REFRESH`, `_LOAD`, `_STATUS`, `_DROP`) run as the account that installed MyVector (they are `SQL SECURITY DEFINER`), and do their work through the connection in `myvector.cnf`. They do not check the caller's privileges on the table. An account can use a procedure if it has `EXECUTE` on it, and then for every MyVector column of the server:
+
+```sql
+GRANT EXECUTE ON PROCEDURE mysql.MYVECTOR_INDEX_BUILD  TO 'app'@'%';
+GRANT EXECUTE ON PROCEDURE mysql.MYVECTOR_INDEX_STATUS TO 'app'@'%';
+```
+
+An account that was granted `EXECUTE` on `*.*` or on the `mysql` schema can already call all of them.
+
+The procedures call an internal function, `myvector_search_open_udf`. MySQL has no `EXECUTE` privilege for loadable functions, so the function checks the account it runs as: it needs the `MYVECTOR_ADMIN` privilege, or `SUPER`. Inside the procedures that account is their definer. An account that has neither privilege and calls the function directly, or through a routine of its own, is refused:
+
+```text
+ERROR 1123 (HY000): Can't initialize function 'myvector_search_open_udf'; myvector_search_open_udf() requires the MYVECTOR_ADMIN privilege. Use the MYVECTOR_INDEX_* procedures.
+```
+
+`MYVECTOR_ADMIN` is a dynamic privilege that MyVector registers when it is installed. Grant it with `GRANT MYVECTOR_ADMIN ON *.* TO ...` to:
+
+- the account that installed MyVector, if the procedures return the error above for everyone. That happens when that account has neither `SUPER` nor `MYVECTOR_ADMIN`; `root` has `SUPER`.
+- an account that calls `MYVECTOR_INDEX_MIGRATE`, which runs as its caller (below).
+
+`MYVECTOR_ADMIN` is an administrative privilege, not a narrower form of `EXECUTE`: an account that holds it (or `SUPER`) can call the function directly, for any action on any index of the server, without `EXECUTE` on a procedure. Grant it only to accounts you would let build and drop every index.
+
+Searching needs none of this.
+
 ## Storing an index in InnoDB (storage=innodb)
 
 Add `storage=innodb` to an HNSW column's options to keep the index in InnoDB tables (schema `myvector`) instead of files in `myvector_index_dir`. The index is then saved with the server's data, crash-safe and included in physical and logical backups.
@@ -253,7 +279,7 @@ Not available in this mode yet: Group Replication. A server that is a member of 
 
 `CALL mysql.MYVECTOR_INDEX_MIGRATE('db.table.column', 'innodb')` moves an existing index into InnoDB without rebuilding it; `'file'` moves it back. The procedure saves the index to the new storage, changes `storage=` in the column comment with an `ALTER TABLE` run as the caller, and then removes the old copy. Searches continue while it runs. Online updates wait while the index is saved, about as long as a build's save takes.
 
-The caller needs the `ALTER` privilege on the table. Moving to InnoDB has the requirements listed above. For an online index the binlog listener must be running. While a build of the index is running, a move is refused (`a build of this index is running on this server; try again when it has ended`), with or without replicated mode.
+The caller needs the `ALTER` privilege on the table and, because the procedure runs as its caller, the `MYVECTOR_ADMIN` privilege (see [Who can manage an index](#who-can-manage-an-index)). Moving to InnoDB has the requirements listed above. For an online index the binlog listener must be running. While a build of the index is running, a move is refused (`a build of this index is running on this server; try again when it has ended`), with or without replicated mode.
 
 If the procedure or the server stops part-way, call the procedure again with the same arguments; it continues from the step it reached. After a restart the index is loaded from the copy that is complete.
 
