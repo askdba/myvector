@@ -253,6 +253,9 @@ All tags are published for `linux/amd64` and `linux/arm64`.
 
 `ghcr.io/askdba/myvector:mysql26.7` (the component for the earlier Innovation
 release) still exists but is no longer built: it stays at v1.26.9. Use `mysql26.10`.
+`ghcr.io/askdba/myvector:mysql9.0` (MySQL 9.0.1, `linux/amd64` only, built in January
+2026) still exists too and is not maintained: MySQL 9.0 is no longer built or tested.
+Use `mysql9.7`.
 
 Each component image is based on the exact MySQL release its component was built
 against: a component built for one patch release can crash another (an 8.4.8 build
