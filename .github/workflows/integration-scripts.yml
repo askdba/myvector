@@ -51,6 +51,9 @@
 #                                       checkpoint) keeps every row (#325)
 #   scripts/test-cosine-zero-vector.py a cosine index holds no zero vector,
 #                                       from a build or from an online insert (#334)
+#   scripts/test-ddl-dist-per-type.py  the MYVECTOR(...) DDL accepts each index
+#                                       type's own dist values and refuses the
+#                                       others, e.g. dist=IP on HNSW (#381)
 #   scripts/test-innodb-online.py      online=Y indexes with storage=innodb
 #                                       (RFC-005 Phase 1b): binlog updates, timer
 #                                       checkpoints of changed chunks, restart and
@@ -198,6 +201,7 @@ jobs:
                    "test-unloaded-index.py" "test-stale-index-overflow.py" \
                    "test-innodb-storage.py" "test-innodb-online.py" \
                    "test-online-restart-cycles.py" "test-cosine-zero-vector.py" \
+                   "test-ddl-dist-per-type.py" \
                    "test-knn-online.py" "test-innodb-migrate.py" \
                    "test-innodb-replicated.py" "test-innodb-takeover.py" \
                    "test-innodb-migrate-replicated.py" \

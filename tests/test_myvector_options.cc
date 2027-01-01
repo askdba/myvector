@@ -148,6 +148,41 @@ int main() {
         CHECK_TRUE(o.getIntOption("zz", 7, &ok) == 7 && ok, "getIntOption: missing uses the default");
     }
 
+    {
+        // dist= per index type (#381): the MYVECTOR(...) DDL accepts only a metric
+        // the index type acts on. dist=IP on HNSW used to pass and build L2.
+        CHECK_EQ(MyVectorDistValuesText("KNN"), "L2, Euclidean, Cosine or IP", "dist list: KNN");
+        CHECK_EQ(MyVectorDistValuesText("HNSW"), "L2, Euclidean, Cosine, CosineNorm or Angular",
+                 "dist list: HNSW");
+        CHECK_EQ(MyVectorDistValuesText("HNSW_BV"), "Hamming", "dist list: HNSW_BV");
+        CHECK_EQ(MyVectorDistValuesText("IVF"), "", "dist list: unknown type");
+        CHECK_TRUE(MyVectorDistSupported("KNN", "IP") && MyVectorDistSupported("KNN", "ip") &&
+                       MyVectorDistSupported("KNN", "l2") && MyVectorDistSupported("KNN", "COSINE") &&
+                       MyVectorDistSupported("KNN", "euclidean"),
+                   "dist: KNN accepts L2, Euclidean, Cosine, IP in any case");
+        CHECK_TRUE(!MyVectorDistSupported("KNN", "CosineNorm") &&
+                       !MyVectorDistSupported("KNN", "Angular") &&
+                       !MyVectorDistSupported("KNN", "Hamming"),
+                   "dist: KNN refuses CosineNorm, Angular, Hamming");
+        CHECK_TRUE(MyVectorDistSupported("HNSW", "L2") && MyVectorDistSupported("HNSW", "Euclidean") &&
+                       MyVectorDistSupported("HNSW", "cosine") &&
+                       MyVectorDistSupported("HNSW", "cosinenorm") &&
+                       MyVectorDistSupported("HNSW", "ANGULAR"),
+                   "dist: HNSW accepts L2, Euclidean, Cosine, CosineNorm, Angular in any case");
+        CHECK_TRUE(!MyVectorDistSupported("HNSW", "IP") && !MyVectorDistSupported("HNSW", "ip") &&
+                       !MyVectorDistSupported("HNSW", "Hamming"),
+                   "dist: HNSW refuses IP and Hamming");
+        CHECK_TRUE(MyVectorDistSupported("HNSW_BV", "Hamming") &&
+                       MyVectorDistSupported("HNSW_BV", "hamming"),
+                   "dist: HNSW_BV accepts Hamming in any case");
+        CHECK_TRUE(!MyVectorDistSupported("HNSW_BV", "L2") && !MyVectorDistSupported("HNSW_BV", "Cosine") &&
+                       !MyVectorDistSupported("HNSW_BV", "IP"),
+                   "dist: HNSW_BV refuses L2, Cosine, IP");
+        CHECK_TRUE(!MyVectorDistSupported("HNSW", "") && !MyVectorDistSupported("HNSW", "L") &&
+                       !MyVectorDistSupported("HNSW", "L22") && !MyVectorDistSupported("IVF", "L2"),
+                   "dist: empty, prefix, longer value and unknown type are refused");
+    }
+
     if (failures) {
         std::printf("\n%d check(s) failed\n", failures);
         return 1;
