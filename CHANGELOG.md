@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The component reads `myvector.cnf` one option per line** ([#379](https://github.com/askdba/myvector/issues/379)). It joined the lines with commas and parsed them like a column's `MYVECTOR(...)` options, so a line with an empty value (`myvector_socket=`) silently ended the parsing and every option after it was ignored, a `|` in a value discarded all options before it (the user name included), and a `,` split the value: a password with either character could not be used. The component now uses the plugin's rules: the line is split at its first `=`, the rest is the value with any character in it, empty values are allowed, spaces and tabs around key and value are dropped, lines that start with `#` or have no `=` are skipped, the last of two lines with the same key counts, and unknown keys are ignored. CRLF line ends still work on the component. The options of a `MYVECTOR(...)` column are parsed as before. See [Configuration](docs/CONFIGURATION.md#configuration-options). `tests/test_myvector_options.cc` covers the rules.
+
 ## [1.26.12.1] - 2026-12-29
 
 ### Security

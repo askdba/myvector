@@ -1513,20 +1513,17 @@ void readConfigFile(const char* config_file) {
     }
     content.resize(n > 0 ? (size_t)n : 0);
 
-    /* Convert newline-separated key=value lines into comma-separated form
-       for MyVectorOptions, skipping comment lines. */
-    std::string info;
-    std::istringstream ss(content);
-    std::string line;
-    while (std::getline(ss, line)) {
-        if (line.empty() || line[0] == '#')
-            continue;
-        if (!info.empty())
-            info += ",";
-        info += line;
+    /* One option per line, by the plugin's rules (parseConfigFileText): an
+     * empty value is an option like any other, and a value may hold any
+     * character, ',' and '|' included (#379). The lines used to be joined with
+     * commas and parsed as a column's MYVECTOR(...) options, which stopped at
+     * the first empty value and split a value at ',' and '|'. */
+    MyVectorOptions vo("");
+    for (auto& kv : parseConfigFileText(content)) {
+        vo.setOption(kv.first, kv.second);
+        secure_zero_string(kv.second);
     }
-
-    MyVectorOptions vo(info);
+    secure_zero_string(content);
 
     g_conn_config.user_id = vo.getOption("myvector_user_id");
     g_conn_config.password = vo.getOption("myvector_user_password");

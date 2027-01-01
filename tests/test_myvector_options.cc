@@ -148,6 +148,49 @@ int main() {
         CHECK_TRUE(o.getIntOption("zz", 7, &ok) == 7 && ok, "getIntOption: missing uses the default");
     }
 
+    {
+        // parseConfigFileText: myvector.cnf, one option per line (#379). The
+        // component used to join the lines with commas and parse them as
+        // column options: an empty value ended the parsing, a '|' dropped
+        // everything before it and a ',' split the value.
+        auto get = [](const std::string& text, const char* key) {
+            std::string found = "<missing>";
+            for (auto& kv : parseConfigFileText(text))
+                if (kv.first == key)
+                    found = kv.second;  // the last one wins
+            return found;
+        };
+        const std::string f =
+            "# a comment, with = in it\n"
+            "\n"
+            "myvector_socket=\n"
+            "  myvector_host = 127.0.0.1\t\n"
+            "not an option\n"
+            "myvector_user_id=first\n"
+            "myvector_user_id=app\n"
+            "myvector_user_password=a|b,c=d #e  f\n"
+            "=no key\n"
+            "unknown_key=x\n"
+            "myvector_port=3306";
+        CHECK_EQ(get(f, "myvector_socket"), "", "cnf: an empty value is an option");
+        CHECK_EQ(get(f, "myvector_host"), "127.0.0.1",
+                 "cnf: options after an empty value; spaces and tabs around key and value");
+        CHECK_EQ(get(f, "myvector_user_id"), "app", "cnf: a key given twice keeps the last value");
+        CHECK_EQ(get(f, "myvector_user_password"), "a|b,c=d #e  f",
+                 "cnf: '|', ',', '=', '#' and inner spaces stay in a value");
+        CHECK_EQ(get(f, "myvector_port"), "3306", "cnf: last line without a line end");
+        CHECK_EQ(get(f, "unknown_key"), "x", "cnf: an unknown key is returned (and ignored by the reader)");
+        CHECK_TRUE(parseConfigFileText(f).size() == 7,
+                   "cnf: comment, empty line, line without '=' and empty key are skipped");
+        CHECK_EQ(get("myvector_user_password=p|q\r\nmyvector_host=h\r\n", "myvector_user_password"),
+                 "p|q", "cnf: the CR of a CRLF line end is dropped");
+        CHECK_EQ(get("myvector_host=h\r\nmyvector_socket=\r\n", "myvector_socket"), "",
+                 "cnf: CRLF after an empty value");
+        CHECK_EQ(get(" # indented=comment\n", "# indented"), "comment",
+                 "cnf: only a '#' in the first column starts a comment (as on the plugin)");
+        CHECK_TRUE(parseConfigFileText("").empty(), "cnf: an empty file has no options");
+    }
+
     if (failures) {
         std::printf("\n%d check(s) failed\n", failures);
         return 1;

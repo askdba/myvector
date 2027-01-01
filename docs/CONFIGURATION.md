@@ -45,11 +45,16 @@ sudo -u mysql nano /etc/myvector.cnf
 
 ## Configuration Options
 
-All options use `key=value` format, one per line. Lines starting with `#` are comments. The component parses the file differently from the plugin, with three consequences there:
+All options use `key=value` format, one per line. The plugin and the component read the file by the same rules:
 
-- A value (a password, for one) cannot contain a comma: the line is split at it.
-- A value cannot contain `|`: everything before the first `|` in the file is discarded, the user name included.
-- Do not write an option with an empty value (`myvector_socket=`): parsing stops at that line, and every option after it is ignored. Leave an unused option out instead. The plugin accepts empty values.
+- A line is split at its first `=`. The value is the rest of the line and may contain any character: `,`, `|`, `=`, `#` and spaces inside it are part of the value. There is no quoting and no comment at the end of a line.
+- Spaces and tabs around the key and around the value are dropped.
+- An empty value (`myvector_socket=`) is allowed and means the same as leaving the option out.
+- A line whose first character is `#` is a comment. Empty lines and lines without `=` are skipped.
+- If a key is given twice, the last line counts. Keys that MyVector does not know are ignored.
+- Line ends: the component accepts LF and CRLF. The plugin accepts LF only (with CRLF the carriage return becomes part of each value).
+
+Up to v1.26.12.1 the component read the file differently: an empty value ended the parsing, so that every option after it was ignored, a `|` in a value discarded all options before it, and a `,` split the value ([#379](https://github.com/askdba/myvector/issues/379)).
 
 | Option | Required | Default | Description |
 |--------|----------|---------|-------------|
@@ -80,7 +85,7 @@ All options use `key=value` format, one per line. Lines starting with `#` are co
 ### Connection Mode
 
 - **Socket:** Set `myvector_socket` (e.g. `/tmp/mysql.sock`). `myvector_host` and `myvector_port` are ignored.
-- **TCP:** Set `myvector_host` and optionally `myvector_port` (default 3306). Leave `myvector_socket` out (on the component a line `myvector_socket=` with no value stops the parsing, see above).
+- **TCP:** Set `myvector_host` and optionally `myvector_port` (default 3306). Leave `myvector_socket` out or empty.
 
 ## Examples
 
