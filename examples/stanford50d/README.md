@@ -11,7 +11,9 @@ mysql> source create.sql
 
 mysql> source insert50d.sql
 
-# Note that buildindex.sql will need editing to specify the exact database/table
+# buildindex.sql and search.sql name the database 'test' (in 'test.words50d.wordvec');
+# to use another one, change it in both, and in the ANN query shown below.
+# The index build over the 400,000 words takes several minutes.
 mysql> source buildindex.sql
 ```
 
@@ -46,7 +48,7 @@ mysql> select myvector_distance(
 -- Display 10 words "nearest" (or similar) to 'harvard'
 mysql> select word
     -> from words50d
-    -> where myvector_is_ann(
+    -> where MYVECTOR_IS_ANN(
     ->   'test.words50d.wordvec',
     ->   'wordid',
     ->   myvector_construct(concat(

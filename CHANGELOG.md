@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **`MYVECTOR_INDEX_TAKEOVER` no longer points to a procedure that does not exist** (#383). For an online index on a server whose binlog listener is not running, its line ended `(see the error log, and MYVECTOR_BINLOG_STATUS)`; there is no `MYVECTOR_BINLOG_STATUS`. The line is now `needs MYVECTOR_INDEX_BUILD: online index updates are off on this server: the binlog listener is not running (the error log says why)`. `scripts/test-innodb-takeover.py` has a new case, T10, with a listener that cannot log in. Component only.
+- **The Stanford 50d example runs as written** ([#382](https://github.com/askdba/myvector/issues/382)). `examples/stanford50d/search.sql` and the README next to it wrote `myvector_is_ann(` in lower case, which the query rewrite does not match, so the ANN query failed with `FUNCTION test.myvector_is_ann does not exist`; they now use `MYVECTOR_IS_ANN(`. `examples/stanford50d/buildindex.sql` had its only statement commented out and built no index; it now calls `mysql.myvector_index_build` for `test.words50d.wordvec`. `CONTRIBUTING.md` no longer works around either.
 
 ## [1.26.12.1] - 2026-12-29
 

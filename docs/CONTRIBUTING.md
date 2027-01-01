@@ -97,11 +97,8 @@ make
 cd /path/to/myvector
 mysql -u root -p test < examples/stanford50d/create.sql
 gunzip -c examples/stanford50d/insert50d.sql.gz | mysql -u root -p test
-mysql -u root -p test -e "CALL mysql.myvector_index_build('test.words50d.wordvec', 'wordid');"
-# --force: the script's ANN query is written as lower-case myvector_is_ann(...),
-# which the query rewrite does not match (it needs MYVECTOR_IS_ANN), so that one
-# statement fails with "FUNCTION test.myvector_is_ann does not exist".
-mysql -u root -p --force test < examples/stanford50d/search.sql
+mysql -u root -p test < examples/stanford50d/buildindex.sql
+mysql -u root -p test < examples/stanford50d/search.sql
 ```
 
 **Test Checklist:**
