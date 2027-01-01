@@ -41,7 +41,7 @@ ERROR: No connection settings for the index request: the config file myvector.cn
 ERROR: No connection settings for the index request: the config file myvector.cnf cannot be opened (errno 13).
 ```
 
-Up to v1.26.12.1 the component connected with the user and host of an earlier read in these cases. The binlog listener is different: it reads the file once, when the component starts, and keeps those settings for its session and its reconnections until the component or the server is restarted. Removing the file therefore stops index builds at once, but not a listener that is already running: to revoke its access, change the account's password or grants, and restart the server.
+Up to v1.26.12.1 the component connected with the user and host of an earlier read in these cases. The binlog listener is different: it reads the file once, when the component starts, and keeps those settings for its session and its reconnections until the component or the server is restarted. Removing the file therefore stops index builds at once, but not a listener that is already running: to revoke its access, change the account's password or grants, and restart the server. One thing the running listener does read the file for: the first time it sees row changes for a table, it looks up that table's online vector columns over a connection of its own. While the file is missing or refused that lookup fails, the error log says so (`the columns of <db>.<table> cannot be looked up for online index updates`), and the table's changes are not applied until the server is restarted or the index is built again. Rows changed meanwhile are missing from the index either way, so build it again once the file is back.
 
 **Example:**
 
