@@ -30,6 +30,11 @@ against an exact search.
   T9. A listener that has not reached its stream when the takeover stops
       waiting (as with large indexes): the online index is reported as not
       resumed yet, not as one to rebuild; it resumes once the listener starts.
+  T10. A listener that gave up (it cannot log in): the online index is
+      reported with "online index updates are off on this server" and the
+      line points to the error log, which has the reason; it names no
+      procedure that does not exist (#383). With the password back, the next
+      takeover resumes the index.
 Plugin build: nothing to test (storage=innodb needs the component).
 
 Usage:
@@ -547,6 +552,33 @@ def main():
                and m3["seq"] > before["seq"],
                f"{line_for(lines, on)!r} {err[:150]}; checkpoint {before['seq']} -> "
                f"{m3['seq']}; {detail} | {detail2}")
+
+        # ---- T10: a listener that gave up ----
+        # A wrong password: the listener's login is refused, and it stops.
+        B.set_config(myvector_user_password="not-the-password")
+        lines, err = takeover(B)
+        l_on, l_off = line_for(lines, on), line_for(lines, off)
+        ids = on.batch(30, 15, 10)  # nothing reads the binlog meanwhile
+        answered = ann(B, on, probe_vectors()) is not None
+        record("T10 with the listener off, the line says so and points to the error log",
+               "needs MYVECTOR_INDEX_BUILD: online index updates are off on this server: "
+               "the binlog listener is not running (the error log says why)" in l_on
+               and "writer, not online" in l_off and not err and answered
+               and not any("MYVECTOR_BINLOG_STATUS" in l for l in lines)
+               and "binlog listener cannot log in as" in B.log(),
+               f"{l_on!r}; {l_off!r} {err[:150]}; searches answered: {answered}")
+        B.set_config(myvector_user_password=idle.PW)
+        before = meta(B, on)
+        lines, err = takeover(B)
+        m4 = wait_settled(B, on)
+        ok, detail = index_matches_table(B, on, ids)
+        ok2, detail2 = follows(B, A, on)
+        record("T10 with the password back, the index resumes with what was written "
+               "meanwhile",
+               "resumed from" in line_for(lines, on) and ok and ok2
+               and m4["seq"] > before["seq"],
+               f"{line_for(lines, on)!r} {err[:150]}; checkpoint {before['seq']} -> "
+               f"{m4['seq']}; {detail} | {detail2}")
 
         # ---- soak: failovers back and forth under a write load ----
         if args.soak:
