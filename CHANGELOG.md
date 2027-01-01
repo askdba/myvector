@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Also refused now**, because the index ignored them in the same way: `dist=CosineNorm` and `dist=Angular` on a KNN column (built with L2), and `dist=L2`, `Euclidean`, `Cosine`, `CosineNorm`, `Angular` or `IP` on an HNSW_BV column (always Hamming). `dist=Hamming` on an HNSW_BV column is new: the DDL refused it before.
   - **Existing columns are not affected.** The check is in the DDL rewrite only. A column that already has `type=HNSW,dist=IP` in its comment, or a hand-written `MYVECTOR COLUMN` comment with such a value, still builds and loads with L2 and the same log line (see [docs/LIMITATIONS.md](docs/LIMITATIONS.md)). A script that creates such a column with `MYVECTOR(...)` now fails at `CREATE TABLE`: write the metric the index really used (`dist=L2`).
   - `dist=Euclidean` no longer writes the `unknown dist option` log line when the index is opened; it was and is L2.
+- **The Stanford 50d example runs as written** ([#382](https://github.com/askdba/myvector/issues/382)). `examples/stanford50d/search.sql` and the README next to it wrote `myvector_is_ann(` in lower case, which the query rewrite does not match, so the ANN query failed with `FUNCTION test.myvector_is_ann does not exist`; they now use `MYVECTOR_IS_ANN(`. `examples/stanford50d/buildindex.sql` had its only statement commented out and built no index; it now calls `mysql.myvector_index_build` for `test.words50d.wordvec`. `CONTRIBUTING.md` no longer works around either.
 
 ## [1.26.12.1] - 2026-12-29
 
