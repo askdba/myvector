@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import re
 
 import pytest
 
@@ -24,8 +25,8 @@ def test_tarball_name_per_arch():
             == "mysql-8.4.8-linux-glibc2.28-aarch64")
     assert (bench.mysql_tarball_name("9.7.0", "x86_64")
             == "mysql-9.7.0-linux-glibc2.28-x86_64")
-    assert (bench.mysql_tarball_name("26.7.0", "arm64")
-            == "mysql-26.7.0-linux-glibc2.28-aarch64")
+    assert (bench.mysql_tarball_name("26.10.0", "arm64")
+            == "mysql-26.10.0-linux-glibc2.28-aarch64")
 
 
 def test_tarball_name_rejects_unknown_arch():
@@ -42,8 +43,21 @@ def test_tarball_urls_try_current_then_archive():
     ]
 
 
+def _default_tag(script):
+    """The MySQL tag a build script uses when it is run without one."""
+    path = os.path.join(os.path.dirname(__file__), '..', 'scripts', script)
+    with open(path, encoding="utf-8") as f:
+        m = re.search(r'^MYSQL_TAG="\$\{1:-mysql-([0-9.]+)\}"$', f.read(), re.M)
+    assert m, f"{script}: no default MYSQL_TAG"
+    return m.group(1)
+
+
 def test_full_versions_match_build_script_tags():
-    assert bench.MYSQL_FULL_VERSIONS == {"8.4": "8.4.8", "9.7": "9.7.0", "26.7": "26.7.0"}
+    assert bench.MYSQL_FULL_VERSIONS == {"8.4": "8.4.13", "9.7": "9.7.4", "26.10": "26.10.0"}
+    for series, full in bench.MYSQL_FULL_VERSIONS.items():
+        assert _default_tag(f"build-component-{series}-docker.sh") == full
+    # the plugin cell (8.4) is built by its own script
+    assert _default_tag("build-plugin-8.4-docker.sh") == bench.MYSQL_FULL_VERSIONS["8.4"]
 
 
 def test_resolve_basedir_reuses_extracted_tree(tmp_path):
@@ -93,8 +107,8 @@ def test_cell_artifact_dir_prefers_ol9_plugin(tmp_path):
 def test_cell_artifact_dir_component():
     cell = {"mysql": "9.7", "build": "component", "artifact": "component-9.7"}
     assert bench.cell_artifact_dir(cell, "dist") == os.path.join("dist", "component-9.7")
-    assert (bench.cell_artifact_dir({"mysql": 26.7, "build": "component"}, "dist")
-            == os.path.join("dist", "component-26.7"))
+    assert (bench.cell_artifact_dir({"mysql": "26.10", "build": "component"}, "dist")
+            == os.path.join("dist", "component-26.10"))
 
 
 def test_host_server_socket_path_limit(tmp_path):
