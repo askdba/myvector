@@ -15,6 +15,12 @@ RUN mkdir -p /usr/lib64/mysql/plugin && \
 COPY myvector.json /usr/lib/mysql/plugin/myvector.json
 RUN cp /usr/lib/mysql/plugin/myvector.json /usr/lib64/mysql/plugin/myvector.json
 COPY myvector_install_component.sql /docker-entrypoint-initdb.d/
+# First-start setup: a myvector.cnf, so that an index can be built on a fresh
+# container (see the script). The name makes it run directly before
+# myvector_install_component.sql, so the component finds the file when it is
+# installed; it must not be executable, the entrypoint sources it.
+COPY scripts/docker/myvector-initdb.sh /docker-entrypoint-initdb.d/myvector_install_00_setup.sh
+RUN chmod 644 /docker-entrypoint-initdb.d/myvector_install_00_setup.sh
 # Teardown script: shipped for manual use only. It must NOT go in
 # /docker-entrypoint-initdb.d/ — that directory is auto-executed on first
 # startup, which would uninstall the component immediately after install.

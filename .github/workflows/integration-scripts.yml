@@ -90,6 +90,12 @@
 #   scripts/test-knn-online.py          online (binlog) updates follow online=Y for
 #                                       KNN indexes too, and online=y is accepted
 #                                       for HNSW (#287)
+# Before the scripts, each job builds the Docker image of its library the way
+# docker-publish.yml does (Dockerfile.oraclelinux9, Dockerfile.component) and
+# runs scripts/smoke-readme.sh on it: the quick start on a fresh container, with
+# no setup inside it (#378). docker-publish.yml runs only for a release tag, so
+# without this a change to a Dockerfile or to scripts/docker/ is first tested
+# when a release is published.
 # Artifacts are built with the Docker build scripts (Oracle Linux 9, like the
 # mysql images), so they load in the containers; the ci.yml builds are made on
 # the Ubuntu runner and target the runner's own MySQL instead.
@@ -107,6 +113,10 @@ on:
       - "scripts/build-component*"
       - "scripts/build-plugin*"
       - "scripts/check-component-symbols.sh"
+      - "scripts/docker/**"
+      - "scripts/smoke-readme.sh"
+      - "Dockerfile.component"
+      - "Dockerfile.oraclelinux9"
       - "CMakeLists.txt"
       - ".github/workflows/integration-scripts.yml"
   pull_request:
@@ -119,6 +129,10 @@ on:
       - "scripts/build-component*"
       - "scripts/build-plugin*"
       - "scripts/check-component-symbols.sh"
+      - "scripts/docker/**"
+      - "scripts/smoke-readme.sh"
+      - "Dockerfile.component"
+      - "Dockerfile.oraclelinux9"
       - "CMakeLists.txt"
       - ".github/workflows/integration-scripts.yml"
   workflow_dispatch:
@@ -178,6 +192,33 @@ jobs:
         env:
           OUT_DIR: dist/${{ matrix.kind }}-${{ matrix.mysql-version }}
         run: ./scripts/check-component-symbols.sh "$OUT_DIR/libmyvector_component.so"
+
+      # The image is based on the exact release the library was built for, as
+      # the published images are.
+      - name: Docker image runs the quick start
+        env:
+          KIND: ${{ matrix.kind }}
+          MYSQL_VERSION: ${{ matrix.mysql-version }}
+          MYSQL_TAG: ${{ matrix.mysql-tag }}
+        run: |
+          DIR="dist/${KIND}-${MYSQL_VERSION}"
+          ARCH="$(dpkg --print-architecture)"
+          IMAGE="myvector-image-smoke:${KIND}-${MYSQL_VERSION}"
+          if [ "$KIND" = plugin ]; then
+            DOCKERFILE=Dockerfile.oraclelinux9
+            cp "$DIR/myvector.so" "myvector-${ARCH}.so"
+            cp sql/myvectorplugin.sql .
+          else
+            DOCKERFILE=Dockerfile.component
+            cp "$DIR/libmyvector_component.so" "myvector-component-${ARCH}.so"
+            cp "$DIR/myvector.json" myvector.json
+            cp sql/myvector_install_component.sql sql/myvector_uninstall_component.sql .
+          fi
+          docker build -f "$DOCKERFILE" \
+            --build-arg MYSQL_VERSION="${MYSQL_TAG#mysql-}" \
+            --build-arg TARGETARCH="$ARCH" \
+            -t "$IMAGE" .
+          bash scripts/smoke-readme.sh "$IMAGE"
 
       - name: Run test scripts
         env:
