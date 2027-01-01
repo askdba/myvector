@@ -30,7 +30,18 @@ myvector_config_file=/path/to/myvector.cnf
 
 If the file has insecure permissions or wrong ownership, the plugin **refuses to load** it and logs an error. The binlog thread will not start with credentials from that file.
 
-**Missing file:** If the config file does not exist, MyVector proceeds with empty credentials. The connection then fails: the `MYVECTOR_INDEX_*` procedures return `ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket '' ...`, and the binlog listener does not connect. Deployments that do not use online updates need the file too, for index builds. With a file that is refused (permissions or ownership, above), the plugin's procedures return `ERROR: Error loading config file for index validation.` The component has no such error: it logs the refusal and connects with the settings it has in memory. Those are empty if it never read the file (the connection error above), and otherwise what it read earlier: a file that goes missing or becomes unreadable later does not reliably turn the connection off, so do not use that to revoke access.
+**Missing file:** If the config file does not exist, MyVector proceeds with empty credentials. The connection then fails: the `MYVECTOR_INDEX_*` procedures return `ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket '' ...`, and the binlog listener does not connect. Deployments that do not use online updates need the file too, for index builds. With a file that is refused (permissions or ownership, above), the plugin's procedures return `ERROR: Error loading config file for index validation.`
+
+**The component** reads the file for every call of a `MYVECTOR_INDEX_*` procedure and uses only what that read gave. If the file is missing, cannot be opened, or is refused for its mode or owner, the procedure makes no connection and returns an error that says why, also when an earlier call had read the file:
+
+```text
+ERROR: No connection settings for the index request: the config file myvector.cnf does not exist.
+ERROR: No connection settings for the index request: the config file myvector.cnf is refused: its mode gives access to group or others (set it to 0600 or 0400).
+ERROR: No connection settings for the index request: the config file myvector.cnf is refused: it is not owned by the MySQL process user.
+ERROR: No connection settings for the index request: the config file myvector.cnf cannot be opened (errno 13).
+```
+
+Up to v1.26.12.1 the component connected with the user and host of an earlier read in these cases. The binlog listener is different: it reads the file once, when the component starts, and keeps those settings for its session and its reconnections until the component or the server is restarted. Removing the file therefore stops index builds at once, but not a listener that is already running: to revoke its access, change the account's password or grants, and restart the server.
 
 **Example:**
 

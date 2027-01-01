@@ -304,8 +304,16 @@ BEGIN
         -- RFC-005 4.8: an index stored in InnoDB without replicated mode while
         -- replicas are connected. A warning on the CALL (SHOW WARNINGS), last,
         -- so that no later statement clears it; Status stays as it is.
-        IF action = 'build' AND LEFT(status, 7) = 'SUCCESS' THEN
-          SET extra = IFNULL(MYVECTOR_SEARCH_OPEN_UDF(myvectorcolumn, colinfo, '', 'replica_warning', ''), '');
+        -- #380: so is an online=Y index built or loaded while the binlog
+        -- listener is off (nothing applies row changes to it). That one comes
+        -- first: a SIGNAL carries 128 characters, and a second SIGNAL would
+        -- replace the first. The error log has both.
+        IF (action = 'build' OR action = 'load') AND LEFT(status, 7) = 'SUCCESS' THEN
+          SET extra = IFNULL(MYVECTOR_SEARCH_OPEN_UDF(myvectorcolumn, colinfo, '', 'online_warning', ''), '');
+          IF extra = '' AND action = 'build' THEN
+            SET extra = IFNULL(MYVECTOR_SEARCH_OPEN_UDF(myvectorcolumn, colinfo, '', 'replica_warning', ''), '');
+          END IF;
+          SET extra = LEFT(extra, 128);
           IF extra <> '' THEN
             SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = extra, MYSQL_ERRNO = 1642;
           END IF;

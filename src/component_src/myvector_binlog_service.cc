@@ -254,7 +254,11 @@ static std::set<std::string> g_NonOnlineTables;
 std::string currentBinlogFile = "";
 size_t currentBinlogPos = 0;
 
-/* Connection config: stored in restricted scope, used only at connection time.
+/* Connection settings, as one read of the config file gave them. There is no
+ * global copy: whoever needs a connection reads the file (readConfigFile) into
+ * its own ConnConfig, so that a file that has been removed, or is refused for
+ * its owner or mode, leaves nothing behind to connect with (#380). The binlog
+ * listener keeps the one it started with (MyVectorBinlogServiceImpl::conn_).
  * Consider loading from a secrets manager or environment variables with minimal
  * lifetime for production deployments. */
 namespace {
@@ -265,7 +269,6 @@ struct ConnConfig {
     std::string host;
     std::string port;
 };
-static ConnConfig g_conn_config;
 /** Configurable binlog server_id for mysql_binlog_open; avoids collision with MySQL server/replica IDs. */
 static uint32_t g_binlog_server_id = 0;
 /** Seconds between checkpoints of online indexes stored in InnoDB (RFC-005 D3):
@@ -674,7 +677,7 @@ typedef struct {
 
 // Forward declarations for functions defined later in this file that are
 // needed by discoverOnlineColumns.
-void readConfigFile(const char* config_file);
+static bool readConfigFile(const char* config_file, ConnConfig* conn, std::string* why);
 void GetBaseTableColumnPositions(MYSQL* hnd, const char* db, const char* table,
                                   const char* idcol, const char* veccol,
                                   int& idcolpos, int& veccolpos);
@@ -832,21 +835,31 @@ static bool parse_drop_statement(const std::string& defaultDb, const std::string
 static std::vector<VectorIndexColumnInfo>
 discoverOnlineColumns(const std::string& dbName, const std::string& tableName) {
     std::vector<VectorIndexColumnInfo> result;
-    readConfigFile(myvector_config_file);
+    ConnConfig cfg;
+    std::string why;
+    if (!readConfigFile(myvector_config_file, &cfg, &why)) {
+        /* Nothing to connect with: the settings of an earlier read are not
+         * kept (#380). */
+        fprintf(stderr,
+                "MyVector: the columns of %s.%s cannot be looked up for online "
+                "index updates: %s.\n",
+                dbName.c_str(), tableName.c_str(), why.c_str());
+        return result;
+    }
 
     MYSQL mysql;
-    if (!mysql_init(&mysql)) return result;
+    if (!mysql_init(&mysql)) {
+        secure_zero_string(cfg.password);
+        return result;
+    }
 
     {
-        std::string h = g_conn_config.host;
-        std::string u = g_conn_config.user_id;
-        std::string p = g_conn_config.password;
-        std::string s = g_conn_config.socket;
-        int port = g_conn_config.port.length() ? atoi(g_conn_config.port.c_str()) : 0;
-        bool ok = mysql_real_connect(&mysql, h.c_str(), u.c_str(), p.c_str(),
-                                     nullptr, port, s.c_str(),
+        int port = cfg.port.length() ? atoi(cfg.port.c_str()) : 0;
+        bool ok = mysql_real_connect(&mysql, cfg.host.c_str(), cfg.user_id.c_str(),
+                                     cfg.password.c_str(), nullptr, port,
+                                     cfg.socket.c_str(),
                                      CLIENT_IGNORE_SIGPIPE) != nullptr;
-        secure_zero_string(p);
+        secure_zero_string(cfg.password);
         if (!ok) {
             mysql_close(&mysql);
             return result;
@@ -1450,30 +1463,50 @@ void parseRotateEvent(const unsigned char* event_buf,
     binlogfile = filename;
 }
 
-void readConfigFile(const char* config_file) {
-    if (!config_file || !strlen(config_file))
-        return;
+/* readConfigFile - read the config file and give its connection settings in
+ * *conn. Returns false, with the reason in *why and *conn empty, if the file
+ * is missing, cannot be read, or is refused for its owner or mode: the caller
+ * then has nothing to connect with, whatever an earlier read gave (#380). The
+ * other settings (checkpoints, chunk sizes, replicated mode) are left as the
+ * last successful read set them. */
+static bool readConfigFile(const char* config_file, ConnConfig* conn, std::string* why) {
+    secure_zero_string(conn->password);
+    *conn = ConnConfig();
+    if (!config_file || !strlen(config_file)) {
+        *why = "no config file is set";
+        return false;
+    }
+    const std::string name(config_file);
 
     /* Open before stat to avoid TOCTOU race (symlink swap between check and open). */
     int fd = open(config_file, O_RDONLY);
     if (fd < 0) {
-        if (errno == ENOENT)
-            return;  /* Missing file is non-fatal: proceed with empty credentials. */
+        int saved_errno = errno;
+        if (saved_errno == ENOENT) {
+            /* Not logged: the caller says what it cannot do without it. */
+            *why = "the config file " + name + " does not exist";
+            return false;
+        }
         fprintf(stderr,
                 "MyVector: cannot open config file %s (errno %d). "
                 "Refusing to load credentials.\n",
-                config_file, errno);
-        return;
+                config_file, saved_errno);
+        *why = "the config file " + name + " cannot be opened (errno " +
+               std::to_string(saved_errno) + ")";
+        return false;
     }
 
     struct stat st;
     if (fstat(fd, &st) != 0) {
+        int saved_errno = errno;
         fprintf(stderr,
                 "MyVector: cannot fstat config file %s (errno %d). "
                 "Refusing to load credentials.\n",
-                config_file, errno);
+                config_file, saved_errno);
         close(fd);
-        return;
+        *why = "the config file " + name + " cannot be checked (errno " +
+               std::to_string(saved_errno) + ")";
+        return false;
     }
 
     /* Reject group/world access — the file holds plaintext credentials. */
@@ -1484,7 +1517,10 @@ void readConfigFile(const char* config_file) {
                 "Refusing to load credentials.\n",
                 config_file);
         close(fd);
-        return;
+        *why = "the config file " + name +
+               " is refused: its mode gives access to group or others (set it to "
+               "0600 or 0400)";
+        return false;
     }
 
     /* Reject if not owned by the effective process user (skip when root). */
@@ -1494,7 +1530,9 @@ void readConfigFile(const char* config_file) {
                 "process user. Refusing to load credentials.\n",
                 config_file);
         close(fd);
-        return;
+        *why = "the config file " + name +
+               " is refused: it is not owned by the MySQL process user";
+        return false;
     }
 
     const size_t max_size = 65536;
@@ -1503,13 +1541,17 @@ void readConfigFile(const char* config_file) {
                          : (st.st_size > 0 ? max_size : 4096);
     std::string content(to_read + 1, '\0');
     ssize_t n = read(fd, &content[0], to_read);
+    int read_errno = errno;
     close(fd);
     if (n < 0) {
         fprintf(stderr,
                 "MyVector: cannot read config file %s (errno %d). "
                 "Refusing to load credentials.\n",
-                config_file, errno);
-        return;
+                config_file, read_errno);
+        secure_zero_string(content);
+        *why = "the config file " + name + " cannot be read (errno " +
+               std::to_string(read_errno) + ")";
+        return false;
     }
     content.resize(n > 0 ? (size_t)n : 0);
 
@@ -1525,11 +1567,11 @@ void readConfigFile(const char* config_file) {
     }
     secure_zero_string(content);
 
-    g_conn_config.user_id = vo.getOption("myvector_user_id");
-    g_conn_config.password = vo.getOption("myvector_user_password");
-    g_conn_config.socket = vo.getOption("myvector_socket");
-    g_conn_config.host = vo.getOption("myvector_host");
-    g_conn_config.port = vo.getOption("myvector_port");
+    conn->user_id = vo.getOption("myvector_user_id");
+    conn->password = vo.getOption("myvector_user_password");
+    conn->socket = vo.getOption("myvector_socket");
+    conn->host = vo.getOption("myvector_host");
+    conn->port = vo.getOption("myvector_port");
 
     bool valid = false;
     int configured = vo.getIntOption("myvector_binlog_server_id", 0, &valid);
@@ -1578,6 +1620,7 @@ void readConfigFile(const char* config_file) {
     g_cfg_replication = vo.getOption("myvector_index_replication");
     g_cfg_follower_wait = vo.getOption("myvector_follower_wait_timeout");
     g_cfg_migration_retain = vo.getOption("myvector_migration_retain_seconds");
+    return true;
 }
 
 /* applyChunkSettings - set the chunk-size targets from what the config file
@@ -1899,20 +1942,30 @@ bool ValidateVectorIndexRequest(const char* vecid,
         return false;
     }
 
-    readConfigFile(myvector_config_file);
+    /* The file is read for every request, and only what this read gave is
+     * used: a file that is gone or refused is an error, not a connection with
+     * the settings of an earlier read (#380). */
+    ConnConfig cfg;
+    std::string why;
+    if (!readConfigFile(myvector_config_file, &cfg, &why)) {
+        error = "No connection settings for the index request: " + why + ".";
+        return false;
+    }
 
     MYSQL mysql;
     MYSQL* conn = mysql_init(&mysql);
     if (conn == nullptr) {
+        secure_zero_string(cfg.password);
         error = "ValidateVectorIndexRequest: mysql_init failed (out of memory).";
         return false;
     }
     {
-        std::string conn_host = g_conn_config.host;
-        std::string conn_user = g_conn_config.user_id;
-        std::string conn_password = g_conn_config.password;
-        std::string conn_socket = g_conn_config.socket;
-        std::string conn_port = g_conn_config.port;
+        std::string conn_host = cfg.host;
+        std::string conn_user = cfg.user_id;
+        std::string conn_password = cfg.password;
+        std::string conn_socket = cfg.socket;
+        std::string conn_port = cfg.port;
+        secure_zero_string(cfg.password);
         bool connected = mysql_real_connect(
             &mysql,
             conn_host.c_str(),
@@ -2015,7 +2068,17 @@ void BuildMyVectorIndexSQL(const char* db,
                            AbstractVectorIndex* vi,
                            char* errorbuf) {
     strcpy(errorbuf, "SUCCESS");
-    readConfigFile(myvector_config_file);
+    /* Read for every build; see ValidateVectorIndexRequest (#380). */
+    ConnConfig cfg;
+    {
+        std::string why;
+        if (!readConfigFile(myvector_config_file, &cfg, &why)) {
+            snprintf(errorbuf, MYVECTOR_BUFF_SIZE,
+                     "ERROR: no connection settings to build the vector index: %.300s.",
+                     why.c_str());
+            return;
+        }
+    }
     size_t nRows = 0;
     size_t nZero = 0;  // zero vectors a cosine index skipped
     // Declared here (before every `goto cleanup;` below, with no non-trivial
@@ -2030,6 +2093,7 @@ void BuildMyVectorIndexSQL(const char* db,
                  MYVECTOR_BUFF_SIZE,
                  "BuildMyVectorIndexSQL: mysql_init failed (out of memory).");
         fprintf(stderr, "BuildMyVectorIndexSQL: mysql_init failed (out of memory).\n");
+        secure_zero_string(cfg.password);
         return;
     }
     MYSQL_RES* result = nullptr;
@@ -2053,11 +2117,11 @@ void BuildMyVectorIndexSQL(const char* db,
             trackingColumn);
 
     {
-        std::string conn_host = g_conn_config.host;
-        std::string conn_user = g_conn_config.user_id;
-        std::string conn_password = g_conn_config.password;
-        std::string conn_socket = g_conn_config.socket;
-        std::string conn_port = g_conn_config.port;
+        std::string conn_host = cfg.host;
+        std::string conn_user = cfg.user_id;
+        std::string conn_password = cfg.password;
+        std::string conn_socket = cfg.socket;
+        std::string conn_port = cfg.port;
         if (!mysql_real_connect(
                 &mysql,
                 conn_host.c_str(),
@@ -2316,7 +2380,7 @@ void BuildMyVectorIndexSQL(const char* db,
     }
 
 cleanup:
-    secure_zero_string(g_conn_config.password);
+    secure_zero_string(cfg.password);
     if (result)
         mysql_free_result(result);
     mysql_close(&mysql);
@@ -2357,6 +2421,7 @@ namespace myvector_component {
 
 static GtidListenerState listener_gtid_state(MyVectorGtidSet* seen);
 static void listener_conn_ids(std::vector<unsigned long>* ids);
+static bool listener_off(std::string* why, std::string* brief);
 
 class MyVectorBinlogServiceImpl : public MyVectorBinlogService {
 public:
@@ -2373,6 +2438,27 @@ public:
                 seen->add(open_gtid_);
         }
         return gtid_phase_;
+    }
+
+    /* Whether nothing applies row changes to online indexes, and why (#380):
+     * a build or load of an online=Y index then warns its caller. Any thread. */
+    bool off(std::string* why, std::string* brief) {
+        const ListenerOff state = listener_off_.load();
+        if (state == ListenerOff::kRunning && !listener_exited_.load())
+            return false;
+        if (state == ListenerOff::kNoSettings) {
+            *why = std::string(myvector_config_file ? myvector_config_file
+                                                    : "the config file") +
+                   " was missing, refused or without connection settings when the "
+                   "component started";
+            *brief = "no myvector.cnf settings at start";
+        } else if (state == ListenerOff::kDisabled) {
+            *why = *brief = "the binlog listener is disabled";
+        } else {
+            *why = "the binlog listener has stopped (see the lines before this one)";
+            *brief = "the binlog listener stopped";
+        }
+        return true;
     }
 
     MyVectorBinlogServiceImpl() : binlog_thread_(nullptr) {
@@ -2460,7 +2546,10 @@ public:
         // In a proper component, these would be member variables or passed via context.
         // For now, we reuse the existing global approach to minimize changes during migration.
         // myvector_config_file and other configs should come from component services/configs.
-        readConfigFile(myvector_config_file);
+        {
+            std::string why;  // logged below as "no connection settings"
+            readConfigFile(myvector_config_file, &conn_, &why);
+        }
         if (apply_settings)
             applyChunkSettings();
         /* Replicated mode: indexes other servers write are followed whether
@@ -2471,14 +2560,16 @@ public:
                 new std::thread(&MyVectorBinlogServiceImpl::follower_loop_fn, this);
         }
 
+        myvector_set_listener_off(&listener_off);
         if (myvector_feature_level & 1) {
             // info_print("Binlog event thread is disabled!");
             // TODO: Replace with component-specific logging
-            secure_zero_string(g_conn_config.password);
+            secure_zero_string(conn_.password);
+            listener_off_.store(ListenerOff::kDisabled);
             return 0;
         }
 
-        if (g_conn_config.user_id.empty()) {
+        if (conn_.user_id.empty()) {
             // No credentials/config — treat as binlog disabled rather than
             // failing INSTALL COMPONENT. Component init succeeds; binlog
             // monitoring stays off until config is provided and component
@@ -2487,7 +2578,8 @@ public:
                     "MyVector: no connection settings in %s; online index "
                     "updates (online=Y) are off.\n",
                     myvector_config_file ? myvector_config_file : "(none)");
-            secure_zero_string(g_conn_config.password);
+            secure_zero_string(conn_.password);
+            listener_off_.store(ListenerOff::kNoSettings);
             return 0;
         }
 
@@ -2499,6 +2591,7 @@ public:
         gqueue_.clear_shutdown();  // reset for restart (stop sets it, never clears)
         myvector_set_gtid_listener(&listener_gtid_state);
         myvector_set_listener_conn_ids(&listener_conn_ids);
+        listener_off_.store(ListenerOff::kRunning);
         binlog_thread_ = new std::thread(&MyVectorBinlogServiceImpl::binlog_loop_fn, this, myvector_index_bg_threads);
         return 0;
     }
@@ -2566,6 +2659,7 @@ private:
         binlog_thread_->join();
         delete binlog_thread_;
         binlog_thread_ = nullptr;
+        listener_off_.store(ListenerOff::kStopped);
         // Join workers here so we never leave them running (safety net if
         // binlog_loop_fn exited early; otherwise they are already joined there).
         for (auto& t : worker_threads_) {
@@ -2589,6 +2683,14 @@ private:
 private:
     std::atomic<bool> shutdown_binlog_thread_;
     std::thread* binlog_thread_;
+    /* The connection settings the listener started with: written by
+     * start_locked() only, while no listener thread exists; read by that
+     * thread. A later read of the file for a build does not touch them. */
+    ConnConfig conn_;
+    /* Why no listener thread runs, as start_locked() and stop_locked() left
+     * it; a thread that ended by itself shows in listener_exited_. */
+    enum class ListenerOff { kRunning, kNoSettings, kDisabled, kStopped };
+    std::atomic<ListenerOff> listener_off_{ListenerOff::kStopped};
     std::vector<std::thread> worker_threads_;
     MYSQL* binlog_mysql_conn_ = nullptr;
     // Server connection ids of the binlog connections opened by the thread. Each
@@ -3074,11 +3176,11 @@ private:
         unsigned int read_timeout_sec = 5;
         mysql_options(&mysql, MYSQL_OPT_READ_TIMEOUT, &read_timeout_sec);
         MYSQL* mysql_ptr = &mysql;
-        std::string conn_host = g_conn_config.host;
-        std::string conn_user = g_conn_config.user_id;
-        std::string conn_password = g_conn_config.password;
-        std::string conn_socket = g_conn_config.socket;
-        std::string conn_port = g_conn_config.port;
+        std::string conn_host = conn_.host;
+        std::string conn_user = conn_.user_id;
+        std::string conn_password = conn_.password;
+        std::string conn_socket = conn_.socket;
+        std::string conn_port = conn_.port;
         if (!mysql_real_connect(
                 mysql_ptr,
                 conn_host.c_str(),
@@ -3088,7 +3190,7 @@ private:
                 (conn_port.length() ? atoi(conn_port.c_str()) : 0),
                 conn_socket.c_str(),
                 CLIENT_IGNORE_SIGPIPE)) {
-            // Keep g_conn_config.password: the caller retries with it.
+            // Keep conn_.password: the caller retries with it.
             secure_zero_string(conn_password);
             unsigned int err = mysql_errno(mysql_ptr);
             mysql_close(mysql_ptr);
@@ -3096,13 +3198,13 @@ private:
                 fprintf(stderr,
                         "MyVector: binlog listener cannot log in as '%s' "
                         "(error %u); online index updates (online=Y) are off.\n",
-                        g_conn_config.user_id.c_str(), err);
+                        conn_.user_id.c_str(), err);
                 return Preflight::kFatal;
             }
             return Preflight::kRetry;
         }
         secure_zero_string(conn_password);
-        /* Do not clear g_conn_config.password here; binlog_loop_fn needs it next. */
+        /* Do not clear conn_.password here; binlog_loop_fn needs it next. */
 
         if (!fetch_server_uuid(mysql_ptr, &server_uuid_)) {
             mysql_close(mysql_ptr);
@@ -3254,7 +3356,7 @@ private:
             }
         } phase_reset{this};
         if (!wait_for_preflight()) {
-            secure_zero_string(g_conn_config.password);
+            secure_zero_string(conn_.password);
             return;
         }
 
@@ -3327,14 +3429,14 @@ private:
             unsigned long max_packet = 1UL << 30;
             mysql_options(&mysql, MYSQL_OPT_MAX_ALLOWED_PACKET, &max_packet);
 
-            std::string conn_host = g_conn_config.host;
-            std::string conn_user = g_conn_config.user_id;
+            std::string conn_host = conn_.host;
+            std::string conn_user = conn_.user_id;
             std::string conn_password =
-                password_cleared ? saved_password : g_conn_config.password;
+                password_cleared ? saved_password : conn_.password;
             if (!password_cleared)
-                saved_password = g_conn_config.password;
-            std::string conn_socket = g_conn_config.socket;
-            std::string conn_port = g_conn_config.port;
+                saved_password = conn_.password;
+            std::string conn_socket = conn_.socket;
+            std::string conn_port = conn_.port;
             if (!mysql_real_connect(
                     &mysql,
                     conn_host.c_str(),
@@ -3353,14 +3455,14 @@ private:
                     if (!shutdown_binlog_thread_.load())
                         log_listener_stop("cannot reconnect after 600 attempts", nullptr);
                     if (!password_cleared)
-                        secure_zero_string(g_conn_config.password);
+                        secure_zero_string(conn_.password);
                     break;
                 }
                 continue;
             }
             secure_zero_string(conn_password);
             if (!password_cleared) {
-                secure_zero_string(g_conn_config.password);
+                secure_zero_string(conn_.password);
                 password_cleared = true;
             }
             connect_attempts = 0;
@@ -3844,6 +3946,10 @@ static GtidListenerState listener_gtid_state(MyVectorGtidSet* seen) {
 
 static void listener_conn_ids(std::vector<unsigned long>* ids) {
   binlog_service_impl().conn_ids(ids);
+}
+
+static bool listener_off(std::string* why, std::string* brief) {
+  return binlog_service_impl().off(why, brief);
 }
 
 SERVICE_REGISTRATION(myvector_binlog_service, &get_binlog_service());
