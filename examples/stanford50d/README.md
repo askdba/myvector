@@ -11,7 +11,8 @@ mysql> source create.sql
 
 mysql> source insert50d.sql
 
-# buildindex.sql and search.sql name the database 'test'; edit them to use another one.
+# buildindex.sql and search.sql name the database 'test' (in 'test.words50d.wordvec');
+# to use another one, change it in both, and in the ANN query shown below.
 # The index build over the 400,000 words takes several minutes.
 mysql> source buildindex.sql
 ```
