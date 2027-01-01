@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **An index can be built on a fresh container of the Docker images** ([#378](https://github.com/askdba/myvector/issues/378)). No image had a `myvector.cnf`, so every `MYVECTOR_INDEX_*` procedure returned `ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket ''`; and the plugin images had no `/mysqldata`, the default `myvector_index_dir`, so with the file in place a build returned `ERROR: index built but could not be saved to disk`. The quick starts described the manual setup (#377). The images now do it when a container is started on an empty data directory (`scripts/docker/myvector-initdb.sh`, run by the MySQL entrypoint from `/docker-entrypoint-initdb.d/`):
+  - Plugin images: if `myvector_index_dir` is not a writable directory, it is set to the data directory with `SET PERSIST`, so index files are kept on the data volume. A directory mounted at `/mysqldata` is kept.
+  - All images: if there is no `myvector.cnf`, the image creates the account `'myvector_local'@'localhost'` with a random password and `SELECT, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT ON *.*`, and writes a `myvector.cnf` for it in the data directory (owner `mysql`, mode `0600`, connecting through the local socket). The root password is not written anywhere, so this is the same with `MYSQL_ROOT_PASSWORD`, `MYSQL_ROOT_PASSWORD_FILE`, `MYSQL_ALLOW_EMPTY_PASSWORD` and `MYSQL_RANDOM_ROOT_PASSWORD`, and it keeps working when the root password is changed.
+  - An existing `myvector.cnf` is never overwritten (and then no account is created). A container started on an existing data directory is not changed: the setup runs only when the data directory is initialised.
+  - **Upgrade:** nothing changes for an existing data directory. One that an image of v1.26.12.1 or earlier created still needs the manual setup, once: see [Docker images](docs/DOCKER_IMAGES.md#images-of-v126121-and-earlier), which also says how to use your own `myvector.cnf`.
+- **The image smoke test builds and searches an index** (#378). `scripts/smoke-readme.sh` stopped at the vector functions, which is why the images were published without a working index build. It now follows the quick start on a fresh container with no setup inside it: table, vectors, `MYVECTOR_INDEX_BUILD`, a `MYVECTOR_IS_ANN` search that must return the expected rows, the owner and mode of `myvector.cnf`, then a restart, `MYVECTOR_INDEX_LOAD` and the same search. It fails on the images of v1.26.12.1 and earlier. `docker-publish.yml` runs it on every image before the push, as before; `integration-scripts.yml` now also builds the plugin and component images and runs it on pull requests that touch the Dockerfiles, `scripts/docker/` or the script.
+
+### Changed
+- **Docs: the connection account needs `LOCK TABLES`, and `SELECT` on `mysql.myvector_columns`.** [Online index updates](docs/ONLINE_INDEX_UPDATES.md) and [Configuration](docs/CONFIGURATION.md) listed `REPLICATION SLAVE`, `REPLICATION CLIENT` and `SELECT` on the indexed tables. With only those, the component's `MYVECTOR_INDEX_BUILD` returned `LOCK TABLES failed: Access denied ...` (it locks the table while it reads it), and after a restart the plugin logged `Online indexes not opened: cannot read mysql.myvector_columns` and left online indexes closed. Both pages now list the two privileges.
+
 ## [1.26.12.1] - 2026-12-29
 
 ### Security
