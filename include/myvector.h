@@ -24,8 +24,6 @@
 #ifndef PLUGIN_MYVECTOR_H
 #define PLUGIN_MYVECTOR_H
 
-#define MYVECTOR_PLUGIN_VERSION "1.0.2-rc3"
-
 #include <condition_variable>
 #include <cstring>
 #include <functional>
