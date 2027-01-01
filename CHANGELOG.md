@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The `MYVECTOR(...)` DDL refuses a `dist` the index type does not support** ([#381](https://github.com/askdba/myvector/issues/381)). The DDL checked `dist` against one list for all index types, so `MYVECTOR(type=HNSW,...,dist=IP)` created the table and the index was then built with L2; the only sign was the log line `MyVector unknown dist option 'IP' for index ..., using L2`. `CREATE TABLE` and `ALTER TABLE` now check the value against the list of the column's index type, in any case as before: KNN takes `L2`, `Euclidean`, `Cosine` and `IP`; HNSW takes `L2`, `Euclidean`, `Cosine`, `CosineNorm` and `Angular`; HNSW_BV takes `Hamming`. Anything else fails with an error that names the value, the type and the values it accepts, e.g. `MYVECTOR column dist option invalid: IP (type=HNSW accepts L2, Euclidean, Cosine, CosineNorm or Angular)`. HNSW has no inner-product metric; that is unchanged. Plugin and component (they share the rewrite). `scripts/test-ddl-dist-per-type.py` covers it.
+  - **Also refused now**, because the index ignored them in the same way: `dist=CosineNorm` and `dist=Angular` on a KNN column (built with L2), and `dist=L2`, `Euclidean`, `Cosine`, `CosineNorm`, `Angular` or `IP` on an HNSW_BV column (always Hamming). `dist=Hamming` on an HNSW_BV column is new: the DDL refused it before.
+  - **Existing columns are not affected.** The check is in the DDL rewrite only. A column that already has `type=HNSW,dist=IP` in its comment, or a hand-written `MYVECTOR COLUMN` comment with such a value, still builds and loads with L2 and the same log line (see [docs/LIMITATIONS.md](docs/LIMITATIONS.md)). A script that creates such a column with `MYVECTOR(...)` now fails at `CREATE TABLE`: write the metric the index really used (`dist=L2`).
+  - `dist=Euclidean` no longer writes the `unknown dist option` log line when the index is opened; it was and is L2.
+
 ## [1.26.12.1] - 2026-12-29
 
 ### Security
