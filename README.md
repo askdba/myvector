@@ -275,7 +275,7 @@ For the component, copy `myvector.so` and `myvector.json` and run
 For another MySQL release, build for it, and give the script your server's exact
 release as the tag: `./scripts/build-plugin-8.4-docker.sh mysql-<x.y.z> build/plugin`
 (or `scripts/build-component-<8.4|9.7|26.10>-docker.sh mysql-<x.y.z> build/component`).
-Without the tag a script builds for its default release (8.4.8 for the plugin script),
+Without the tag a script builds for its default release (8.4.13 for the plugin script),
 and a library built for one release can crash another.
 
 > **Installation paths:**

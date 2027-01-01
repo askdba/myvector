@@ -70,11 +70,11 @@ bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql8.4
 
 ```bash
 # Build version-specific artifacts first (output to dist/ to avoid cmake build/ collision):
-./scripts/build-component-8.4-docker.sh mysql-8.4.8 dist/component-8.4
-./scripts/build-component-9.7-docker.sh mysql-9.7.0 dist/component-9.7
+./scripts/build-component-8.4-docker.sh mysql-8.4.13 dist/component-8.4
+./scripts/build-component-9.7-docker.sh mysql-9.7.4 dist/component-9.7
 
 # Cross-build for a different architecture (e.g. from an amd64 host):
-DOCKER_PLATFORM=linux/arm64 ./scripts/build-component-8.4-docker.sh mysql-8.4.8 dist/component-8.4
+DOCKER_PLATFORM=linux/arm64 ./scripts/build-component-8.4-docker.sh mysql-8.4.13 dist/component-8.4
 
 # Run full pre-release suite (both versions):
 ./scripts/pre-release-test.sh
@@ -173,9 +173,9 @@ Workflows under `.github/workflows/`:
 - **ci.yml** — builds against MySQL 8.0, 8.4, 9.7 and runs integration tests; also builds and tests the component against MySQL 26.10 (non-blocking, `continue-on-error`)
 - **docker-publish.yml** — builds and pushes multi-arch Docker images; `workflow_dispatch` only, started by `release.yml` on `v*` tags (dispatching on a non-version ref is refused by its guard)
 - **linter.yml** — actionlint only (no super-linter); see lessons below
-- **release.yml** — release automation
+- **release.yml** — release automation; its `check-version` job runs `scripts/check-version.sh <tag>` and no release is created unless `include/myvector_version.h`, `src/component_src/myvector.json` and the newest release in `CHANGELOG.md` name the tagged version (`ci.yml` job `unit-tests` runs the same check without a tag), so set all three in the release-preparation commit
 - **pre-release-gate.yml** — runs `scripts/pre-release-test.sh` (Phase 1 smoke, Phase 2 RFC-004/edge cases, Phase 3 lifecycle regression) against a freshly built component per MySQL version, on push/PR to `main` touching `src/`, `include/`, `sql/`, or the build scripts; blocking for 8.4 and 9.7, non-blocking for 26.10; catches regressions before a release tag instead of only at manual pre-release-gate time
-- **myvectorbench.yml** — runs the ANN benchmark (`scripts/myvectorbench.py`) on `v*` tags, or manually via `workflow_dispatch`
+- **myvectorbench.yml** — runs the ANN benchmark (`scripts/myvectorbench.py`) on `v*` tags, or manually via `workflow_dispatch`: plugin 8.4 and components 8.4, 9.7 and 26.10 (26.10 non-blocking)
 - **integration-scripts.yml** — runs the Docker-based test scripts (`scripts/test-*.py`: filtered search, `ef_search`, online updates, input validation, loader hardening, `storage=innodb` and replicated mode; the list is at the top of the workflow file) against the plugin (8.4) and components (8.4, 9.7, 26.10) built with the Docker build scripts, on push/PR to `main` touching `src/`, `include/`, `sql/`, the build scripts or `scripts/test-*.py`; blocking
 - **deploy-docs.yml** — builds the MkDocs Material site and deploys it to GitHub Pages on push to `main` touching `docs/**` or `mkdocs.yml`
 - **benchmark-issue79.yml** — legacy, scoped to the old `fix/issue-79` branch only; not part of the general CI surface

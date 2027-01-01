@@ -20,7 +20,7 @@ set -e
 # Status goes to stderr so it appears immediately (unbuffered)
 status() { echo "==> $*" >&2; }
 
-MYSQL_VERSION="${1:-mysql-8.4.8}"
+MYSQL_VERSION="${1:-mysql-8.4.13}"
 MYSQL_SOURCE_DIR_OVERRIDE="${2}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"

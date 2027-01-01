@@ -15,10 +15,10 @@ queried through myvector_ann_set directly: they had no query rewrite before
 #156 (#144), and calling the function keeps this test independent of it.
 
 Usage:
-  ./scripts/build-plugin-8.4-docker.sh mysql-8.4.8 dist/plugin-8.4
+  ./scripts/build-plugin-8.4-docker.sh mysql-8.4.13 dist/plugin-8.4
   python3 scripts/test-filtered-ann.py --plugin-dir dist/plugin-8.4
 
-  ./scripts/build-component-9.7-docker.sh mysql-9.7.0 dist/component-9.7
+  ./scripts/build-component-9.7-docker.sh mysql-9.7.4 dist/component-9.7
   python3 scripts/test-filtered-ann.py --component-dir dist/component-9.7 \
       --image mysql:9.7
 

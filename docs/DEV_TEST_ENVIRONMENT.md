@@ -116,16 +116,17 @@ cd /path/to/myvector
 # ...) on a cold run on this host (full clone + full MySQL header
 # configure + component build; build-component-9.7-docker.sh was not
 # separately timed this session but follows the same recipe, so expect a
-# similar order of magnitude).
-./scripts/build-component-8.4-docker.sh mysql-8.4.8 dist/component-8.4
-./scripts/build-component-9.7-docker.sh mysql-9.7.0 dist/component-9.7
+# similar order of magnitude). The timings here were taken with mysql-8.4.8,
+# the scripts' default before 8.4.13.
+./scripts/build-component-8.4-docker.sh mysql-8.4.13 dist/component-8.4
+./scripts/build-component-9.7-docker.sh mysql-9.7.4 dist/component-9.7
 
 # Plugin build (new script from this plan's Task 1) — measured 4m17.638s
 # (real time bash scripts/build-plugin-8.4-docker.sh ...) on a cold run on
-# this host. MySQL 8.4.8's source tree vendors its own boost
+# this host. The MySQL 8.4 source tree (8.4.8, 8.4.13) vendors its own boost
 # (extra/boost/boost_1_84_0), so no boost network download happens even
 # on a cold run.
-./scripts/build-plugin-8.4-docker.sh mysql-8.4.8 dist/plugin-8.4
+./scripts/build-plugin-8.4-docker.sh mysql-8.4.13 dist/plugin-8.4
 ```
 
 Each script assumes a matching `mysql-server-mysql-<ver>/` source checkout
