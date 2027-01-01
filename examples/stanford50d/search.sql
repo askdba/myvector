@@ -6,9 +6,11 @@ from words50d
 where word = 'harvard';
 
 -- select neighbour words to 'harvard'
+-- Keep MYVECTOR_IS_ANN( in upper case with no space before the parenthesis: the query
+-- rewrite matches exactly that text. Replace database name 'test' if required.
 select word
 from words50d
-where myvector_is_ann(
+where MYVECTOR_IS_ANN(
     'test.words50d.wordvec',
     'wordid',
     myvector_construct(concat(
