@@ -19,6 +19,8 @@ myvector_config_file=/path/to/myvector.cnf
 
 **Default:** `myvector.cnf` (relative to the server's working directory, typically the data directory)
 
+**Docker images:** from the release after v1.26.12.1, the MyVector images write this file themselves when a container is first started on an empty data directory, for an account they create (`myvector_local`). See [Docker images](DOCKER_IMAGES.md#first-start-myvectorcnf-and-the-index-directory), which also says how to use your own file. Images of v1.26.12.1 and earlier have no file: create it as described here.
+
 ## Security: File Permissions
 
 **The config file contains database credentials.** MyVector enforces the following at load time on **Unix-like systems** (Linux and macOS). **Microsoft Windows is not a supported build target** for this plugin.
@@ -87,7 +89,7 @@ Up to v1.26.12.1 the component read the file differently: an empty value ended t
 
 ### Validation Rules
 
-- **myvector_user_id**: Non-empty string. User must have `REPLICATION SLAVE`, `REPLICATION CLIENT` and `SELECT` on relevant tables.
+- **myvector_user_id**: Non-empty string. User must have `REPLICATION SLAVE`, `REPLICATION CLIENT`, and `SELECT` and `LOCK TABLES` on relevant tables (the component locks the table while it reads it for a build; without `LOCK TABLES` its build returns `LOCK TABLES failed: Access denied ...`), and `SELECT` on the view `mysql.myvector_columns` (read at server start to find the online indexes). See [Online index updates](ONLINE_INDEX_UPDATES.md#3-user-privileges-for-binlog-connection).
 - **myvector_user_password**: Any string. Stored in plain text in the config file—protect with file permissions.
 - **myvector_host**: Hostname or IP. Use `127.0.0.1` for local TCP; leave the option out for socket.
 - **myvector_port**: Integer 1–65535. Default 0 when using socket.
@@ -117,7 +119,17 @@ myvector_host=127.0.0.1
 myvector_port=3306
 ```
 
-### Docker (typical)
+### Docker
+
+What the MyVector images write at first start, from the release after v1.26.12.1 (see [Docker images](DOCKER_IMAGES.md#first-start-myvectorcnf-and-the-index-directory)):
+
+```ini
+myvector_user_id=myvector_local
+myvector_user_password=<48 random hex digits>
+myvector_socket=/var/run/mysqld/mysqld.sock
+```
+
+By hand, on an image of v1.26.12.1 or earlier, with the root password of the quick start:
 
 ```ini
 myvector_user_id=root

@@ -38,6 +38,8 @@ The plugin opens a separate MySQL connection to read the binlog. This connection
 - **`REPLICATION SLAVE`** — to read binlog events
 - **`REPLICATION CLIENT`** — to read the binlog position and list the binary logs
 - **`SELECT`** on the base table — to read vector data when building/rebuilding the index
+- **`LOCK TABLES`** on the base table — the component locks the table while it reads it for a build (without it the build returns `LOCK TABLES failed: Access denied ...`)
+- **`SELECT`** on the view `mysql.myvector_columns` — read when the server starts, to find the online indexes (without it the plugin logs `Online indexes not opened: cannot read mysql.myvector_columns` and does not open them)
 
 > **Note:** Root access is not mandatory. A dedicated user with these privileges is sufficient (see [GitHub issue #81](https://github.com/askdba/myvector/issues/81)).
 
@@ -50,7 +52,10 @@ CREATE USER 'myvector_binlog'@'localhost' IDENTIFIED BY 'your_password';
 GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'myvector_binlog'@'localhost';
 
 -- For building/refreshing indexes (read base table)
-GRANT SELECT ON your_database.* TO 'myvector_binlog'@'localhost';
+GRANT SELECT, LOCK TABLES ON your_database.* TO 'myvector_binlog'@'localhost';
+
+-- For finding the online indexes when the server starts
+GRANT SELECT ON mysql.myvector_columns TO 'myvector_binlog'@'localhost';
 
 FLUSH PRIVILEGES;
 ```
@@ -269,7 +274,7 @@ To build the Docker image locally (required if the prebuilt image has config iss
 - **Prebuilt:** Use `./scripts/test-online-updates.sh` (no args) with the prebuilt image.
 - **Native builds:** See [BUILDING_MACOS.md](BUILDING_MACOS.md) for MySQL/LLVM compatibility on macOS.
 
-For Docker, ensure `myvector.cnf` has `myvector_host=127.0.0.1` and `myvector_port=3306` so the index build connection works. See [DOCKER_IMAGES.md](DOCKER_IMAGES.md).
+The MyVector Docker images released after v1.26.12.1 write a working `myvector.cnf` (a local account, through the socket) when a container is first started. On an earlier image, write one with `myvector_host=127.0.0.1` and `myvector_port=3306` so the index build connection works. See [DOCKER_IMAGES.md](DOCKER_IMAGES.md#first-start-myvectorcnf-and-the-index-directory).
 
 ## Related Documentation
 
