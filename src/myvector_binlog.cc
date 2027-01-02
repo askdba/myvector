@@ -1344,8 +1344,9 @@ void BuildMyVectorIndexSQL(const char* db,
     if (!strcmp(action, "refresh") || strlen(trackingColumn)) {
         char whereClause[1024];
 
-        /* A build reads every row: its index is reset below, which also
-         * resets the watermark, once the rows are read (#399). */
+        /* A build does not start from the watermark of the build or refresh
+         * before it: its index is reset below, which also resets the
+         * watermark, once the rows are read (#399). */
         unsigned long previous_ts = strcmp(action, "build") ? vi->getUpdateTs() : 0;
         snprintf(
             whereClause,

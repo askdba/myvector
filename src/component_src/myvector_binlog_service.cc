@@ -2185,8 +2185,9 @@ void BuildMyVectorIndexSQL(const char* db,
             goto cleanup;
         }
         escape_identifier(esc_tracking, sizeof(esc_tracking), trackingColumn);
-        /* A build reads every row: its index is reset below, which also
-         * resets the watermark, once the rows are read (#399). */
+        /* A build does not start from the watermark of the build or refresh
+         * before it: its index is reset below, which also resets the
+         * watermark, once the rows are read (#399). */
         unsigned long previous_ts = strcmp(action, "build") ? vi->getUpdateTs() : 0;
         char whereClause[1024];
         n = snprintf(whereClause, sizeof(whereClause),
