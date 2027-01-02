@@ -72,8 +72,8 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
   server's data directory.
 - **A build that fails after it has read the table has already dropped the previous
   index.** A build that cannot read the table (no connection, `LOCK TABLES` or `SELECT`
-  refused) leaves the index as it was, in memory and saved (up to v1.26.12.1 it left an
-  empty index and saved it). But the new index is built in the place of the old one, not
+  refused) leaves the index as it was, in memory and, for an HNSW or HNSW_BV index, saved
+  (a KNN index is in memory only); up to v1.26.12.1 it left an empty index and saved it. But the new index is built in the place of the old one, not
   next to it: once the rows are read the old index is dropped, searches see the new one
   while it fills, and a build that then fails (the index is full, a row could not be
   added, the save failed) does not bring the old one back. A build after the column's
