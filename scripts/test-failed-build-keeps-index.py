@@ -144,9 +144,22 @@ def main():
         idle.sh(["docker", "restart", srv.name])
         for _ in range(90):
             if alive():
-                return
+                break
             time.sleep(2)
-        raise RuntimeError("MySQL did not come back after the restart")
+        else:
+            raise RuntimeError("MySQL did not come back after the restart")
+        # Wait for the binlog listener: it loads the online indexes and then
+        # opens its dump session. A build that runs before that is not what
+        # this test is about (on the plugin, an online index built while the
+        # listener is still starting can be reloaded by it from the files
+        # just saved, and then does not follow the binlog).
+        for _ in range(60):
+            rows, _ = run("SELECT COUNT(*) FROM information_schema.processlist "
+                          "WHERE command LIKE 'Binlog Dump%';", db=None)
+            if rows and rows[0][0] != "0":
+                break
+            time.sleep(1)
+        time.sleep(2)  # its first events give it a position
 
     def status_of(rows, err):
         return rows[0][0] if rows and rows[0] else f"(no status) {err}"
