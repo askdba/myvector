@@ -259,8 +259,8 @@ inline bool MyVectorDistSupported(const std::string& typeUpper,
  *   nativeVector  the server has the VECTOR type (MySQL 9.0 and later)
  * A float vector is VECTOR(dim) where the server has that type and VARBINARY
  * elsewhere. A bit vector (HNSW_BV) is dim/8 bytes, not dim floats: a VECTOR
- * column refuses it (ERROR 6136), so its column is VARBINARY on every
- * version. */
+ * column takes only the ones whose bytes read as floats and refuses the rest
+ * (ERROR 6136), so its column is VARBINARY on every version. */
 inline std::string MyVectorColumnSqlType(const std::string& typeUpper,
                                          int dim,
                                          size_t storageBytes,
