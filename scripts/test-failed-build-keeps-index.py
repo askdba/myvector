@@ -38,6 +38,10 @@ with storage=innodb, plus a KNN index (in memory only):
   5. the one case in which the index is still dropped first: the column's
      options changed since the index was opened. The status of a build that
      then cannot read the table says so instead of "left as it was".
+  6. MYVECTOR_INDEX_REFRESH of an index with track=, with the same two
+     failures: it returns the error without ", Vector Index refreshed at",
+     the server is alive (the plugin crashed) and the index is as it was;
+     with the privileges back it adds the new rows.
 
 Usage:
   python3 scripts/test-failed-build-keeps-index.py --plugin-dir dist/plugin-8.4
@@ -116,6 +120,8 @@ def main():
                     Index("io", "HNSW", ",storage=innodb,online=Y", online=True,
                           innodb=True)]
     indexes.append(Index("k", "KNN", ""))
+    # For step 6 only: an index with a tracking column, to refresh.
+    tracked = Index("r", "HNSW", ",track=ts")
 
     def record(name, ok, detail=""):
         results.append(bool(ok))
@@ -148,6 +154,9 @@ def main():
     def build(ix):
         return status_of(*run(f"CALL mysql.myvector_index_build('{ix.name}','id');"))
 
+    def refresh(ix):
+        return status_of(*run(f"CALL mysql.myvector_index_refresh('{ix.name}','id');"))
+
     def load(ix):
         return status_of(*run(f"CALL mysql.myvector_index_load('{ix.name}');"))
 
@@ -174,7 +183,7 @@ def main():
             ix.vectors[i] = "[" + ",".join(f"{rnd.uniform(-1, 1):.4f}"
                                            for _ in range(DIM)) + "]"
             vals.append(f"({i}, myvector_construct('{ix.vectors[i]}'))")
-        srv.sql(f"INSERT INTO {ix.table} VALUES " + ", ".join(vals) + ";")
+        srv.sql(f"INSERT INTO {ix.table} (id, v) VALUES " + ", ".join(vals) + ";")
 
     def answers(ix, ids):
         """The five nearest keys for the vector of each id, or an error."""
@@ -238,7 +247,7 @@ def main():
             q.append(f"GRANT SELECT ON vtest.* TO '{ACCOUNT}'@'%';")
         else:  # select
             q.append(f"GRANT LOCK TABLES ON vtest.* TO '{ACCOUNT}'@'%';")
-            for ix in indexes:
+            for ix in indexes + [tracked]:
                 q.append(f"GRANT SELECT (id), UPDATE (v) ON vtest.{ix.table} "
                          f"TO '{ACCOUNT}'@'%';")
         srv.sql("\n".join(q), db=None)
@@ -297,11 +306,15 @@ def main():
         index_dir.append(srv.sql("SELECT @@datadir;", db=None)[0][0] if component
                          else "/var/lib/mysql")
         srv.sql("CREATE DATABASE vtest;", db=None)
-        for ix in indexes:
+        for ix in indexes + [tracked]:
             if component:
+                # The plugin's MYVECTOR(...) adds the tracking column itself.
+                ts = (", ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
+                      if "track=" in ix.opts else "")
                 srv.sql(f"CREATE TABLE {ix.table} (id INT PRIMARY KEY, "
                         f"v VARBINARY({DIM * 4 + 64}) NULL COMMENT 'MYVECTOR COLUMN "
-                        f"type={ix.kind},dim={DIM},size=5000,idcol=id,dist=L2{ix.opts}');")
+                        f"type={ix.kind},dim={DIM},size=5000,idcol=id,dist=L2{ix.opts}'"
+                        f"{ts});")
             else:
                 srv.sql(f"CREATE TABLE {ix.table} (id INT PRIMARY KEY, "
                         f"v MYVECTOR(type={ix.kind},dim={DIM},size=5000,idcol=id,"
@@ -417,6 +430,37 @@ def main():
         record("5b. options changed: the build with the privileges back succeeds",
                st.startswith("SUCCESS") and index_rows(ix) == total and ok,
                f"{st[:120]}; {detail}")
+
+        # --- 6. a refresh that cannot read the table ----------------------
+        ix = tracked
+        st = build(ix)
+        ids = rnd.sample(range(1, ROWS + 1), SAMPLES)
+        record("6a. an index with track= is built",
+               st.startswith("SUCCESS") and index_rows(ix) == ROWS, st[:120])
+        time.sleep(1.5)  # the tracking column has a resolution of one second
+        insert(ix, ROWS + 1, NEW_ROWS)
+        for how, label in (("select", "SELECT"), ("lock", "LOCK TABLES")):
+            set_privileges(how)
+            st = refresh(ix)
+            up = alive()
+            n = index_rows(ix) if up else -1
+            ok, detail = found(ix, ids) if up else (False, "")
+            record(f"6b. {label} refused: the refresh returns the error and does not "
+                   "say 'refreshed at'; the index is as it was",
+                   up and EXPECT[how] in st and "refreshed at" not in st
+                   and n == ROWS and ok,
+                   f"{'server alive' if up else 'SERVER DOWN'}; status: {st[:200]}; "
+                   f"Current Rows = {n} (want {ROWS}); {detail}")
+            if not up:
+                raise RuntimeError("the server is down")
+        set_privileges("full")
+        st = refresh(ix)
+        n = index_rows(ix)
+        ok, detail = found(ix, ids + list(range(ROWS + 1, ROWS + NEW_ROWS + 1)))
+        record("6c. with the privileges back the refresh adds the new rows",
+               st.startswith("SUCCESS") and "refreshed at" in st
+               and n == ROWS + NEW_ROWS and ok,
+               f"{st[:160]}; Current Rows = {n} (want {ROWS + NEW_ROWS}); {detail}")
     except Exception as e:  # a server that went down, a statement that failed
         record("the test ran to its end", False, f"{type(e).__name__}: {e}"[:500])
         if not alive():

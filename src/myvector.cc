@@ -6711,7 +6711,9 @@ void myvector_open_index_impl(char* vecid,
             return;
         }
         strcpy(result, errorbuf);
-        if (!strcmp(action, "refresh")) {
+        /* Only a refresh that worked says when: after an error the watermark
+         * is the one of the refresh or build before it. */
+        if (!strcmp(action, "refresh") && !strncmp(result, "SUCCESS", 7)) {
             unsigned long lastts = vi->getUpdateTs();
             char timebuf[64];
             strcat(result, ", Vector Index refreshed at : ");
