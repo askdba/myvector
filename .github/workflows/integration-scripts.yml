@@ -54,6 +54,11 @@
 #   scripts/test-ddl-dist-per-type.py  the MYVECTOR(...) DDL accepts each index
 #                                       type's own dist values and refuses the
 #                                       others, e.g. dist=IP on HNSW (#381)
+#   scripts/test-hnsw-bv-column.py     a MYVECTOR(type=HNSW_BV,...) column is
+#                                       VARBINARY on every MySQL version and
+#                                       takes bit vectors: insert, build, search,
+#                                       online=Y, storage=innodb, and a VECTOR
+#                                       column from an earlier version (#397)
 #   scripts/test-innodb-online.py      online=Y indexes with storage=innodb
 #                                       (RFC-005 Phase 1b): binlog updates, timer
 #                                       checkpoints of changed chunks, restart and
@@ -201,7 +206,7 @@ jobs:
                    "test-unloaded-index.py" "test-stale-index-overflow.py" \
                    "test-innodb-storage.py" "test-innodb-online.py" \
                    "test-online-restart-cycles.py" "test-cosine-zero-vector.py" \
-                   "test-ddl-dist-per-type.py" \
+                   "test-ddl-dist-per-type.py" "test-hnsw-bv-column.py" \
                    "test-knn-online.py" "test-innodb-migrate.py" \
                    "test-innodb-replicated.py" "test-innodb-takeover.py" \
                    "test-innodb-migrate-replicated.py" \

@@ -251,6 +251,25 @@ inline bool MyVectorDistSupported(const std::string& typeUpper,
     return false;
 }
 
+/* The SQL type the MYVECTOR(...) DDL rewrite gives a column (#397).
+ *   typeUpper     the index type, upper case
+ *   dim           the dim= option
+ *   storageBytes  bytes of one stored value in a VARBINARY column
+ *                 (MyVectorStorageLength() / MyVectorBVStorageLength())
+ *   nativeVector  the server has the VECTOR type (MySQL 9.0 and later)
+ * A float vector is VECTOR(dim) where the server has that type and VARBINARY
+ * elsewhere. A bit vector (HNSW_BV) is dim/8 bytes, not dim floats: a VECTOR
+ * column refuses it (ERROR 6136), so its column is VARBINARY on every
+ * version. */
+inline std::string MyVectorColumnSqlType(const std::string& typeUpper,
+                                         int dim,
+                                         size_t storageBytes,
+                                         bool nativeVector) {
+    if (nativeVector && typeUpper != "HNSW_BV")
+        return "VECTOR(" + std::to_string(dim) + ")";
+    return "VARBINARY(" + std::to_string(storageBytes) + ")";
+}
+
 /* Escape a value for safe interpolation into a single-quoted SQL string
  * literal (default SQL mode: backslash escapes enabled). Equivalent to
  * mysql_real_escape_string()'s default behavior, reimplemented locally

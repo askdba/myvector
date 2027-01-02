@@ -239,13 +239,10 @@ def run_tests(srv, args, component, rnd, failures):
     # exit before the 10000 cap. Hamming distances tie often: a row counts as
     # a hit if it is no farther than the k-th exact distance.
     bv_dim, bv_rows = 64, 5000
-    if component:
-        srv.sql(f"""CREATE TABLE tb (id INT PRIMARY KEY, cat INT NOT NULL,
-            v VARBINARY({bv_dim // 8 + 64}) COMMENT 'MYVECTOR COLUMN """
-                f"""type=hnsw_bv,dim={bv_dim},size={bv_rows + 1000},m=16,ef=100,idcol=id');""")
-    else:
-        srv.sql(f"""CREATE TABLE tb (id INT PRIMARY KEY, cat INT NOT NULL,
-            v MYVECTOR(type=HNSW_BV,dim={bv_dim},size={bv_rows + 1000},M=16,ef=100));""")
+    # The MYVECTOR(...) DDL on the plugin and on components: it makes a
+    # VARBINARY column for a bit vector on every MySQL version (#397).
+    srv.sql(f"""CREATE TABLE tb (id INT PRIMARY KEY, cat INT NOT NULL,
+        v MYVECTOR(type=HNSW_BV,dim={bv_dim},size={bv_rows + 1000},M=16,ef=100));""")
 
     def rand_bytes():
         return [rnd.randrange(256) for _ in range(bv_dim // 8)]

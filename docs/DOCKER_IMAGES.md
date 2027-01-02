@@ -200,7 +200,8 @@ docker exec myvector-test-97 mysql -uroot -pmyvector -e \
 ```
 
 Show the table definition (a column declared as `MYVECTOR(...)` on MySQL 9.x
-is rewritten to the native `VECTOR` type with this comment):
+is rewritten to the native `VECTOR` type with this comment; a `type=HNSW_BV`
+column to `VARBINARY`):
 
 ```bash
 docker exec myvector-test-97 mysql -uroot -pmyvector -e \

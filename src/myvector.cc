@@ -5069,14 +5069,17 @@ bool rewriteMyVectorColumnDef(const string& query, string& newQuery,
         else
             varblength = MyVectorBVStorageLength(dim);  // binary vector
 
-        string newColumn = "";
+        /* VECTOR(dim) on MySQL 9.0 and later, VARBINARY before; a bit-vector
+         * column (HNSW_BV) is VARBINARY on every version (#397): see
+         * MyVectorColumnSqlType(). */
 #if MYSQL_VERSION_ID >= 90000
-        newColumn = "VECTOR(" + to_string(dim) +
-                    ") COMMENT 'MYVECTOR Column |" + colinfo + "'";
+        const bool nativeVector = true;
 #else
-        newColumn = "VARBINARY(" + to_string(varblength) +
-                    ") COMMENT 'MYVECTOR Column |" + colinfo + "'";
+        const bool nativeVector = false;
 #endif
+        string newColumn =
+            MyVectorColumnSqlType(vtype, dim, varblength, nativeVector) +
+            " COMMENT 'MYVECTOR Column |" + colinfo + "'";
 
         if (addTrackingColumn) {
             newColumn =

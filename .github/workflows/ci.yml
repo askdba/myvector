@@ -738,4 +738,17 @@ jobs:
           echo "$COMMENT" | grep -q "$WANT" || { echo "FAIL: $T comment lacks $WANT"; exit 1; }
         done
 
+        # A bit-vector column (type=HNSW_BV) is VARBINARY on every MySQL
+        # version (#397): on 9.x the DDL made a VECTOR column, which refused
+        # bit vectors that do not read as floats (ERROR 6136).
+        echo "=== Testing MYVECTOR(type=HNSW_BV) column type ==="
+        $MYSQL_CMD ddltest -e "CREATE TABLE t_bv (id INT PRIMARY KEY, v MYVECTOR(type=HNSW_BV,dim=64,size=10));"
+        BVTYPE=$($MYSQL_CMD -s -N -e "SELECT data_type FROM information_schema.columns WHERE table_schema='ddltest' AND table_name='t_bv' AND column_name='v';")
+        echo "t_bv data type: $BVTYPE"
+        [ "$BVTYPE" = "varbinary" ] || { echo "FAIL: HNSW_BV column is $BVTYPE, not varbinary"; exit 1; }
+        $MYSQL_CMD ddltest -e "INSERT INTO t_bv VALUES (1, myvector_construct('[255,255,255,255,0,0,0,0]','i=string,o=bv'));"
+        BVHEX=$($MYSQL_CMD -s -N -e "SELECT LEFT(HEX(v), 16) FROM ddltest.t_bv WHERE id = 1;")
+        echo "t_bv value: $BVHEX"
+        [ "$BVHEX" = "FFFFFFFF00000000" ] || { echo "FAIL: stored bit vector is $BVHEX"; exit 1; }
+
         echo "=== All basic tests passed! ==="
