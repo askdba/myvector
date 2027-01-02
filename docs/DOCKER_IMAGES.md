@@ -311,7 +311,9 @@ docker exec myvector-test-97 mysql -uroot -pmyvector -e \
 
 If an index build fails with a socket connection error
 (`Can't connect to local MySQL server through socket ''`) or with
-`Error loading config file for index validation`, `myvector.cnf` is missing,
+`Error loading config file for index validation`, or on a component image
+with `No connection settings for the index request: the config file
+myvector.cnf ...`, `myvector.cnf` is missing,
 or it is not owned by `mysql` with mode `0600`. That is the case on an image of
 v1.26.12.1 or earlier, and on a data directory that one of them created: write
 the file as shown under

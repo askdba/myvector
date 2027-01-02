@@ -58,10 +58,11 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
   `MYVECTOR_INDEX_STATUS`, `MYVECTOR_INDEX_LOAD`, `MYVECTOR_INDEX_REFRESH` and
   `MYVECTOR_INDEX_DROP`, which check the column through that connection. Without the file
   the procedure returns an error row such as `ERROR: Error connecting to validate vector
-  index request: Can't connect to local MySQL server through socket ''`, and no index is
-  built. Check the returned text: it is not an SQL error. The Docker images of v1.26.12.1
-  and earlier do not contain the file; later images write it when a container is first
-  started on an empty data directory (see
+  index request: Can't connect to local MySQL server through socket ''` (on the component:
+  `ERROR: No connection settings for the index request: the config file myvector.cnf does
+  not exist.`), and no index is built. Check the returned text: it is not an SQL error.
+  The Docker images of v1.26.12.1 and earlier do not contain the file; later images write
+  it when a container is first started on an empty data directory (see
   [Docker images](DOCKER_IMAGES.md#first-start-myvectorcnf-and-the-index-directory)).
 - **Index files live in `myvector_index_dir`.** The plugin has this as a system variable
   (default `/mysqldata`, which must exist and be writable; it does not exist in the
@@ -75,15 +76,30 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
 
 ## Index options and DDL
 
-- **Option names are matched exactly, and an unknown `dist` falls back to L2** (#119).
-  Integer keys are case-sensitive, so `m=64` is ignored and the default is used; write
-  `M=64` (`MYVECTOR_INDEX_STATUS` shows the value in use, `M = 16`). Since v1.26.12 the
-  value of `dist` is matched in any case (`dist=cosine` was L2 before), and
-  `MYVECTOR_INDEX_STATUS` shows the metric in use, not the option as written. A value the
-  index type does not know is logged (`MyVector unknown dist option '...' for index ...,
-  using L2`) and L2 is used: an HNSW index knows `L2`, `Cosine`, `CosineNorm` and
-  `Angular`, a KNN index `L2`, `Cosine` and `IP`. So `dist=IP` on an HNSW column gives L2,
-  although the `MYVECTOR(...)` DDL accepts it; the DDL rejects other unknown values.
+- **Option names are matched exactly** (#119). Integer keys are case-sensitive, so `m=64`
+  is ignored and the default is used; write `M=64` (`MYVECTOR_INDEX_STATUS` shows the value
+  in use, `M = 16`). Since v1.26.12 the value of `dist` is matched in any case
+  (`dist=cosine` was L2 before), and `MYVECTOR_INDEX_STATUS` shows the metric in use, not
+  the option as written.
+- **Each index type has its own `dist` values, and the `MYVECTOR(...)` DDL refuses any
+  other** ([#381](https://github.com/askdba/myvector/issues/381)). A KNN index takes `L2`,
+  `Euclidean` (the same as `L2`), `Cosine` and `IP`; an HNSW index `L2`, `Euclidean`,
+  `Cosine`, `CosineNorm` and `Angular`; an HNSW_BV index `Hamming`, which it uses whether
+  or not `dist` is given. There is no inner-product HNSW index. `CREATE TABLE` or
+  `ALTER TABLE` with, say, `MYVECTOR(type=HNSW,...,dist=IP)` fails with `MYVECTOR column
+  dist option invalid: IP (type=HNSW accepts L2, Euclidean, Cosine, CosineNorm or
+  Angular)`. Up to v1.26.12.1 the DDL checked `dist` against one list for all types: it
+  accepted `dist=IP` on HNSW, `dist=CosineNorm` or `dist=Angular` on KNN, and any of
+  those values on HNSW_BV, and it refused `dist=Hamming`.
+- **A `dist` the index type does not know, in a column that already exists, falls back
+  to L2.** The check above is made by the `MYVECTOR(...)` DDL only. A column created by
+  an earlier version with `type=HNSW,dist=IP`, or a hand-written `MYVECTOR COLUMN` comment
+  with such a value, keeps working as before: the index is built with L2, the error log
+  gets `MyVector unknown dist option 'IP' for index ..., using L2` each time the index is
+  opened, and `MYVECTOR_INDEX_STATUS` shows `Distance : L2`. An HNSW_BV index uses Hamming
+  whatever its `dist` says. To get rid of the log line, change `dist=` in the column
+  comment with `ALTER TABLE ... MODIFY` to a value the type takes (`dist=L2` gives the
+  same index) and rebuild the index.
 - **`type` is case-insensitive** since v1.26.9-rc2 (`hnsw` and `HNSW` both build HNSW).
   A column comment written without the `|` marker (`MYVECTOR COLUMN type=hnsw,...`) now
   builds HNSW; on earlier versions it silently built a brute-force KNN index.

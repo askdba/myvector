@@ -19,6 +19,12 @@
 #                                       procedures needs MYVECTOR_ADMIN or SUPER
 #                                       of the account it runs as; EXECUTE on a
 #                                       procedure is enough to use it (#387)
+#   scripts/test-component-config-file.py  the component's myvector.cnf: one
+#                                       option per line, empty values, '|' and
+#                                       ',' in a value (#379); a removed or
+#                                       refused file is an error, and an
+#                                       online=Y index built while the listener
+#                                       is off warns (#380); nothing on the plugin
 #   scripts/test-udf-input-validation.py  myvector_construct/_bv stack and heap
 #                                       overflows, an undersized myvector_ann_set
 #                                       query vector, and an undersized vector
@@ -51,6 +57,9 @@
 #                                       checkpoint) keeps every row (#325)
 #   scripts/test-cosine-zero-vector.py a cosine index holds no zero vector,
 #                                       from a build or from an online insert (#334)
+#   scripts/test-ddl-dist-per-type.py  the MYVECTOR(...) DDL accepts each index
+#                                       type's own dist values and refuses the
+#                                       others, e.g. dist=IP on HNSW (#381)
 #   scripts/test-innodb-online.py      online=Y indexes with storage=innodb
 #                                       (RFC-005 Phase 1b): binlog updates, timer
 #                                       checkpoints of changed chunks, restart and
@@ -234,11 +243,13 @@ jobs:
                    "test-online-dml.py" "test-online-dml.py --key-type bigint" \
                    "test-distance-udf.py" "test-crash-regressions.py" \
                    "test-index-governance.py" "test-index-admin-privilege.py" \
+                   "test-component-config-file.py" \
                    "test-udf-input-validation.py" \
                    "test-hnsw-loader-hardening.py" "test-ef-search-clamp.py" \
                    "test-unloaded-index.py" "test-stale-index-overflow.py" \
                    "test-innodb-storage.py" "test-innodb-online.py" \
                    "test-online-restart-cycles.py" "test-cosine-zero-vector.py" \
+                   "test-ddl-dist-per-type.py" \
                    "test-knn-online.py" "test-innodb-migrate.py" \
                    "test-innodb-replicated.py" "test-innodb-takeover.py" \
                    "test-innodb-migrate-replicated.py" \
