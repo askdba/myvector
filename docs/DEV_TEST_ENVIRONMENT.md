@@ -135,6 +135,14 @@ already exists under the repo root (a real `git clone` of
 `MYSQL_SOURCE_DIR`; they don't re-clone if it's already present at the
 right tag.
 
+The scripts work from a `git worktree` checkout as well as from a normal
+clone (#398). Each checkout has its own `mysql-server-mysql-<ver>/` and its
+own build directories, so two checkouts can build at the same time; one
+checkout builds one version at a time.
+`scripts/test-build-scripts-worktree.sh` is the regression test: it runs
+every `scripts/build-*-docker.sh` in a worktree up to its first `cmake`
+call, in about a minute (CI job `build-scripts-worktree` in `ci.yml`).
+
 Resulting artifacts, confirmed present on this host after building:
 ```
 dist/component-8.4/libmyvector_component.so   dist/component-8.4/myvector.json
