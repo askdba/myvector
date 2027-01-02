@@ -12,6 +12,7 @@
 #include "myvector_innodb_store.h"
 #include "myvector_log.h"
 #include "myvector_udf_service.h"
+#include "myvector_version.h"
 #include <mysql/components/services/mysql_command_services.h>
 #ifdef MYVECTOR_HAS_EVENT_TRACKING_PARSE_SERVICE
 #include <mysql/components/util/event_tracking/event_tracking_parse_consumer_helper.h>
@@ -211,7 +212,7 @@ END_COMPONENT_REQUIRES();
 BEGIN_COMPONENT_METADATA(myvector)
 METADATA("mysql.author", "p3io"),
 METADATA("mysql.license", "GPL"),
-METADATA("mysql.component.version", "1.3.0"),
+METADATA("mysql.component.version", MYVECTOR_VERSION),
 END_COMPONENT_METADATA();
 
 /* Component declaration */

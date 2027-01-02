@@ -631,6 +631,11 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v4
 
+    # The version in include/myvector_version.h, in myvector.json and the
+    # newest release of CHANGELOG.md are one and the same (#383).
+    - name: Check version strings
+      run: ./scripts/check-version.sh
+
     - name: Build and run test_myvector_options
       run: |
         g++ -std=c++17 -Wall -Wextra -I include \

@@ -140,7 +140,12 @@ git push origin feature/issue-42-add-cosine-distance
 # - Request review from maintainers
 
 # After merge, maintainers will:
-# 1. Update CHANGELOG.md version header
+# 1. Update CHANGELOG.md version header, and set the same version in
+#    include/myvector_version.h (MYVECTOR_VERSION, and MYVECTOR_VERSION_MAJOR and
+#    MYVECTOR_VERSION_MINOR when they change) and in src/component_src/myvector.json
+#    (./scripts/check-version.sh compares them; CI and the release workflow run it).
+#    Commit and merge that before tagging: the tag must point at a commit that has it,
+#    or the release workflow creates no release.
 # 2. Create git tag: git tag -a v1.1.0 -m "Release v1.1.0"
 # 3. Push tag: git push origin v1.1.0
 # 4. Create GitHub Release

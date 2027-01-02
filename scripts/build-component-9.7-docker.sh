@@ -6,7 +6,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-MYSQL_TAG="${1:-mysql-9.7.0}"
+MYSQL_TAG="${1:-mysql-9.7.4}"
 OUTPUT_DIR="${2:-build/component}"
 
 echo "==> Building MyVector component for $MYSQL_TAG"

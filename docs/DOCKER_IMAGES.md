@@ -171,10 +171,17 @@ the data directory) and need only the file. Restart the container afterwards if
 you use online updates (`online=Y`): the binlog listener reads the file when
 the server starts.
 
-On a later image do not run these two commands: they replace the image's `myvector.cnf` with one that holds
+On a data directory that a later image set up (it has a `myvector.cnf`), do not run
+these two commands: they replace the image's `myvector.cnf` with one that holds
 the root password, which stops working when that password changes, and they point
 `myvector_index_dir` at the data directory even when it was set elsewhere, where the
-saved indexes are then not found.
+saved indexes are then not found. A later image does no setup on a data directory
+that already existed, or when a step of its setup failed (the container log has a
+`MyVector:` warning): there, run the command for what is missing, the file or the
+index directory, and leave the other as it is. Use your own root password in place
+of `myvector`, and on the plugin the path of `myvector_config_file` if you set one.
+If the index directory is set but not there (a volume that is not mounted), bring
+it back instead of changing `myvector_index_dir`: the saved indexes are in it.
 
 ## Quick Start (MySQL 8.4)
 
@@ -358,6 +365,9 @@ All tags are published for `linux/amd64` and `linux/arm64`.
 
 `ghcr.io/askdba/myvector:mysql26.7` (the component for the earlier Innovation
 release) still exists but is no longer built: it stays at v1.26.9. Use `mysql26.10`.
+`ghcr.io/askdba/myvector:mysql9.0` (MySQL 9.0.1, `linux/amd64` only, built in January
+2026) still exists too and is not maintained: MySQL 9.0 is no longer built or tested.
+Use `mysql9.7`.
 
 Each component image is based on the exact MySQL release its component was built
 against: a component built for one patch release can crash another (an 8.4.8 build
