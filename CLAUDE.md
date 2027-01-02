@@ -174,7 +174,7 @@ MySQL Server
 ## CI / Release workflow
 
 Workflows under `.github/workflows/`:
-- **ci.yml** — builds against MySQL 8.0, 8.4, 9.7 and runs integration tests; also builds and tests the component against MySQL 26.10 (non-blocking, `continue-on-error`)
+- **ci.yml** — builds against MySQL 8.0, 8.4, 9.7 and runs integration tests; also builds and tests the component against MySQL 26.10 (non-blocking, `continue-on-error`); job `build-scripts-worktree` runs `scripts/test-build-scripts-worktree.sh` (the Docker build scripts work from a `git worktree`, #398)
 - **docker-publish.yml** — builds and pushes multi-arch Docker images; `workflow_dispatch` only, started by `release.yml` on `v*` tags (dispatching on a non-version ref is refused by its guard)
 - **linter.yml** — actionlint only (no super-linter); see lessons below
 - **release.yml** — release automation; its `check-version` job runs `scripts/check-version.sh <tag>` and no release is created unless `include/myvector_version.h`, `src/component_src/myvector.json` and the newest release in `CHANGELOG.md` name the tagged version (`ci.yml` job `unit-tests` runs the same check without a tag), so set all three in the release-preparation commit
