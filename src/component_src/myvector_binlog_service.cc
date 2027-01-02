@@ -2066,7 +2066,8 @@ void BuildMyVectorIndexSQL(const char* db,
                            const char* action,
                            const char* trackingColumn,
                            AbstractVectorIndex* vi,
-                           char* errorbuf) {
+                           char* errorbuf,
+                           const MyVectorBuildResetFn& resetIndex) {
     strcpy(errorbuf, "SUCCESS");
     /* Read for every build; see ValidateVectorIndexRequest (#380). */
     ConnConfig cfg;
@@ -2184,7 +2185,9 @@ void BuildMyVectorIndexSQL(const char* db,
             goto cleanup;
         }
         escape_identifier(esc_tracking, sizeof(esc_tracking), trackingColumn);
-        unsigned long previous_ts = vi->getUpdateTs();
+        /* A build reads every row: its index is reset below, which also
+         * resets the watermark, once the rows are read (#399). */
+        unsigned long previous_ts = strcmp(action, "build") ? vi->getUpdateTs() : 0;
         char whereClause[1024];
         n = snprintf(whereClause, sizeof(whereClause),
                      " WHERE unix_timestamp(%s) > %lu AND unix_timestamp(%s) <= %lu",
@@ -2214,8 +2217,21 @@ void BuildMyVectorIndexSQL(const char* db,
         goto cleanup;
     }
 
+    /* The rows are here (mysql_store_result() has read them all), so nothing
+     * below fails for the connection, the lock or the query: only now does a
+     * build drop the index that was there (#399). Every error above leaves
+     * that index as it was, in memory and saved. */
+    if (resetIndex) {
+        std::string why;
+        if (!resetIndex(&why)) {
+            snprintf(errorbuf, MYVECTOR_BUFF_SIZE, "%.900s", why.c_str());
+            goto cleanup;
+        }
+    }
+
     // Advance the incremental watermark only after the query and result are
     // confirmed good; doing it before would skip rows on a query failure.
+    // (And after the reset above, which sets it to 0.)
     vi->setUpdateTs(current_ts);
 
     MYSQL_ROW row;

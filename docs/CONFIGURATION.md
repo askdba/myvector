@@ -89,7 +89,7 @@ Up to v1.26.12.1 the component read the file differently: an empty value ended t
 
 ### Validation Rules
 
-- **myvector_user_id**: Non-empty string. User must have `REPLICATION SLAVE`, `REPLICATION CLIENT`, and `SELECT` and `LOCK TABLES` on relevant tables (the component locks the table while it reads it for a build; without `LOCK TABLES` its build returns `LOCK TABLES failed: Access denied ...`), and `SELECT` on the view `mysql.myvector_columns` (read at server start to find the online indexes). See [Online index updates](ONLINE_INDEX_UPDATES.md#3-user-privileges-for-binlog-connection).
+- **myvector_user_id**: Non-empty string. User must have `REPLICATION SLAVE`, `REPLICATION CLIENT`, and `SELECT` and `LOCK TABLES` on relevant tables (a build locks the table while it reads it; without `LOCK TABLES` it returns `LOCK TABLES failed: Access denied ...` and leaves the index as it was), and `SELECT` on the view `mysql.myvector_columns` (read at server start to find the online indexes). See [Online index updates](ONLINE_INDEX_UPDATES.md#3-user-privileges-for-binlog-connection).
 - **myvector_user_password**: Any string. Stored in plain text in the config file—protect with file permissions.
 - **myvector_host**: Hostname or IP. Use `127.0.0.1` for local TCP; leave the option out for socket.
 - **myvector_port**: Integer 1–65535. Default 0 when using socket.

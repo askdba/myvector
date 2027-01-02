@@ -70,6 +70,15 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
   disk`: images after v1.26.12.1 set the variable to the data directory at first start,
   on earlier ones set it yourself). The component has no such variable: index files are written relative to the
   server's data directory.
+- **A build that fails after it has read the table has already dropped the previous
+  index.** A build that cannot read the table (no connection, `LOCK TABLES` or `SELECT`
+  refused) leaves the index as it was, in memory and saved (up to v1.26.12.1 it left an
+  empty index and saved it). But the new index is built in the place of the old one, not
+  next to it: once the rows are read the old index is dropped, searches see the new one
+  while it fills, and a build that then fails (the index is full, a row could not be
+  added, the save failed) does not bring the old one back. A build after the column's
+  options changed drops the old index before it reads the table. See
+  [Usage](usage.md#what-a-failed-build-leaves).
 - **A failed save is reported, not fatal.** Since v1.26.9-rc2 a build or `save` that cannot
   write the index returns `ERROR: ...` and leaves the server running. On v1.26.9-rc1 the
   same failure aborted `mysqld`.

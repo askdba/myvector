@@ -104,6 +104,11 @@
 #   scripts/test-knn-online.py          online (binlog) updates follow online=Y for
 #                                       KNN indexes too, and online=y is accepted
 #                                       for HNSW (#287)
+#   scripts/test-failed-build-keeps-index.py  a build that cannot read the table
+#                                       (LOCK TABLES or the SELECT refused)
+#                                       returns the error and keeps the index that
+#                                       was there, in memory and saved: files,
+#                                       storage=innodb, online=Y, KNN (#399)
 # Before the scripts, each job builds the Docker image of its library the way
 # docker-publish.yml does (Dockerfile.oraclelinux9, Dockerfile.component) and
 # runs scripts/smoke-readme.sh on it: the quick start on a fresh container, with
@@ -260,7 +265,8 @@ jobs:
                    "test-innodb-migrate-replicated.py" \
                    "test-innodb-tofile-replicated.py" \
                    "test-innodb-replicated-gr.py" \
-                   "test-innodb-catchup.py"; do
+                   "test-innodb-catchup.py" \
+                   "test-failed-build-keeps-index.py"; do
             read -r -a T <<< "$t"
             echo "::group::${t} (${KIND} ${MYSQL_VERSION})"
             if python3 "scripts/${T[0]}" "${ARGS[@]}" "${T[@]:1}"; then
