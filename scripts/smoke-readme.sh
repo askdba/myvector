@@ -51,8 +51,11 @@ wait_for_myvector() {
 	echo "Waiting for MySQL and MyVector UDFs to be ready..."
 	for _ in $(seq 1 "$MAX_ATTEMPTS"); do
 		ensure_container_running
+		# Over TCP: the entrypoint's temporary init server, on which the init
+		# scripts run (the plugin is installed there before the image writes
+		# myvector.cnf), has networking off, so only the final server answers.
 		if docker exec "$CONTAINER_NAME" \
-			mysqladmin ping -uroot -p"$MYSQL_ROOT_PASSWORD" --silent >/dev/null 2>&1; then
+			mysqladmin ping -h127.0.0.1 --protocol=TCP -uroot -p"$MYSQL_ROOT_PASSWORD" --silent >/dev/null 2>&1; then
 			ready_streak=$((ready_streak + 1))
 		else
 			ready_streak=0

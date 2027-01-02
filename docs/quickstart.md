@@ -49,8 +49,10 @@ docker exec myvector-db mysql -uroot -pmyvector \
 
 Without the file, step 4 returns
 `ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket ''`.
-On a later image these two commands are not needed and do no harm: they replace
-the image's `myvector.cnf` with one that uses the root password.
+On a later image do not run these two commands: they replace the image's `myvector.cnf` with one that holds
+the root password, which stops working when that password changes, and they point
+`myvector_index_dir` at the data directory even when it was set elsewhere, where the
+saved indexes are then not found.
 See [Configuration](CONFIGURATION.md) for the file and its required permissions.
 
 ## 2. Connect to MySQL
