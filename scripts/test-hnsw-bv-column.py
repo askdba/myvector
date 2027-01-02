@@ -15,7 +15,7 @@ Checks, on the plugin or a component:
      and later, VARBINARY before).
   2. Insert: bit vectors from myvector_construct(...,'i=string,o=bv') and
      'i=bv,o=bv' are stored byte for byte, also the ones a VECTOR column
-     refuses (NaN bytes; dim=40, 5 bytes).
+     refuses (NaN bytes; dim=40, 5 bytes); so is one from 'i=float,o=bv'.
   3. Build, status and search: MYVECTOR_INDEX_BUILD indexes every row,
      MYVECTOR_INDEX_STATUS shows HNSW_BV and Hamming, and myvector_ann_set and
      MYVECTOR_IS_ANN return the rows that are nearest by Hamming distance.
@@ -220,6 +220,14 @@ def main():
         got = stored("b_lower")
         record("2. a bit vector from 'i=bv,o=bv' (raw bytes) is inserted",
                not err and got.get(1, "")[:16] == "0102030405060708", err or f"HEX(v) = {got}")
+        # 'i=float,o=bv' makes one bit a float (1 if it is positive), in words
+        # of 64 bits: the first bit of a word is the top bit of its last byte.
+        floats = "[" + ",".join(["1"] + ["0"] * 62 + ["1"]) + "]"
+        _, err = run("INSERT INTO b_lower VALUES (2, myvector_construct("
+                     f"myvector_construct('{floats}'),'i=float,o=bv'));")
+        got = stored("b_lower")
+        record("2. a bit vector from 'i=float,o=bv' (64 floats) is inserted",
+               not err and got.get(2, "")[:16] == "0100000000000080", err or f"HEX(v) = {got}")
         # 5 bytes: not a whole number of floats, so a VECTOR column refused it.
         _, err = run("CREATE TABLE b40 (id INT PRIMARY KEY, "
                      "v MYVECTOR(type=HNSW_BV,dim=40,size=100));")

@@ -108,7 +108,11 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
   MYVECTOR(type=HNSW_BV,dim=...,...)` with the column's options: the column becomes
   `VARBINARY` and keeps its rows. Then insert the rows that were refused and rebuild the
   index (an `online=Y` index gets them by itself). A table that holds no rows can as well
-  be dropped and created again.
+  be dropped and created again. If the `ALTER TABLE` fails with `Data too long for column`,
+  the column holds values of more than `dim/8` bytes, which the statement does not cut:
+  `myvector_construct(..., 'i=float,o=bv')` returns whole 8-byte words, so 16 bytes for
+  `dim=72`. Such a value does not fit a `MYVECTOR(type=HNSW_BV,...)` column on any MySQL
+  version; use a `dim` that is a multiple of 64 with `i=float,o=bv`.
 - **`myvector_display()` prints a bit vector as floats on MySQL 9.0 and later.** A stored
   value has no type marker there (on MySQL 8.0 and 8.4 it has one, and the bytes are
   printed as numbers from 0 to 255), so the function reads every value as floats. Use
