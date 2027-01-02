@@ -38,7 +38,7 @@ The plugin opens a separate MySQL connection to read the binlog. This connection
 - **`REPLICATION SLAVE`** — to read binlog events
 - **`REPLICATION CLIENT`** — to read the binlog position and list the binary logs
 - **`SELECT`** on the base table — to read vector data when building/rebuilding the index
-- **`LOCK TABLES`** on the base table — a build locks the table while it reads it (without it the build returns `LOCK TABLES failed: Access denied ...` and the index is left as it was; up to v1.26.12.1 the plugin's build returned `SUCCESS` and left an empty index, see [Usage](usage.md#index-management))
+- **`LOCK TABLES`** on the base table — a build locks the table while it reads it (without it the build returns `LOCK TABLES failed: Access denied ...` and the index is left as it was; up to v1.26.12.1 the plugin's build returned `SUCCESS` and left an empty index, see [Usage](usage.md#what-a-failed-build-leaves))
 - **`SELECT`** on the view `mysql.myvector_columns` — read when the server starts, to find the online indexes (without it the plugin logs `Online indexes not opened: cannot read mysql.myvector_columns` and does not open them)
 
 > **Note:** Root access is not mandatory. A dedicated user with these privileges is sufficient (see [GitHub issue #81](https://github.com/askdba/myvector/issues/81)).
