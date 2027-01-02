@@ -574,7 +574,11 @@ KNNIndex::KNNIndex(const string& name, const string& options)
         } else if (!myvector_strcasecmp(distOpt.c_str(), "IP")) {
             m_distfn = computeIPDistance;
             m_dist = "IP";
-        } else if (myvector_strcasecmp(distOpt.c_str(), "L2"))
+        } else if (myvector_strcasecmp(distOpt.c_str(), "L2") &&
+                   myvector_strcasecmp(distOpt.c_str(), "Euclidean"))
+            /* Not an error that stops the index: a column comment written
+             * before the MYVECTOR(...) DDL checked dist per type (#381), or
+             * written by hand, keeps its index, with L2. */
             MYVEC_LOG_ERROR(
                 "MyVector unknown dist option '%s' for index %s, using L2",
                 distOpt.c_str(), name.c_str());
@@ -1241,7 +1245,14 @@ HNSWMemoryIndex::HNSWMemoryIndex(const string& name, const string& options)
             m_dist = "CosineNorm";
         else if (!myvector_strcasecmp(distOpt.c_str(), "Angular"))
             m_dist = "Angular";
-        else if (distOpt.size() && myvector_strcasecmp(distOpt.c_str(), "L2"))
+        else if (m_type == "HNSW_BV" &&
+                 !myvector_strcasecmp(distOpt.c_str(), "Hamming"))
+            ; /* what an HNSW_BV index uses whatever dist= says: see getSpace() */
+        else if (distOpt.size() && myvector_strcasecmp(distOpt.c_str(), "L2") &&
+                 myvector_strcasecmp(distOpt.c_str(), "Euclidean"))
+            /* Not an error that stops the index: a column created before
+             * the MYVECTOR(...) DDL checked dist per type (#381), e.g.
+             * type=HNSW,dist=IP, keeps its index, with L2. */
             MYVEC_LOG_ERROR(
                 "MyVector unknown dist option '%s' for index %s, using L2",
                 distOpt.c_str(), name.c_str());
@@ -5032,23 +5043,24 @@ bool rewriteMyVectorColumnDef(const string& query, string& newQuery,
             break;
         }
 
-        /* dist is matched case-insensitively by the index implementations
-         * (see HNSWMemoryIndex / KNNIndex constructors); reject anything
-         * they wouldn't recognize here instead of letting it silently fall
-         * back to L2 at index-build/open time. */
+        /* dist must be a metric this index type acts on (#381). The lists
+         * are in MyVectorDistValuesForType(); the value is matched in any
+         * case, as the index implementations match it. A value the type
+         * does not know (dist=IP on HNSW, dist=Angular on KNN, anything but
+         * Hamming on HNSW_BV) used to pass here when another type knew it,
+         * and the index was then built with L2 (HNSW_BV: Hamming) with
+         * at most a line in the error log. */
         string distOpt = vo.getOption("dist");
-        if (distOpt.length()) {
-            string distUpper = distOpt;
-            transform(distUpper.begin(), distUpper.end(), distUpper.begin(),
-                      [](unsigned char c) { return static_cast<char>(toupper(c)); });
-            if (distUpper != "L2" && distUpper != "EUCLIDEAN" &&
-                distUpper != "COSINE" && distUpper != "COSINENORM" &&
-                distUpper != "ANGULAR" && distUpper != "IP") {
-                error_msg = "MYVECTOR column dist option invalid: " + distOpt;
-                MYVEC_LOG_ERROR("%s.", error_msg.c_str());
-                error = true;
-                break;
-            }
+        if (distOpt.length() && !MyVectorDistSupported(vtype, distOpt)) {
+            /* The message goes into SIGNAL ... MESSAGE_TEXT (128 chars). */
+            if (distOpt.length() > 20)
+                distOpt = distOpt.substr(0, 20) + "...";
+            error_msg = "MYVECTOR column dist option invalid: " + distOpt +
+                        " (type=" + vtype + " accepts " +
+                        MyVectorDistValuesText(vtype) + ")";
+            MYVEC_LOG_ERROR("%s.", error_msg.c_str());
+            error = true;
+            break;
         }
 
         size_t varblength = 0;
