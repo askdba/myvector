@@ -429,6 +429,15 @@ MyVectorDistanceFn myvector_distance_fn(const char* name, size_t len);
 
 #define MYVECTOR_BUFF_SIZE 1024
 
+/* What a MYVECTOR_INDEX_BUILD gives BuildMyVectorIndexSQL() to reset the
+ * index with: drop the index that is there, in memory and saved, and start an
+ * empty one. Called once, when the build has connected, locked the table and
+ * read its rows, and before the first row is added: a build that fails
+ * earlier has dropped nothing (#399). False: the index may not be built
+ * after all; *why is the message for the caller, and nothing was dropped.
+ * Empty for a refresh, which adds rows to the index that is there. */
+typedef std::function<bool(std::string* why)> MyVectorBuildResetFn;
+
 /** Bit packing for binary vectors (1 bit per dimension). */
 constexpr unsigned int BITS_PER_BYTE = 8;
 

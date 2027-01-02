@@ -1242,7 +1242,8 @@ void BuildMyVectorIndexSQL(const char* db,
                            const char* action,
                            const char* trackingColumn,
                            AbstractVectorIndex* vi,
-                           char* errorbuf) {
+                           char* errorbuf,
+                           const MyVectorBuildResetFn& resetIndex) {
     strcpy(errorbuf, "SUCCESS");
     size_t nRows = 0;
     size_t nZero = 0;  // zero vectors a cosine index skipped
@@ -1284,6 +1285,7 @@ void BuildMyVectorIndexSQL(const char* db,
                  MYVECTOR_BUFF_SIZE,
                  "Error in new connection to build vector index : %s.",
                  mysql_error(&mysql));
+        mysql_close(&mysql);
         return;
     }
 
@@ -1303,8 +1305,15 @@ void BuildMyVectorIndexSQL(const char* db,
 
     snprintf(
         query, sizeof(query), "SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    /* Each failure below is reported and ends the build with the connection
+     * closed (which also gives up the table lock). These returned without a
+     * message, so the caller saw SUCCESS for a build that added no row, and a
+     * query that failed went on to read a result that was not there (#399).
+     * The messages are the component's. */
     if (mysql_real_query(&mysql, query, strlen(query))) {
-        // TODO
+        snprintf(errorbuf, MYVECTOR_BUFF_SIZE, "SET isolation failed: %s",
+                 mysql_error(&mysql));
+        mysql_close(&mysql);
         return;
     }
 
@@ -1315,7 +1324,9 @@ void BuildMyVectorIndexSQL(const char* db,
              qtable.c_str());  // No DMLs during build.
 
     if (mysql_real_query(&mysql, query, strlen(query))) {
-        // TODO
+        snprintf(errorbuf, MYVECTOR_BUFF_SIZE, "LOCK TABLES failed: %s",
+                 mysql_error(&mysql));
+        mysql_close(&mysql);
         return;
     }
 
@@ -1333,7 +1344,10 @@ void BuildMyVectorIndexSQL(const char* db,
     if (!strcmp(action, "refresh") || strlen(trackingColumn)) {
         char whereClause[1024];
 
-        unsigned long previous_ts = vi->getUpdateTs();
+        /* A build does not start from the watermark of the build or refresh
+         * before it: its index is reset below, which also resets the
+         * watermark, once the rows are read (#399). */
+        unsigned long previous_ts = strcmp(action, "build") ? vi->getUpdateTs() : 0;
         snprintf(
             whereClause,
             sizeof(whereClause),
@@ -1345,15 +1359,41 @@ void BuildMyVectorIndexSQL(const char* db,
         strcat(query, whereClause);
     }
 
-    vi->setUpdateTs(current_ts);
-
     debug_print("Final Build Query : %s", query);
 
     if (mysql_real_query(&mysql, query, strlen(query))) {
-        // TODO
+        snprintf(errorbuf, MYVECTOR_BUFF_SIZE, "Build query failed: %s",
+                 mysql_error(&mysql));
+        mysql_close(&mysql);
+        return;
     }
 
     MYSQL_RES* result = mysql_store_result(&mysql);
+    if (!result) {
+        snprintf(errorbuf, MYVECTOR_BUFF_SIZE, "store_result failed: %s",
+                 mysql_error(&mysql));
+        mysql_close(&mysql);
+        return;
+    }
+
+    /* The rows are here (mysql_store_result() has read them all), so nothing
+     * below fails for the connection, the lock or the query: only now does a
+     * build drop the index that was there (#399). Every error above leaves
+     * that index as it was, in memory and saved. */
+    if (resetIndex) {
+        std::string why;
+        if (!resetIndex(&why)) {
+            snprintf(errorbuf, MYVECTOR_BUFF_SIZE, "%.900s", why.c_str());
+            mysql_free_result(result);
+            mysql_close(&mysql);
+            return;
+        }
+    }
+
+    /* The watermark of this build or refresh, set once the rows are read: a
+     * query that failed no longer moves it. (And after the reset above, which
+     * sets it to 0.) */
+    vi->setUpdateTs(current_ts);
 
     MYSQL_ROW row;
 

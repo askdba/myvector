@@ -6266,7 +6266,8 @@ void BuildMyVectorIndexSQL(const char* db,
                            const char* action,
                            const char* trackingColumn,
                            AbstractVectorIndex* vi,
-                           char* errorbuf);
+                           char* errorbuf,
+                           const MyVectorBuildResetFn& resetIndex);
 
 bool ValidateVectorIndexRequest(const char* vecid,
                                 const char* pkidcol,
@@ -6365,6 +6366,7 @@ void myvector_open_index_impl(char* vecid,
      * dropped and recreated -- keeps the space, dim, M, ef and size it was
      * created with, so rebuilding it silently used the old metric and
      * parameters (#283). Drop it and open a new one from the current options. */
+    bool droppedForOptions = false;  // the index of the earlier options is gone
     if (vi && !strcmp(action, "build") &&
         vi->getOptions() != effective_details) {
         /* Replicated mode: a build this server may not do (RFC-005 4.10) is
@@ -6402,11 +6404,12 @@ void myvector_open_index_impl(char* vecid,
                        vecid, vi->getOptions().c_str(), effective_details);
         vi->unlockShared();  /// taken by get(); closeAndDrop needs it released
         const string current(effective_details);
-        g_indexes.closeAndDrop(vecid, myvector_index_dir,
-                               [&current](AbstractVectorIndex* idx) {
-                                   return idx->getOptions() != current;
-                               },
-                               false, nullptr, /* replaced = */ true);
+        droppedForOptions =
+            g_indexes.closeAndDrop(vecid, myvector_index_dir,
+                                   [&current](AbstractVectorIndex* idx) {
+                                       return idx->getOptions() != current;
+                                   },
+                                   false, nullptr, /* replaced = */ true);
         /// kept if another build already replaced it; has() first, so the usual
         /// case (gone) doesn't log get()'s "index not found" error
         vi = g_indexes.has(vecid) ? g_indexes.get(vecid) : nullptr;
@@ -6621,12 +6624,6 @@ void myvector_open_index_impl(char* vecid,
                          " the server log). Rebuild it with MYVECTOR_INDEX_BUILD.",
                          vecid);
         }
-    } else if (!strcmp(action, "build")) {
-        vi->rebuildIndex(myvector_index_dir);  // drop and start new, atomically
-        buildEnd.index = vi;
-
-        if (nthreads >= 2)
-            vi->startParallelBuild(nthreads);
     } else if (!strcmp(action, "refresh")) {
         /* The checks above saw the index as it was then. In replicated mode
          * the follower thread may have put its writer's copy in the graph's
@@ -6662,6 +6659,30 @@ void myvector_open_index_impl(char* vecid,
         veccol = strchr(table, '.');
         *veccol = 0;
         veccol++;
+        /* A build drops the index that is there, in memory and saved, and
+         * starts an empty one. It does that only once it has the table's rows
+         * (#399): BuildMyVectorIndexSQL calls this when it has connected,
+         * locked the table and read the rows, and before it adds the first
+         * one. A build that fails earlier leaves the index as it was. */
+        bool indexReset = false;
+        MyVectorBuildResetFn resetIndex;
+        if (!strcmp(action, "build"))
+            resetIndex = [&](std::string* why) {
+                /* Replicated mode: the check above saw the index as it was
+                 * before the rows were read; the follower thread may have
+                 * put its writer's copy in the graph's place since. */
+                string problem = vi->writeProblem(action);
+                if (!problem.empty()) {
+                    *why = "ERROR: index " + indexName + ": " + problem;
+                    return false;
+                }
+                vi->rebuildIndex(myvector_index_dir);  // drop and start new, atomically
+                buildEnd.index = vi;
+                if (nthreads >= 2)
+                    vi->startParallelBuild(nthreads);
+                indexReset = true;
+                return true;
+            };
         BuildMyVectorIndexSQL(db,
                               table,
                               pkidcol,
@@ -6669,9 +6690,30 @@ void myvector_open_index_impl(char* vecid,
                               action,
                               trackingColumn.c_str(),
                               vi,
-                              errorbuf);
+                              errorbuf,
+                              resetIndex);
+        if (!strcmp(action, "build") && !indexReset) {
+            /* The build ended before it reset the index: nothing was dropped,
+             * and nothing is saved over what is there (#399). errorbuf says
+             * why; it never says SUCCESS here, but a caller must not read a
+             * build that added no row as one. (Except the index of the
+             * column's earlier options, which was dropped above to open this
+             * one: say so.) */
+            if (!strncmp(errorbuf, "SUCCESS", 7))
+                snprintf(errorbuf, sizeof(errorbuf), "ERROR: the table could not be read");
+            const size_t len = strnlen(errorbuf, sizeof(errorbuf));
+            snprintf(result, MYVECTOR_BUFF_SIZE, "%.850s%s The index was not built; %s",
+                     errorbuf, len > 0 && errorbuf[len - 1] == '.' ? "" : ".",
+                     droppedForOptions
+                         ? "the one built from the column's earlier options was dropped "
+                           "before the build."
+                         : "it is left as it was.");
+            return;
+        }
         strcpy(result, errorbuf);
-        if (!strcmp(action, "refresh")) {
+        /* Only a refresh that worked says when: after an error the watermark
+         * is the one of the refresh or build before it. */
+        if (!strcmp(action, "refresh") && !strncmp(result, "SUCCESS", 7)) {
             unsigned long lastts = vi->getUpdateTs();
             char timebuf[64];
             strcat(result, ", Vector Index refreshed at : ");
