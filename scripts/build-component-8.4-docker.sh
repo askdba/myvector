@@ -68,7 +68,10 @@ docker run --rm \
     MYSQL_WORKSPACE="/workspace/mysql-server-${MYSQL_TAG}"
     # The tree is owned by the host user, not root: without this, git refuses it
     # ("dubious ownership"), the tag check below fails, and every run re-clones.
-    git config --global --add safe.directory "$MYSQL_WORKSPACE"
+    # "-C /": in a git worktree checkout, /workspace/.git is a file that points to a
+    # host path this container does not have, and git started in /workspace (the
+    # working directory here) stops on it, even for "config --global" (#398).
+    git -C / config --global --add safe.directory "$MYSQL_WORKSPACE"
     NEED_CLONE=true
     if [ -d "$MYSQL_WORKSPACE/.git" ]; then
       CURRENT_TAG="$(git -C "$MYSQL_WORKSPACE" describe --tags --exact-match 2>/dev/null \

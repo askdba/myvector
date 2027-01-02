@@ -86,7 +86,10 @@ docker run --rm \
     # CURRENT_TAG stays empty, NEED_CLONE stays true, and the "rm -rf
     # $MYSQL_WORKSPACE" further down destroys the entire shared checkout
     # (including bld-${ARCH}, used by the component build) on every run.
-    git config --global --add safe.directory "$MYSQL_WORKSPACE"
+    # "-C /": in a git worktree checkout, /workspace/.git is a file that points to a
+    # host path this container does not have, and git started in /workspace (the
+    # working directory here) stops on it, even for "config --global" (#398).
+    git -C / config --global --add safe.directory "$MYSQL_WORKSPACE"
     if [ -d "$MYSQL_WORKSPACE/.git" ]; then
       CURRENT_TAG="$(git -C "$MYSQL_WORKSPACE" describe --tags --exact-match 2>/dev/null \
         || git -C "$MYSQL_WORKSPACE" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
