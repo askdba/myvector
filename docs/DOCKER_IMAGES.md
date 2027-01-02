@@ -171,10 +171,14 @@ the data directory) and need only the file. Restart the container afterwards if
 you use online updates (`online=Y`): the binlog listener reads the file when
 the server starts.
 
-On a later image do not run these two commands: they replace the image's `myvector.cnf` with one that holds
+On a data directory that a later image set up (it has a `myvector.cnf`), do not run
+these two commands: they replace the image's `myvector.cnf` with one that holds
 the root password, which stops working when that password changes, and they point
 `myvector_index_dir` at the data directory even when it was set elsewhere, where the
-saved indexes are then not found.
+saved indexes are then not found. A later image does no setup on a data directory
+that already existed, or when a step of its setup failed (the container log has a
+`MyVector:` warning): there, run the command for what is missing, the file or the
+index directory, and leave the other as it is.
 
 ## Quick Start (MySQL 8.4)
 
