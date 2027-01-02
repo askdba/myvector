@@ -60,6 +60,10 @@ MYVECTOR_SMOKE_STANFORD=1 ./scripts/smoke-published-images.sh
 ```bash
 bash scripts/smoke-readme.sh ghcr.io/askdba/myvector:mysql8.4
 ```
+It follows the quick start on a fresh container with no setup inside it (table, vectors,
+index build, ANN search, restart, load, search), so it needs what the images set up at
+first start (`scripts/docker/myvector-initdb.sh`: `myvector.cnf` and, on the plugin images,
+the index directory). It fails on the images of v1.26.12.1 and earlier (#378).
 
 **Online index updates test:**
 ```bash
@@ -176,7 +180,7 @@ Workflows under `.github/workflows/`:
 - **release.yml** — release automation
 - **pre-release-gate.yml** — runs `scripts/pre-release-test.sh` (Phase 1 smoke, Phase 2 RFC-004/edge cases, Phase 3 lifecycle regression) against a freshly built component per MySQL version, on push/PR to `main` touching `src/`, `include/`, `sql/`, or the build scripts; blocking for 8.4 and 9.7, non-blocking for 26.10; catches regressions before a release tag instead of only at manual pre-release-gate time
 - **myvectorbench.yml** — runs the ANN benchmark (`scripts/myvectorbench.py`) on `v*` tags, or manually via `workflow_dispatch`
-- **integration-scripts.yml** — runs the Docker-based test scripts (`scripts/test-*.py`: filtered search, `ef_search`, online updates, input validation, loader hardening, `storage=innodb` and replicated mode; the list is at the top of the workflow file) against the plugin (8.4) and components (8.4, 9.7, 26.10) built with the Docker build scripts, on push/PR to `main` touching `src/`, `include/`, `sql/`, the build scripts or `scripts/test-*.py`; blocking
+- **integration-scripts.yml** — runs the Docker-based test scripts (`scripts/test-*.py`: filtered search, `ef_search`, online updates, input validation, loader hardening, `storage=innodb` and replicated mode; the list is at the top of the workflow file) against the plugin (8.4) and components (8.4, 9.7, 26.10) built with the Docker build scripts, on push/PR to `main` touching `src/`, `include/`, `sql/`, the build scripts or `scripts/test-*.py`; blocking. Each job first builds the Docker image of its library (`Dockerfile.oraclelinux9`, `Dockerfile.component`) and runs `scripts/smoke-readme.sh` on it, also when only those Dockerfiles, `scripts/docker/` or the smoke script change
 - **deploy-docs.yml** — builds the MkDocs Material site and deploys it to GitHub Pages on push to `main` touching `docs/**` or `mkdocs.yml`
 - **benchmark-issue79.yml** — legacy, scoped to the old `fix/issue-79` branch only; not part of the general CI surface
 

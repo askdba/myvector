@@ -178,9 +178,11 @@ jobs:
               .
             docker run --rm --platform "linux/${arch}" \
               "myvector-smoke:${{ matrix.mysql-version }}-${arch}" \
-              /bin/sh -c "test -f /usr/lib/mysql/plugin/myvector.so && test -f /docker-entrypoint-initdb.d/myvectorplugin.sql"
+              /bin/sh -c "test -f /usr/lib/mysql/plugin/myvector.so && test -f /docker-entrypoint-initdb.d/myvectorplugin.sql && test -f /docker-entrypoint-initdb.d/myvectorplugin.sql.setup.sh && ! test -x /docker-entrypoint-initdb.d/myvectorplugin.sql.setup.sh"
           done
 
+      # Follows the quick start on a fresh container: table, vectors, index
+      # build, search, and again after a restart (#378).
       - name: Smoke test README examples
         run: |
           for arch in amd64 arm64; do
@@ -324,9 +326,11 @@ jobs:
               .
             docker run --rm --platform "linux/${arch}" \
               "myvector-component-smoke:${{ matrix.mysql-version }}-${arch}" \
-              /bin/sh -c "test -f /usr/lib/mysql/plugin/myvector.so && test -f /usr/lib/mysql/plugin/myvector.json && test -f /docker-entrypoint-initdb.d/myvector_install_component.sql && test -f /usr/share/myvector/myvector_uninstall_component.sql"
+              /bin/sh -c "test -f /usr/lib/mysql/plugin/myvector.so && test -f /usr/lib/mysql/plugin/myvector.json && test -f /docker-entrypoint-initdb.d/myvector_install_component.sql && test -f /docker-entrypoint-initdb.d/myvector_install_00_setup.sh && ! test -x /docker-entrypoint-initdb.d/myvector_install_00_setup.sh && test -f /usr/share/myvector/myvector_uninstall_component.sql"
           done
 
+      # Follows the quick start on a fresh container: table, vectors, index
+      # build, search, and again after a restart (#378).
       - name: Smoke test README examples
         run: |
           for arch in amd64 arm64; do

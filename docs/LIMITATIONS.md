@@ -60,12 +60,15 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
   the procedure returns an error row such as `ERROR: Error connecting to validate vector
   index request: Can't connect to local MySQL server through socket ''` (on the component:
   `ERROR: No connection settings for the index request: the config file myvector.cnf does
-  not exist.`), and no index is built. Check the returned text: it is not an SQL error. The Docker images do not contain
-  the file (see [Docker images](DOCKER_IMAGES.md)).
+  not exist.`), and no index is built. Check the returned text: it is not an SQL error.
+  The Docker images of v1.26.12.1 and earlier do not contain the file; later images write
+  it when a container is first started on an empty data directory (see
+  [Docker images](DOCKER_IMAGES.md#first-start-myvectorcnf-and-the-index-directory)).
 - **Index files live in `myvector_index_dir`.** The plugin has this as a system variable
   (default `/mysqldata`, which must exist and be writable; it does not exist in the
   Docker images, where a build then returns `ERROR: index built but could not be saved to
-  disk`). The component has no such variable: index files are written relative to the
+  disk`: images after v1.26.12.1 set the variable to the data directory at first start,
+  on earlier ones set it yourself). The component has no such variable: index files are written relative to the
   server's data directory.
 - **A failed save is reported, not fatal.** Since v1.26.9-rc2 a build or `save` that cannot
   write the index returns `ERROR: ...` and leaves the server running. On v1.26.9-rc1 the
