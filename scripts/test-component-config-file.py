@@ -98,8 +98,11 @@ class Server:
         return rows
 
     def ping(self):
+        # Over TCP: the entrypoint's temporary init server has networking off,
+        # so only the final server answers.
         return sh(["docker", "exec", self.name, "mysqladmin", "ping", "-uroot",
-                   f"-p{PW}", "--silent"], check=False).returncode == 0
+                   f"-p{PW}", "-h127.0.0.1", "--protocol=TCP", "--silent"],
+                  check=False).returncode == 0
 
     def wait_ready(self, first=True):
         for _ in range(120):

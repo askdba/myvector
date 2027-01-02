@@ -310,8 +310,13 @@ BEGIN
         -- replace the first. The error log has both.
         IF (action = 'build' OR action = 'load') AND LEFT(status, 7) = 'SUCCESS' THEN
           SET extra = IFNULL(MYVECTOR_SEARCH_OPEN_UDF(myvectorcolumn, colinfo, '', 'online_warning', ''), '');
-          IF extra = '' AND action = 'build' THEN
-            SET extra = IFNULL(MYVECTOR_SEARCH_OPEN_UDF(myvectorcolumn, colinfo, '', 'replica_warning', ''), '');
+          -- Asked for every build, also when the online warning is the one
+          -- shown: the function writes its warning to the error log.
+          IF action = 'build' THEN
+            SET temp = IFNULL(MYVECTOR_SEARCH_OPEN_UDF(myvectorcolumn, colinfo, '', 'replica_warning', ''), '');
+            IF extra = '' THEN
+              SET extra = temp;
+            END IF;
           END IF;
           SET extra = LEFT(extra, 128);
           IF extra <> '' THEN
