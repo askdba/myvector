@@ -19,6 +19,12 @@
 #                                       procedures needs MYVECTOR_ADMIN or SUPER
 #                                       of the account it runs as; EXECUTE on a
 #                                       procedure is enough to use it (#387)
+#   scripts/test-component-config-file.py  the component's myvector.cnf: one
+#                                       option per line, empty values, '|' and
+#                                       ',' in a value (#379); a removed or
+#                                       refused file is an error, and an
+#                                       online=Y index built while the listener
+#                                       is off warns (#380); nothing on the plugin
 #   scripts/test-udf-input-validation.py  myvector_construct/_bv stack and heap
 #                                       overflows, an undersized myvector_ann_set
 #                                       query vector, and an undersized vector
@@ -196,6 +202,7 @@ jobs:
                    "test-online-dml.py" "test-online-dml.py --key-type bigint" \
                    "test-distance-udf.py" "test-crash-regressions.py" \
                    "test-index-governance.py" "test-index-admin-privilege.py" \
+                   "test-component-config-file.py" \
                    "test-udf-input-validation.py" \
                    "test-hnsw-loader-hardening.py" "test-ef-search-clamp.py" \
                    "test-unloaded-index.py" "test-stale-index-overflow.py" \

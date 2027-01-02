@@ -582,6 +582,16 @@ void myvector_set_listener_conn_ids(ListenerConnIdsFn fn);
  * column's MYVECTOR options. */
 std::string myvector_replica_warning(const char* vecid, const char* options);
 
+/* #380: whether the component's binlog listener is off (not configured when
+ * the component started, disabled, or stopped), with the reason in *why and
+ * the same in at most 37 characters in *brief (for a SIGNAL). */
+typedef bool (*ListenerOffFn)(std::string* why, std::string* brief);
+void myvector_set_listener_off(ListenerOffFn fn);
+/* "" or a warning for whoever built or loaded the online=Y index `vecid`
+ * while the listener is off: nothing applies row changes to it. options: the
+ * column's MYVECTOR options. Always "" on the plugin. */
+std::string myvector_online_warning(const char* vecid, const char* options);
+
 /* The loaded indexes that follow the binlog by GTID, with their base sets. */
 void myvector_gtid_indexes(std::vector<std::pair<std::string, MyVectorGtidSet>>* out);
 /* The index named db.table.column can't be brought up to date: unload it.

@@ -2207,6 +2207,8 @@ static std::atomic<GtidListenerFn> g_gtid_listener{nullptr};
 void myvector_set_gtid_listener(GtidListenerFn fn) { g_gtid_listener = fn; }
 static std::atomic<ListenerConnIdsFn> g_listener_conn_ids{nullptr};
 void myvector_set_listener_conn_ids(ListenerConnIdsFn fn) { g_listener_conn_ids = fn; }
+static std::atomic<ListenerOffFn> g_listener_off{nullptr};
+void myvector_set_listener_off(ListenerOffFn fn) { g_listener_off = fn; }
 static GtidListenerState myvector_gtid_listener_state(MyVectorGtidSet* seen) {
     GtidListenerFn fn = g_gtid_listener.load();
     return fn ? fn(seen) : GtidListenerState::kNotRunning;
@@ -2518,6 +2520,23 @@ bool HNSWMemoryIndex::installFromStore(StoreRead* r, bool requireSaved) {
 }
 
 static bool myvector_parse_storage(const std::string& text, bool* innodb);
+
+std::string myvector_online_warning(const char* vecid, const char* options) {
+    ListenerOffFn fn = g_listener_off.load();
+    std::string why, brief;
+    if (!fn || !fn(&why, &brief))
+        return "";
+    MyVectorOptions vo(options ? options : "");
+    if (!onlineOption(vo))
+        return "";
+    MYVEC_LOG_WARN("Index %s is online=Y, but online index updates are off: %s. Row "
+                   "changes do not reach the index. Restart the server (or reinstall "
+                   "the component), then build the index again.",
+                   vecid, why.c_str());
+    /* A SIGNAL carries 128 characters. */
+    return "Online index updates are off (" + brief +
+           "): restart the server, then build this online=Y index again.";
+}
 
 std::string myvector_replica_warning(const char* vecid, const char* options) {
     IndexStore* st = myvector_index_store();
@@ -6309,6 +6328,12 @@ void myvector_open_index_impl(char* vecid,
         /* RFC-005 4.8, asked by the procedures after a build or a move to
          * storage=innodb: "" or a warning for the caller. */
         snprintf(result, 255, "%s", myvector_replica_warning(vecid, effective_details).c_str());
+        return;
+    }
+    if (!strcmp(action, "online_warning")) {
+        /* #380, asked by the procedures after a build or a load: "" or a
+         * warning that nothing applies row changes to this online index. */
+        snprintf(result, 255, "%s", myvector_online_warning(vecid, effective_details).c_str());
         return;
     }
     const bool migrates = !strcmp(action, "migrate") || !strcmp(action, "migrate_finish");
