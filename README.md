@@ -126,7 +126,10 @@ the root password, which stops working when that password changes, and they poin
 saved indexes are then not found. A later image does no setup on a data directory
 that already existed, or when a step of its setup failed (the container log has a
 `MyVector:` warning): there, run the command for what is missing, the file or the
-index directory, and leave the other as it is.
+index directory, and leave the other as it is. Use your own root password in place
+of `myvector`, and on the plugin the path of `myvector_config_file` if you set one.
+If the index directory is set but not there (a volume that is not mounted), bring
+it back instead of changing `myvector_index_dir`: the saved indexes are in it.
 
 ### 2. Connect to MySQL
 
