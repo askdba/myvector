@@ -20,7 +20,12 @@ import sys
 DATA_FILE = "docs/data/performance.json"
 
 # The cells the release table shows, in display order.
-CELLS = [("8.4", "plugin"), ("8.4", "component"), ("9.7", "component"), ("26.7", "component")]
+CELLS = [("8.4", "plugin"), ("8.4", "component"), ("9.7", "component"), ("26.10", "component")]
+
+# The benchmark workflow ran MySQL 26.7 as its Innovation cell up to v1.26.12.1
+# and runs 26.10 since (#383). A tag with no result for a cell gets the result
+# of the cell it replaced, shown under that cell's own name.
+EARLIER_CELLS = {("26.10", "component"): ("26.7", "component")}
 
 
 class UpdateError(Exception):
@@ -40,10 +45,16 @@ def release_block(tag, list_files, read_file):
     """Build the release block from the tag's newest run per cell."""
     files = list_files()
     cells, workload = [], None
-    for mysql, build in CELLS:
+    for cell in CELLS:
+        mysql, build = cell
         path = _newest_run(files, mysql, build, tag)
+        if path is None and cell in EARLIER_CELLS:
+            earlier = EARLIER_CELLS[cell]
+            path = _newest_run(files, *earlier, tag)
+            if path is not None:
+                mysql, build = earlier
         if path is None:
-            raise UpdateError(f"no {tag} result for MySQL {mysql} {build} on the benchmarks branch")
+            raise UpdateError(f"no {tag} result for MySQL {cell[0]} {cell[1]} on the benchmarks branch")
         result = json.loads(read_file(path))
         m = result["metrics"]
         recall = m.get("recall_at_10")

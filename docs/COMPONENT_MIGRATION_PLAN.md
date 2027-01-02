@@ -95,7 +95,7 @@ make
 make install
 ```
 
-**Script (clone or use existing source):** `scripts/build-component.sh [mysql-version] [mysql-source-dir]`. With no args it clones `mysql-8.4.8` into a temp dir and builds. Pass an existing path to use your own clone: `./scripts/build-component.sh mysql-8.4.8 /path/to/mysql-server`.
+**Script (clone or use existing source):** `scripts/build-component.sh [mysql-version] [mysql-source-dir]`. With no args it downloads the `mysql-8.4.13` source into `.cache/` and builds. Pass an existing path to use your own clone: `./scripts/build-component.sh mysql-8.4.8 /path/to/mysql-server`.
 
 **Step 5: Testing Strategy**
 

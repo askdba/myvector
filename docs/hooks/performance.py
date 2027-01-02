@@ -243,7 +243,7 @@ def render_sweep_summary(data):
 def render_release_summary(data):
     r = data["release"]
     return (f"Release {r['tag']} in CI ({r['workload']}, GitHub-hosted runners): index build "
-            f"and insert throughput for each supported MySQL version and build.\n")
+            f"and insert throughput for each MySQL version and build the benchmark workflow ran.\n")
 
 
 # ── page assembly ─────────────────────────────────────────────────────────────

@@ -119,10 +119,17 @@ docker exec myvector-db mysql -uroot -pmyvector \
 
 Without the file, step 4 returns
 `ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket ''`.
-On a later image do not run these two commands: they replace the image's `myvector.cnf` with one that holds
+On a data directory that a later image set up (it has a `myvector.cnf`), do not run
+these two commands: they replace the image's `myvector.cnf` with one that holds
 the root password, which stops working when that password changes, and they point
 `myvector_index_dir` at the data directory even when it was set elsewhere, where the
-saved indexes are then not found.
+saved indexes are then not found. A later image does no setup on a data directory
+that already existed, or when a step of its setup failed (the container log has a
+`MyVector:` warning): there, run the command for what is missing, the file or the
+index directory, and leave the other as it is. Use your own root password in place
+of `myvector`, and on the plugin the path of `myvector_config_file` if you set one.
+If the index directory is set but not there (a volume that is not mounted), bring
+it back instead of changing `myvector_index_dir`: the saved indexes are in it.
 
 ### 2. Connect to MySQL
 
@@ -290,7 +297,7 @@ For the component, copy `myvector.so` and `myvector.json` and run
 For another MySQL release, build for it, and give the script your server's exact
 release as the tag: `./scripts/build-plugin-8.4-docker.sh mysql-<x.y.z> build/plugin`
 (or `scripts/build-component-<8.4|9.7|26.10>-docker.sh mysql-<x.y.z> build/component`).
-Without the tag a script builds for its default release (8.4.8 for the plugin script),
+Without the tag a script builds for its default release (8.4.13 for the plugin script),
 and a library built for one release can crash another.
 
 > **Installation paths:**

@@ -7431,8 +7431,8 @@ void myvector_takeover_report(bool replays_logged, TakeoverListener listener,
         } else if (vi->usesGtids() && listener != TakeoverListener::kStreaming) {
             /* Loaded, but nothing brings it up to date. */
             lines->push_back(row.name + ": needs MYVECTOR_INDEX_BUILD: online index updates "
-                             "are off on this server (see the error log, and "
-                             "MYVECTOR_BINLOG_STATUS)");
+                             "are off on this server: the binlog listener is not running "
+                             "(the error log says why)");
         } else if (vi->usesGtids()) {
             lines->push_back(row.name + ": resumed from " + at);
         } else {

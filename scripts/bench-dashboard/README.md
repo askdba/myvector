@@ -63,8 +63,8 @@ python3 scripts/bench-dashboard/generate_page.py results/bench-dashboard-real si
    predate the component query-rewrite fix, so `MYVECTOR_IS_ANN` / ANN search is
    inactive on them — rebuild from source to get it):
    ```bash
-   scripts/build-component-8.4-docker.sh  mysql-8.4.8  dist/component-8.4
-   scripts/build-component-9.7-docker.sh  mysql-9.7.0  dist/component-9.7
+   scripts/build-component-8.4-docker.sh  mysql-8.4.13 dist/component-8.4
+   scripts/build-component-9.7-docker.sh  mysql-9.7.4  dist/component-9.7
    scripts/build-component-26.10-docker.sh mysql-26.10.0 dist/component-26.10
    ```
 

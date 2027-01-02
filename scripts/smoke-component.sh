@@ -74,11 +74,11 @@ echo ""
 
 [[ -f "$COMPONENT_DIR/libmyvector_component.so" ]] || \
     die "Component .so not found at $COMPONENT_DIR/libmyvector_component.so. Build first:
-  MySQL 8.4: ./scripts/build-component-8.4-docker.sh mysql-8.4.8
-  MySQL 9.7: ./scripts/build-component-9.7-docker.sh mysql-9.7.0
+  MySQL 8.4: ./scripts/build-component-8.4-docker.sh mysql-8.4.13
+  MySQL 9.7: ./scripts/build-component-9.7-docker.sh mysql-9.7.4
   MySQL 26.10: ./scripts/build-component-26.10-docker.sh mysql-26.10.0
   Percona Server 8.4: ./scripts/build-component-percona-8.4-docker.sh Percona-Server-8.4.13-13
-  macOS/local: ./scripts/build-component.sh mysql-8.4.8 <mysql-source-dir>"
+  macOS/local: ./scripts/build-component.sh mysql-8.4.13 <mysql-source-dir>"
 
 [[ -f "$COMPONENT_DIR/myvector.json" ]] || \
     die "myvector.json not found at $COMPONENT_DIR/myvector.json"
