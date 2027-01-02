@@ -89,10 +89,21 @@ docker run -d \
   ghcr.io/askdba/myvector:mysql8.4
 ```
 
-The image has no `myvector.cnf` (the connection MyVector uses to read the table
-when it builds an index), and the plugin's default index directory, `/mysqldata`,
-does not exist in it. Once the server is up (about 30 seconds on the first
-start), create the file and set the directory:
+The server is up after about 30 seconds on the first start. On that first start
+the image also sets up what an index build needs (see
+[Docker images](docs/DOCKER_IMAGES.md#first-start-myvectorcnf-and-the-index-directory)):
+
+- a `myvector.cnf` in the data directory: the connection MyVector uses to read
+  the table when it builds an index. It is for `myvector_local`, a local account
+  the image creates, and does not contain the root password;
+- an index directory: the plugin's `myvector_index_dir` is set to the data
+  directory.
+
+**Images of v1.26.12.1 and earlier** do not do this: the images set it up from
+the release after v1.26.12.1, and until that release is published
+`ghcr.io/askdba/myvector:mysql8.4` is an earlier image. It has no `myvector.cnf`,
+and the plugin's default index directory, `/mysqldata`, does not exist in it.
+There, once the server is up, create the file and set the directory yourself:
 
 ```bash
 docker exec myvector-db bash -c "cat >/var/lib/mysql/myvector.cnf <<'EOF'
@@ -108,6 +119,10 @@ docker exec myvector-db mysql -uroot -pmyvector \
 
 Without the file, step 4 returns
 `ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket ''`.
+On a later image do not run these two commands: they replace the image's `myvector.cnf` with one that holds
+the root password, which stops working when that password changes, and they point
+`myvector_index_dir` at the data directory even when it was set elsewhere, where the
+saved indexes are then not found.
 
 ### 2. Connect to MySQL
 

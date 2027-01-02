@@ -19,6 +19,12 @@
 #                                       procedures needs MYVECTOR_ADMIN or SUPER
 #                                       of the account it runs as; EXECUTE on a
 #                                       procedure is enough to use it (#387)
+#   scripts/test-component-config-file.py  the component's myvector.cnf: one
+#                                       option per line, empty values, '|' and
+#                                       ',' in a value (#379); a removed or
+#                                       refused file is an error, and an
+#                                       online=Y index built while the listener
+#                                       is off warns (#380); nothing on the plugin
 #   scripts/test-udf-input-validation.py  myvector_construct/_bv stack and heap
 #                                       overflows, an undersized myvector_ann_set
 #                                       query vector, and an undersized vector
@@ -51,6 +57,9 @@
 #                                       checkpoint) keeps every row (#325)
 #   scripts/test-cosine-zero-vector.py a cosine index holds no zero vector,
 #                                       from a build or from an online insert (#334)
+#   scripts/test-ddl-dist-per-type.py  the MYVECTOR(...) DDL accepts each index
+#                                       type's own dist values and refuses the
+#                                       others, e.g. dist=IP on HNSW (#381)
 #   scripts/test-innodb-online.py      online=Y indexes with storage=innodb
 #                                       (RFC-005 Phase 1b): binlog updates, timer
 #                                       checkpoints of changed chunks, restart and
@@ -90,6 +99,12 @@
 #   scripts/test-knn-online.py          online (binlog) updates follow online=Y for
 #                                       KNN indexes too, and online=y is accepted
 #                                       for HNSW (#287)
+# Before the scripts, each job builds the Docker image of its library the way
+# docker-publish.yml does (Dockerfile.oraclelinux9, Dockerfile.component) and
+# runs scripts/smoke-readme.sh on it: the quick start on a fresh container, with
+# no setup inside it (#378). docker-publish.yml runs only for a release tag, so
+# without this a change to a Dockerfile or to scripts/docker/ is first tested
+# when a release is published.
 # Artifacts are built with the Docker build scripts (Oracle Linux 9, like the
 # mysql images), so they load in the containers; the ci.yml builds are made on
 # the Ubuntu runner and target the runner's own MySQL instead.
@@ -107,6 +122,10 @@ on:
       - "scripts/build-component*"
       - "scripts/build-plugin*"
       - "scripts/check-component-symbols.sh"
+      - "scripts/docker/**"
+      - "scripts/smoke-readme.sh"
+      - "Dockerfile.component"
+      - "Dockerfile.oraclelinux9"
       - "CMakeLists.txt"
       - ".github/workflows/integration-scripts.yml"
   pull_request:
@@ -119,6 +138,10 @@ on:
       - "scripts/build-component*"
       - "scripts/build-plugin*"
       - "scripts/check-component-symbols.sh"
+      - "scripts/docker/**"
+      - "scripts/smoke-readme.sh"
+      - "Dockerfile.component"
+      - "Dockerfile.oraclelinux9"
       - "CMakeLists.txt"
       - ".github/workflows/integration-scripts.yml"
   workflow_dispatch:
@@ -179,6 +202,33 @@ jobs:
           OUT_DIR: dist/${{ matrix.kind }}-${{ matrix.mysql-version }}
         run: ./scripts/check-component-symbols.sh "$OUT_DIR/libmyvector_component.so"
 
+      # The image is based on the exact release the library was built for, as
+      # the published images are.
+      - name: Docker image runs the quick start
+        env:
+          KIND: ${{ matrix.kind }}
+          MYSQL_VERSION: ${{ matrix.mysql-version }}
+          MYSQL_TAG: ${{ matrix.mysql-tag }}
+        run: |
+          DIR="dist/${KIND}-${MYSQL_VERSION}"
+          ARCH="$(dpkg --print-architecture)"
+          IMAGE="myvector-image-smoke:${KIND}-${MYSQL_VERSION}"
+          if [ "$KIND" = plugin ]; then
+            DOCKERFILE=Dockerfile.oraclelinux9
+            cp "$DIR/myvector.so" "myvector-${ARCH}.so"
+            cp sql/myvectorplugin.sql .
+          else
+            DOCKERFILE=Dockerfile.component
+            cp "$DIR/libmyvector_component.so" "myvector-component-${ARCH}.so"
+            cp "$DIR/myvector.json" myvector.json
+            cp sql/myvector_install_component.sql sql/myvector_uninstall_component.sql .
+          fi
+          docker build -f "$DOCKERFILE" \
+            --build-arg MYSQL_VERSION="${MYSQL_TAG#mysql-}" \
+            --build-arg TARGETARCH="$ARCH" \
+            -t "$IMAGE" .
+          bash scripts/smoke-readme.sh "$IMAGE"
+
       - name: Run test scripts
         env:
           KIND: ${{ matrix.kind }}
@@ -193,11 +243,13 @@ jobs:
                    "test-online-dml.py" "test-online-dml.py --key-type bigint" \
                    "test-distance-udf.py" "test-crash-regressions.py" \
                    "test-index-governance.py" "test-index-admin-privilege.py" \
+                   "test-component-config-file.py" \
                    "test-udf-input-validation.py" \
                    "test-hnsw-loader-hardening.py" "test-ef-search-clamp.py" \
                    "test-unloaded-index.py" "test-stale-index-overflow.py" \
                    "test-innodb-storage.py" "test-innodb-online.py" \
                    "test-online-restart-cycles.py" "test-cosine-zero-vector.py" \
+                   "test-ddl-dist-per-type.py" \
                    "test-knn-online.py" "test-innodb-migrate.py" \
                    "test-innodb-replicated.py" "test-innodb-takeover.py" \
                    "test-innodb-migrate-replicated.py" \

@@ -38,6 +38,8 @@ The plugin opens a separate MySQL connection to read the binlog. This connection
 - **`REPLICATION SLAVE`** — to read binlog events
 - **`REPLICATION CLIENT`** — to read the binlog position and list the binary logs
 - **`SELECT`** on the base table — to read vector data when building/rebuilding the index
+- **`LOCK TABLES`** on the base table — the component locks the table while it reads it for a build (without it the build returns `LOCK TABLES failed: Access denied ...`)
+- **`SELECT`** on the view `mysql.myvector_columns` — read when the server starts, to find the online indexes (without it the plugin logs `Online indexes not opened: cannot read mysql.myvector_columns` and does not open them)
 
 > **Note:** Root access is not mandatory. A dedicated user with these privileges is sufficient (see [GitHub issue #81](https://github.com/askdba/myvector/issues/81)).
 
@@ -50,14 +52,23 @@ CREATE USER 'myvector_binlog'@'localhost' IDENTIFIED BY 'your_password';
 GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'myvector_binlog'@'localhost';
 
 -- For building/refreshing indexes (read base table)
-GRANT SELECT ON your_database.* TO 'myvector_binlog'@'localhost';
+GRANT SELECT, LOCK TABLES ON your_database.* TO 'myvector_binlog'@'localhost';
+
+-- For finding the online indexes when the server starts
+GRANT SELECT ON mysql.myvector_columns TO 'myvector_binlog'@'localhost';
 
 FLUSH PRIVILEGES;
 ```
 
 ### 4. Configuration File
 
-The binlog thread uses a config file for connection parameters. On the plugin, set the path via the `myvector_config_file` system variable (default: `myvector.cnf`). The component has no system variables: it reads `myvector.cnf` in the data directory. Its binlog listener reads the file when the component starts (at `INSTALL COMPONENT`, and at each server start), not when the file changes. If the file has no connection settings then, the error log says `MyVector: no connection settings in myvector.cnf; online index updates (online=Y) are off.`, and the listener stays off, although a later `myvector_index_build` reads the file again and succeeds: rows changed afterwards do not reach the index. Create the file before the component is installed, or restart the server after creating it, before you build an online index.
+The binlog thread uses a config file for connection parameters. On the plugin, set the path via the `myvector_config_file` system variable (default: `myvector.cnf`). The component has no system variables: it reads `myvector.cnf` in the data directory. Its binlog listener reads the file when the component starts (at `INSTALL COMPONENT`, and at each server start), not when the file changes. If the file is missing or has no connection settings then, the error log says `MyVector: no connection settings in myvector.cnf; online index updates (online=Y) are off.`, and the listener stays off until the server is restarted or the component is reinstalled. Creating the file later does not start it. `myvector_index_build` and `myvector_index_load` read the file again and succeed, and when the index is `online=Y` the `CALL` has a warning that says so (`SHOW WARNINGS`; the `Status` row is still `SUCCESS`):
+
+```text
+Warning 1642 Online index updates are off (no myvector.cnf settings at start): restart the server, then build this online=Y index again.
+```
+
+The same warning, with `(the binlog listener stopped)`, is given when the listener has stopped (for example because its login was refused); the error log has a line for each such build or load, and the reason the listener stopped. Rows changed while the listener is off are not applied later: restart the server (or uninstall and install the component), then build the index again. If an index would also get the "replicas are connected" warning of `storage=innodb`, the `CALL` has this one only; the error log has both. To avoid all this, create the file before the component is installed. The warning needs the procedures of this version: run `sql/myvector_install_component.sql` again after an upgrade.
 
 > **Security:** The config file contains credentials. On Unix, it must be mode `0600` or `0400` and owned by the MySQL process user. The plugin refuses to load files with insecure permissions. See [CONFIGURATION.md](CONFIGURATION.md) for full details.
 
@@ -261,7 +272,7 @@ To build the Docker image locally (required if the prebuilt image has config iss
 - **Prebuilt:** Use `./scripts/test-online-updates.sh` (no args) with the prebuilt image.
 - **Native builds:** See [BUILDING_MACOS.md](BUILDING_MACOS.md) for MySQL/LLVM compatibility on macOS.
 
-For Docker, ensure `myvector.cnf` has `myvector_host=127.0.0.1` and `myvector_port=3306` so the index build connection works. See [DOCKER_IMAGES.md](DOCKER_IMAGES.md).
+The MyVector Docker images released after v1.26.12.1 write a working `myvector.cnf` (a local account, through the socket) when a container is first started. On an earlier image, write one with `myvector_host=127.0.0.1` and `myvector_port=3306` so the index build connection works. See [DOCKER_IMAGES.md](DOCKER_IMAGES.md#first-start-myvectorcnf-and-the-index-directory).
 
 ## Related Documentation
 

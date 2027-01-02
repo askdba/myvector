@@ -49,6 +49,22 @@ On MySQL 9.x you can use the native `VECTOR(n)` type with the same comment.
 `type` is case-insensitive (`hnsw` and `HNSW` both work). Other option names are
 case-sensitive: write `M=16`, not `m=16`. See [Known limitations](LIMITATIONS.md).
 
+### Distance metrics
+
+`dist=` sets the metric. Each index type has its own values, matched in any case:
+
+| `type=` | `dist=` values | Default |
+|---|---|---|
+| `KNN` | `L2`, `Euclidean` (the same as `L2`), `Cosine`, `IP` (inner product) | `L2` |
+| `HNSW` | `L2`, `Euclidean` (the same as `L2`), `Cosine`, `Angular` (the same as `Cosine`), `CosineNorm` (cosine for vectors that are already unit length) | `L2` |
+| `HNSW_BV` | `Hamming` | `Hamming` |
+
+The `MYVECTOR(...)` DDL refuses a value its index type does not take, for example
+`dist=IP` with `type=HNSW`: there is no inner-product HNSW index. A `MYVECTOR COLUMN`
+comment is not checked when the table is created; see
+[Known limitations](LIMITATIONS.md#index-options-and-ddl) for what an index does with a
+value it does not know.
+
 ### Build parallelism
 
 `threads=N` sets how many threads build the index. On the plugin it defaults to the

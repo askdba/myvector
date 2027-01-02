@@ -7,6 +7,7 @@
 #include <regex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 /* A generic key-value map for options */
@@ -32,6 +33,56 @@ inline void split(const std::string& str, std::vector<std::string>& out) {
         out.push_back(val);
         current++;
     }
+}
+
+/* parseConfigFileText - the options of a config file (myvector.cnf), in the
+ * order of the file. The rules are those of the plugin's reader
+ * (parseConfigOptionsFromText in src/myvector_binlog.cc), which the component
+ * shares through this function:
+ *   - one option per line, "key = value", split at the first '=': the value
+ *     may hold any character, '=', ',', '|' and '#' included;
+ *   - spaces and tabs around the key and around the value are dropped, the
+ *     ones inside a value are kept;
+ *   - an empty value ("myvector_socket=") is an option with an empty value;
+ *   - a line that starts with '#', a line without '=' (an empty line too) and
+ *     a line with an empty key are skipped;
+ *   - a key given twice keeps its last value (the caller's map does that);
+ *     keys nobody asks for are ignored.
+ * One difference from the plugin: the '\r' of a CRLF line end is dropped, as
+ * the component has always done; the plugin keeps it in the value. */
+inline std::vector<std::pair<std::string, std::string>> parseConfigFileText(
+    const std::string& content) {
+    std::vector<std::pair<std::string, std::string>> out;
+    auto trim = [](std::string& t) {
+        size_t b = t.find_first_not_of(" \t");
+        if (b == std::string::npos) {
+            t.clear();
+            return;
+        }
+        t = t.substr(b, t.find_last_not_of(" \t") - b + 1);
+    };
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t nl = content.find('\n', pos);
+        if (nl == std::string::npos)
+            nl = content.size();
+        std::string line = content.substr(pos, nl - pos);
+        pos = nl + 1;
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.empty() || line[0] == '#')
+            continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        std::string k = line.substr(0, eq);
+        std::string v = line.substr(eq + 1);
+        trim(k);
+        trim(v);
+        if (!k.empty())
+            out.emplace_back(k, v);
+    }
+    return out;
 }
 
 /* Base path (without extension) of an index's on-disk files: <dir>/<name>.
@@ -195,6 +246,61 @@ private:
  * into SQL text, doubling any embedded backtick. Defined in
  * myvectorutils.cc. */
 std::string quote_identifier(const std::string& identifier);
+
+/* The dist= values each index type accepts, as the MYVECTOR(...) DDL checks
+ * them (#381). They are the values the index implementations act on:
+ *   KNN     (KNNIndex)         L2, Euclidean (= L2), Cosine, IP
+ *   HNSW    (HNSWMemoryIndex)  L2, Euclidean (= L2), Cosine, CosineNorm, Angular
+ *   HNSW_BV (HNSWMemoryIndex)  Hamming: a bit-vector index has no other metric
+ * A value outside its type's list is not an error when an index is opened
+ * from an existing column comment: it is logged and L2 is used (HNSW_BV:
+ * Hamming, always), so a column created before the DDL check keeps working.
+ *
+ * MyVectorDistValuesForType() returns the list for an upper-case type name,
+ * nullptr for an unknown type. The list ends with a nullptr. */
+inline const char* const* MyVectorDistValuesForType(const std::string& typeUpper) {
+    static const char* const knn[] = {"L2", "Euclidean", "Cosine", "IP", nullptr};
+    static const char* const hnsw[] = {"L2", "Euclidean", "Cosine", "CosineNorm",
+                                       "Angular", nullptr};
+    static const char* const hnswbv[] = {"Hamming", nullptr};
+    if (typeUpper == "KNN")
+        return knn;
+    if (typeUpper == "HNSW")
+        return hnsw;
+    if (typeUpper == "HNSW_BV")
+        return hnswbv;
+    return nullptr;
+}
+
+/* "L2, Euclidean, Cosine or IP" - for error messages. "" for an unknown type. */
+inline std::string MyVectorDistValuesText(const std::string& typeUpper) {
+    const char* const* values = MyVectorDistValuesForType(typeUpper);
+    std::string text;
+    for (size_t i = 0; values && values[i]; i++) {
+        if (i)
+            text += values[i + 1] ? ", " : " or ";
+        text += values[i];
+    }
+    return text;
+}
+
+/* True if the index type (upper case) accepts this dist value, in any case. */
+inline bool MyVectorDistSupported(const std::string& typeUpper,
+                                  const std::string& dist) {
+    const char* const* values = MyVectorDistValuesForType(typeUpper);
+    for (size_t i = 0; values && values[i]; i++) {
+        const std::string v(values[i]);
+        if (v.size() != dist.size())
+            continue;
+        bool same = true;
+        for (size_t j = 0; same && j < v.size(); j++)
+            same = (std::toupper(static_cast<unsigned char>(v[j])) ==
+                    std::toupper(static_cast<unsigned char>(dist[j])));
+        if (same)
+            return true;
+    }
+    return false;
+}
 
 /* Escape a value for safe interpolation into a single-quoted SQL string
  * literal (default SQL mode: backslash escapes enabled). Equivalent to
