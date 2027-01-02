@@ -54,6 +54,7 @@ my_service<SERVICE_TYPE(mysql_udf_metadata)>* h_udf_metadata_service = nullptr;
 #include "my_thread.h"
 #include "myvector.h"
 #include "myvector_log.h"
+#include "myvector_version.h"
 
 MYSQL_PLUGIN gplugin;
 std::atomic<bool> shutdown_binlog_thread(false);
@@ -278,7 +279,7 @@ mysql_declare_plugin(myvector){
     plugin_init,                                /* plugin initializer      */
     nullptr,                                    /* plugin check uninstall  */
     plugin_deinit,                              /* plugin deinitializer    */
-    0x0103,                                     /* version                 */
+    (MYVECTOR_VERSION_MAJOR << 8) | MYVECTOR_VERSION_MINOR, /* version: major.minor */
     nullptr,                                    /* status variables        */
     myvector_system_variables,                  /* system variables        */
     nullptr,                                    /* reserved                */

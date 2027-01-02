@@ -258,9 +258,11 @@ class Container:
 
 # ── HostServer: a real mysqld on the host (myvector#133) ──────────────────────
 
-# Patch release benchmarked for each series: the same tags the build scripts use,
-# so the MyVector build and the server it loads into come from one version.
-MYSQL_FULL_VERSIONS = {"8.4": "8.4.8", "9.7": "9.7.0", "26.7": "26.7.0"}
+# Patch release benchmarked for each series: the default tags of the build scripts
+# (scripts/build-component-<series>-docker.sh; tests/test_myvectorbench_host.py
+# compares them), so the MyVector build and the server it loads into come from
+# one version.
+MYSQL_FULL_VERSIONS = {"8.4": "8.4.13", "9.7": "9.7.4", "26.10": "26.10.0"}
 
 _TARBALL_ARCH = {"aarch64": "aarch64", "arm64": "aarch64",
                  "x86_64": "x86_64", "amd64": "x86_64"}
@@ -1762,7 +1764,7 @@ def main():
     host.add_argument("--mysql-basedir",
                       help="host: use this extracted MySQL basedir instead of downloading")
     host.add_argument("--mysql-full-version",
-                      help="host: patch release to download, e.g. 8.4.8 "
+                      help="host: patch release to download, e.g. 8.4.13 "
                            f"(default per series: {MYSQL_FULL_VERSIONS})")
     host.add_argument("--cache-dir",
                       help="host: where tarballs are downloaded and extracted "

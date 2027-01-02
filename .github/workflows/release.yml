@@ -17,6 +17,32 @@ permissions: read-all
 # packaged. An archive built on the runner itself needs the runner's glibc
 # and does not load in the official MySQL image.
 jobs:
+  # The version built into the plugin and the component (include/myvector_version.h,
+  # src/component_src/myvector.json) must be the release that is tagged: a tag
+  # v1.27.0 or v1.27.0-rc1 needs "1.27.0" there and as the newest release in
+  # CHANGELOG.md. A dry run has no tag and checks the files against each other.
+  check-version:
+    name: Check version strings
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check version strings
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            ./scripts/check-version.sh "$REF_NAME"
+          else
+            ./scripts/check-version.sh
+          fi
+
   # Plugin (in-tree build, INSTALL PLUGIN). A plugin works only on the exact
   # MySQL release it was built against.
   build-plugin:
@@ -198,14 +224,15 @@ jobs:
           if-no-files-found: error
 
   # Every archive must have been built and tested: a failed cell stops the
-  # release, so that no release is published with an archive missing.
+  # release, so that no release is published with an archive missing. So does
+  # a version string that is not the tag's.
   create-release:
     name: Create GitHub Release
     # Only a pushed tag releases: a manual run is a dry run, also when it is
     # started on a tag.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
-    needs: [build-plugin, build-component]
+    needs: [check-version, build-plugin, build-component]
     permissions:
       contents: write
     steps:

@@ -34,10 +34,14 @@ For absolute numbers, run the benchmark against a host `mysqld` (below).
 <!-- perf:release-table -->
 
 <p class="perf-fineprint" markdown>
-"—" means no recall was measured: component builds from v1.26.9 and earlier don't have the
-query rewrite that `MYVECTOR_IS_ANN` needs ([#156](https://github.com/askdba/myvector/pull/156)).
-Search QPS from these CI runs isn't shown, because up to v1.26.9 it mostly measured Docker
-overhead ([#124](https://github.com/askdba/myvector/issues/124)).
+"—" means no recall was measured for that cell: component builds from v1.26.9 and earlier
+don't have the query rewrite that `MYVECTOR_IS_ANN` needs
+([#156](https://github.com/askdba/myvector/pull/156)). The workflow ran MySQL 26.7 as its
+Innovation cell up to v1.26.12.1 and runs 26.10 since. Each cell runs on its own GitHub-hosted
+runner, and the runners' CPU models can differ, so a difference between two rows is not by
+itself a difference between the builds ([#364](https://github.com/askdba/myvector/issues/364)).
+Search QPS from these CI runs isn't shown: up to v1.26.9 it mostly measured Docker overhead
+([#124](https://github.com/askdba/myvector/issues/124)), and the table has no column for it yet.
 </p>
 
 ??? info "Comparison with MariaDB (2025)"
@@ -70,9 +74,9 @@ overhead ([#124](https://github.com/askdba/myvector/issues/124)).
 
     By default `myvectorbench.py` runs MySQL in Docker. With `--server host` it downloads
     Oracle's generic Linux tarball for the exact patch release the MyVector build targets
-    (8.4.8, 9.7.0, 26.7.0), starts an isolated `mysqld` from it (its own datadir, port and
-    socket, listening on 127.0.0.1 only) and times each query over one persistent
-    connection, measured on the client, so the numbers include the whole round trip and
+    (8.4.13, 9.7.4, 26.10.0: the build scripts' defaults), starts an isolated `mysqld` from
+    it (its own datadir, port and socket, listening on 127.0.0.1 only) and times each query
+    over one persistent connection, measured on the client, so the numbers include the whole round trip and
     nothing else: a `SELECT 1` costs about 0.1 ms. Each result records the machine (CPU, cores, memory,
     kernel) and the round trip as `select1_p50_ms`.
 
@@ -80,7 +84,7 @@ overhead ([#124](https://github.com/askdba/myvector/issues/124)).
     mode doesn't). The harness checks for it before downloading anything.
 
     One command runs every cell in `myvectorbench.yml` (plugin 8.4, components 8.4, 9.7
-    and 26.7). Put the tarball cache and the run directories on a data volume, as they
+    and 26.10). Put the tarball cache and the run directories on a data volume, as they
     take several GB:
 
     ```bash
@@ -90,7 +94,7 @@ overhead ([#124](https://github.com/askdba/myvector/issues/124)).
     ```
 
     - **Artifacts:** `dist/component-<ver>/` from `scripts/build-component-<ver>-docker.sh`.
-      For the plugin use `scripts/build-plugin-8.4-docker.sh mysql-8.4.8 dist/plugin-8.4-ol9`,
+      For the plugin use `scripts/build-plugin-8.4-docker.sh mysql-8.4.13 dist/plugin-8.4-ol9`,
       built with the same Oracle Linux 9 toolchain as Oracle's binaries, so it loads into
       the tarball `mysqld`; `--all-cells` prefers `plugin-8.4-ol9/` over `plugin-8.4/`.
     - **Results** go under `<output-dir>/<machine-key>/` (for example

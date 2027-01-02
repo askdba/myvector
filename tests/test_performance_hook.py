@@ -44,13 +44,13 @@ def sample_data():
             ],
         },
         "release": {
-            "tag": "v1.26.9",
+            "tag": "v1.26.12.1",
             "workload": "synthetic, 10,000 rows × 128 dimensions",
             "cells": [
-                {"mysql": "8.4", "build": "plugin", "index_build_s": 2.95, "insert_qps": 3707, "recall_at_10": 0.978},
-                {"mysql": "8.4", "build": "component", "index_build_s": 2.67, "insert_qps": 3942, "recall_at_10": None},
-                {"mysql": "9.7", "build": "component", "index_build_s": 2.64, "insert_qps": 3916, "recall_at_10": None},
-                {"mysql": "26.7", "build": "component", "index_build_s": 2.53, "insert_qps": 4062, "recall_at_10": None},
+                {"mysql": "8.4", "build": "plugin", "index_build_s": 3.65, "insert_qps": 3851, "recall_at_10": 0.98},
+                {"mysql": "8.4", "build": "component", "index_build_s": 3.09, "insert_qps": 4341, "recall_at_10": 0.98},
+                {"mysql": "9.7", "build": "component", "index_build_s": 3.06, "insert_qps": 4585, "recall_at_10": 0.98},
+                {"mysql": "26.7", "build": "component", "index_build_s": 1.91, "insert_qps": 6773, "recall_at_10": 0.98},
             ],
         },
     }
@@ -105,7 +105,9 @@ def test_release_cell_missing_insert_qps_names_the_field(tmp_path):
 
 
 def test_null_recall_allowed_in_release_cells_only(tmp_path):
-    hook.load_data(_write(tmp_path, sample_data()))  # release cells carry nulls
+    d = sample_data()
+    d["release"]["cells"][1]["recall_at_10"] = None  # a cell without a recall measurement
+    hook.load_data(_write(tmp_path, d))
     d = sample_data()
     d["sweep"]["points"][0]["recall_at_10"] = None
     with pytest.raises(hook.PerformanceDataError, match=r"sweep\.points\[0\]\.recall_at_10"):
@@ -125,11 +127,14 @@ def test_sweep_table_header_and_formatting():
 
 
 def test_release_table_rows_and_null_recall():
-    t = hook.render_release_table(sample_data())
+    d = sample_data()
+    d["release"]["cells"][2]["recall_at_10"] = None
+    t = hook.render_release_table(d)
     lines = t.strip().splitlines()
     assert lines[0] == "| MySQL / build | Index build | Insert QPS | recall@10 |"
-    assert "| 8.4 plugin | 2.95 s | 3,707 | 0.978 |" in lines
-    assert "| 26.7 component | 2.53 s | 4,062 | — |" in lines
+    assert "| 8.4 plugin | 3.65 s | 3,851 | 0.980 |" in lines
+    assert "| 9.7 component | 3.06 s | 4,585 | — |" in lines
+    assert "| 26.7 component | 1.91 s | 6,773 | 0.980 |" in lines
     assert len(lines) == 2 + 4
 
 
@@ -290,7 +295,7 @@ def test_sweep_summary_comes_from_the_data():
 
 def test_release_summary_comes_from_the_data():
     s = hook.render_release_summary(sample_data())
-    assert "v1.26.9" in s and "synthetic, 10,000 rows × 128 dimensions" in s
+    assert "v1.26.12.1" in s and "synthetic, 10,000 rows × 128 dimensions" in s
 
 
 # Review on #180: a valid sweep where every point has recall 1.0, or a single

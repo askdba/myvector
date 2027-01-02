@@ -99,8 +99,8 @@ for VER in "${VERSIONS[@]}"; do
   if [[ ! -f "$DIR/libmyvector_component.so" || ! -f "$DIR/myvector.json" ]]; then
     die "Artifact missing in $DIR/ (need libmyvector_component.so + myvector.json)
 Build it first:
-  MySQL 8.4:  ./scripts/build-component-8.4-docker.sh mysql-8.4.8 dist/component-8.4
-  MySQL 9.7:  ./scripts/build-component-9.7-docker.sh mysql-9.7.0 dist/component-9.7
+  MySQL 8.4:  ./scripts/build-component-8.4-docker.sh mysql-8.4.13 dist/component-8.4
+  MySQL 9.7:  ./scripts/build-component-9.7-docker.sh mysql-9.7.4 dist/component-9.7
   MySQL 26.10: ./scripts/build-component-26.10-docker.sh mysql-26.10.0 dist/component-26.10"
   fi
 done

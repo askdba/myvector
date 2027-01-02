@@ -18,9 +18,9 @@ upd = _load("update_performance_data", "scripts", "update-performance-data.py")
 DATA_FILE = os.path.join(os.path.dirname(__file__), '..', 'docs', 'data', 'performance.json')
 
 
-def _result(mysql, build, build_s, insert_qps, recall, ts="2026-09-22T10:31:54Z"):
+def _result(mysql, build, build_s, insert_qps, recall, ts="2026-12-29T22:35:29Z"):
     return {
-        "git_ref": "v1.26.9", "mysql_version": mysql, "build_path": build,
+        "git_ref": "v1.26.12.1", "mysql_version": mysql, "build_path": build,
         "timestamp": ts, "dataset": "synthetic",
         "workload_params": {"rows": 10000, "dim": 128},
         "metrics": {"index_build_time_s": build_s, "insert_qps": insert_qps,
@@ -28,33 +28,64 @@ def _result(mysql, build, build_s, insert_qps, recall, ts="2026-09-22T10:31:54Z"
     }
 
 
+# The v1.26.12.1 results on the benchmarks branch (file names and the three
+# figures the page shows), plus runs that must not be picked.
 BRANCH = {
-    "8.4/plugin/v1.26.9-20260922T103313.json": _result("8.4", "plugin", 2.946380138397217, 3707.312864981214, 0.9777777777777775),
+    "8.4/plugin/v1.26.12.1-20261229T223616.json": _result("8.4", "plugin", 3.6463589668273926, 3850.779078986847, 0.9799999999999998),
     # an older run of the same tag: the newest timestamp must win
-    "8.4/plugin/v1.26.9-20260921T090000.json": _result("8.4", "plugin", 9.0, 1.0, 0.1),
-    # an RC of the same version: must not match tag v1.26.9
-    "8.4/plugin/v1.26.9-rc1-20260930T000000.json": _result("8.4", "plugin", 8.0, 2.0, 0.2),
-    "8.4/component/v1.26.9-20260922T103316.json": _result("8.4", "component", 2.6712, 3941.6, None),
-    "9.7/component/v1.26.9-20260922T103314.json": _result("9.7", "component", 2.6401, 3916.2, None),
-    "26.7/component/v1.26.9-20260922T103322.json": _result("26.7", "component", 2.5299, 4061.9, None),
+    "8.4/plugin/v1.26.12.1-20261228T090000.json": _result("8.4", "plugin", 9.0, 1.0, 0.1),
+    # an RC of the same version: must not match tag v1.26.12.1
+    "8.4/plugin/v1.26.12.1-rc1-20261230T000000.json": _result("8.4", "plugin", 8.0, 2.0, 0.2),
+    # another release whose name starts the same way: must not match either
+    "8.4/plugin/v1.26.12-20261226T145658.json": _result("8.4", "plugin", 7.0, 3.0, 0.3),
+    "8.4/component/v1.26.12.1-20261229T223624.json": _result("8.4", "component", 3.0938072204589844, 4341.084757831809, 0.9799999999999998),
+    "9.7/component/v1.26.12.1-20261229T223623.json": _result("9.7", "component", 3.063852071762085, 4585.307374255639, 0.9799999999999998),
+    # v1.26.12.1 was benchmarked on MySQL 26.7: it has no 26.10 result
+    "26.7/component/v1.26.12.1-20261229T223606.json": _result("26.7", "component", 1.9134185314178467, 6773.30156108925, 0.9799999999999998),
 }
 
 
-def _reader():
-    return (lambda: sorted(BRANCH)), (lambda path: json.dumps(BRANCH[path]))
+def _reader(branch=None):
+    branch = BRANCH if branch is None else branch
+    return (lambda: sorted(branch)), (lambda path: json.dumps(branch[path]))
 
 
 def test_release_block_matches_the_published_data():
     list_files, read_file = _reader()
-    block = upd.release_block("v1.26.9", list_files, read_file)
+    block = upd.release_block("v1.26.12.1", list_files, read_file)
     with open(DATA_FILE, encoding="utf-8") as f:
         assert block == json.load(f)["release"]
 
 
 def test_release_ignores_older_runs_and_release_candidates():
     list_files, read_file = _reader()
-    cell = upd.release_block("v1.26.9", list_files, read_file)["cells"][0]
-    assert cell["index_build_s"] == 2.95  # not 9.0 (older run) or 8.0 (rc1)
+    cell = upd.release_block("v1.26.12.1", list_files, read_file)["cells"][0]
+    assert cell["index_build_s"] == 3.65  # not 9.0 (older run), 8.0 (rc1) or 7.0 (v1.26.12)
+
+
+def test_a_tag_benchmarked_on_26_7_shows_that_cell():
+    list_files, read_file = _reader()
+    cell = upd.release_block("v1.26.12.1", list_files, read_file)["cells"][3]
+    assert (cell["mysql"], cell["build"], cell["index_build_s"]) == ("26.7", "component", 1.91)
+
+
+def test_a_26_10_result_is_preferred_to_a_26_7_one():
+    branch = dict(BRANCH)
+    branch["26.10/component/v1.26.12.1-20261229T230000.json"] = _result("26.10", "component", 2.0, 5000.0, 0.99)
+    list_files, read_file = _reader(branch)
+    cell = upd.release_block("v1.26.12.1", list_files, read_file)["cells"][3]
+    assert (cell["mysql"], cell["index_build_s"]) == ("26.10", 2.0)
+
+
+def test_a_missing_cell_is_an_error():
+    branch = {k: v for k, v in BRANCH.items() if not k.startswith("26.7/")}
+    list_files, read_file = _reader(branch)
+    with pytest.raises(upd.UpdateError, match="MySQL 26.10 component"):
+        upd.release_block("v1.26.12.1", list_files, read_file)
+    branch = {k: v for k, v in BRANCH.items() if not k.startswith("9.7/")}
+    list_files, read_file = _reader(branch)
+    with pytest.raises(upd.UpdateError, match="MySQL 9.7 component"):
+        upd.release_block("v1.26.12.1", list_files, read_file)
 
 
 def test_unknown_tag_is_an_error():
