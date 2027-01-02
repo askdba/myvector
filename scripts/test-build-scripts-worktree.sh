@@ -40,12 +40,17 @@ WT="$WORK/wt"
 TEST_IMAGE="myvector-worktree-test:$$"
 WORKTREE_ADDED=0
 
-cleanup() {
-	# The container runs as root: hand back what it wrote, then remove it.
+# The container runs as root, and a script stopped at cmake does not get to the
+# chown at its end: hand back what it wrote, so that it can be removed.
+restore_ownership() {
 	if [ -d "$WT" ]; then
 		"$REAL_DOCKER" run --rm -v "$WT:/workspace:rw" "$TEST_IMAGE" \
 			chown -R "$(id -u):$(id -g)" /workspace >/dev/null 2>&1 || true
 	fi
+}
+
+cleanup() {
+	restore_ownership
 	if [ "$WORKTREE_ADDED" = 1 ]; then
 		git -C "$REPO_ROOT" worktree remove --force "$WT" >/dev/null 2>&1 ||
 			echo "WARNING: could not remove the worktree $WT (git worktree prune removes its record)" >&2
@@ -62,7 +67,11 @@ RUN dnf install -y git && dnf clean all
 EOF
 
 echo "==> Worktree of this repository, with the build scripts as they are now"
-git -C "$REPO_ROOT" worktree add --detach "$WT" HEAD >/dev/null 2>&1
+if ! ADD_OUT="$(git -C "$REPO_ROOT" worktree add --detach "$WT" HEAD 2>&1)"; then
+	echo "ERROR: git worktree add failed:" >&2
+	echo "$ADD_OUT" >&2
+	exit 1
+fi
 WORKTREE_ADDED=1
 if [ ! -f "$WT/.git" ]; then
 	echo "ERROR: $WT/.git is not a file: not a worktree checkout" >&2
@@ -139,6 +148,7 @@ for SCRIPT in "${BUILD_SCRIPTS[@]}"; do
 	OUT="$(env -u DOCKER_PLATFORM PATH="$WORK/bin:$PATH" \
 		REAL_DOCKER="$REAL_DOCKER" TEST_IMAGE="$TEST_IMAGE" \
 		"$WT/scripts/$NAME" "$TAG" build/worktree-test 2>&1)" || RC=$?
+	restore_ownership
 
 	if [ "$RC" -eq 0 ] && printf '%s\n' "$OUT" | grep -q '^@@reached-cmake@@$'; then
 		echo "PASS $NAME"
