@@ -144,7 +144,8 @@ def main():
         # --- 2. an account with no privileges is refused ---------------------
         actions = ["status", "drop", "build", "load", "save", "refresh"]
         if component:
-            actions += ["migrate", "migrate_finish", "note", "replica_warning"]
+            actions += ["migrate", "migrate_finish", "note", "replica_warning",
+                        "online_warning"]
         for action in actions:
             rows, err = direct(action, "plain",
                                "innodb" if action.startswith("migrate") else "")

@@ -58,8 +58,9 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
   `MYVECTOR_INDEX_STATUS`, `MYVECTOR_INDEX_LOAD`, `MYVECTOR_INDEX_REFRESH` and
   `MYVECTOR_INDEX_DROP`, which check the column through that connection. Without the file
   the procedure returns an error row such as `ERROR: Error connecting to validate vector
-  index request: Can't connect to local MySQL server through socket ''`, and no index is
-  built. Check the returned text: it is not an SQL error. The Docker images do not contain
+  index request: Can't connect to local MySQL server through socket ''` (on the component:
+  `ERROR: No connection settings for the index request: the config file myvector.cnf does
+  not exist.`), and no index is built. Check the returned text: it is not an SQL error. The Docker images do not contain
   the file (see [Docker images](DOCKER_IMAGES.md)).
 - **Index files live in `myvector_index_dir`.** The plugin has this as a system variable
   (default `/mysqldata`, which must exist and be writable; it does not exist in the

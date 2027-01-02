@@ -30,7 +30,18 @@ myvector_config_file=/path/to/myvector.cnf
 
 If the file has insecure permissions or wrong ownership, the plugin **refuses to load** it and logs an error. The binlog thread will not start with credentials from that file.
 
-**Missing file:** If the config file does not exist, MyVector proceeds with empty credentials. The connection then fails: the `MYVECTOR_INDEX_*` procedures return `ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket '' ...`, and the binlog listener does not connect. Deployments that do not use online updates need the file too, for index builds. With a file that is refused (permissions or ownership, above), the plugin's procedures return `ERROR: Error loading config file for index validation.` The component has no such error: it logs the refusal and connects with the settings it has in memory. Those are empty if it never read the file (the connection error above), and otherwise what it read earlier: a file that goes missing or becomes unreadable later does not reliably turn the connection off, so do not use that to revoke access.
+**Missing file:** If the config file does not exist, MyVector proceeds with empty credentials. The connection then fails: the `MYVECTOR_INDEX_*` procedures return `ERROR: Error connecting to validate vector index request: Can't connect to local MySQL server through socket '' ...`, and the binlog listener does not connect. Deployments that do not use online updates need the file too, for index builds. With a file that is refused (permissions or ownership, above), the plugin's procedures return `ERROR: Error loading config file for index validation.`
+
+**The component** reads the file for every call of a `MYVECTOR_INDEX_*` procedure and uses only what that read gave. If the file is missing, cannot be opened, or is refused for its mode or owner, the procedure makes no connection and returns an error that says why, also when an earlier call had read the file:
+
+```text
+ERROR: No connection settings for the index request: the config file myvector.cnf does not exist.
+ERROR: No connection settings for the index request: the config file myvector.cnf is refused: its mode gives access to group or others (set it to 0600 or 0400).
+ERROR: No connection settings for the index request: the config file myvector.cnf is refused: it is not owned by the MySQL process user.
+ERROR: No connection settings for the index request: the config file myvector.cnf cannot be opened (errno 13).
+```
+
+Up to v1.26.12.1 the component connected with the user and host of an earlier read in these cases. The binlog listener is different: it reads the file once, when the component starts, and keeps those settings for its session and its reconnections until the component or the server is restarted. Removing the file therefore stops index builds at once, but not a listener that is already running: to revoke its access, change the account's password or grants, and restart the server. One thing the running listener does read the file for: the first time it sees row changes for a table, it looks up that table's online vector columns over a connection of its own. While the file is missing or refused that lookup fails, the error log says so (`the columns of <db>.<table> cannot be looked up for online index updates`), and the table's changes are not applied until the server is restarted or the index is built again. Rows changed meanwhile are missing from the index either way, so build it again once the file is back.
 
 **Example:**
 
@@ -45,11 +56,16 @@ sudo -u mysql nano /etc/myvector.cnf
 
 ## Configuration Options
 
-All options use `key=value` format, one per line. Lines starting with `#` are comments. The component parses the file differently from the plugin, with three consequences there:
+All options use `key=value` format, one per line. The plugin and the component read the file by the same rules:
 
-- A value (a password, for one) cannot contain a comma: the line is split at it.
-- A value cannot contain `|`: everything before the first `|` in the file is discarded, the user name included.
-- Do not write an option with an empty value (`myvector_socket=`): parsing stops at that line, and every option after it is ignored. Leave an unused option out instead. The plugin accepts empty values.
+- A line is split at its first `=`. The value is the rest of the line and may contain any character: `,`, `|`, `=`, `#` and spaces inside it are part of the value. There is no quoting and no comment at the end of a line.
+- Spaces and tabs around the key and around the value are dropped.
+- An empty value (`myvector_socket=`) is allowed and means the same as leaving the option out.
+- A line whose first character is `#` is a comment. Empty lines and lines without `=` are skipped.
+- If a key is given twice, the last line counts. Keys that MyVector does not know are ignored.
+- Line ends: the component accepts LF and CRLF. The plugin accepts LF only (with CRLF the carriage return becomes part of each value).
+
+Up to v1.26.12.1 the component read the file differently: an empty value ended the parsing, so that every option after it was ignored, a `|` in a value discarded all options before it, and a `,` split the value ([#379](https://github.com/askdba/myvector/issues/379)).
 
 | Option | Required | Default | Description |
 |--------|----------|---------|-------------|
@@ -80,7 +96,7 @@ All options use `key=value` format, one per line. Lines starting with `#` are co
 ### Connection Mode
 
 - **Socket:** Set `myvector_socket` (e.g. `/tmp/mysql.sock`). `myvector_host` and `myvector_port` are ignored.
-- **TCP:** Set `myvector_host` and optionally `myvector_port` (default 3306). Leave `myvector_socket` out (on the component a line `myvector_socket=` with no value stops the parsing, see above).
+- **TCP:** Set `myvector_host` and optionally `myvector_port` (default 3306). Leave `myvector_socket` out or empty.
 
 ## Examples
 
