@@ -13,9 +13,8 @@ Checks, on the plugin or a component:
   A. Every supported combination is accepted by CREATE TABLE, as written, in
      lower case and in upper case; the index builds, MYVECTOR_INDEX_STATUS
      shows the metric, and a search returns the row that is nearest by that
-     metric (L2, Cosine and IP each have a different nearest row in the data).
-     On MySQL 9 and later an HNSW_BV index is built empty and not searched:
-     the DDL makes a VECTOR column there, which cannot hold a bit vector.
+     metric (L2, Cosine and IP each have a different nearest row in the data;
+     an HNSW_BV index is searched with bit vectors, on every MySQL version).
   B. Every unsupported combination is refused, in any case, by CREATE TABLE
      and by ALTER TABLE: the error names the value, the index type and the
      values the type accepts, and no table or column is created. A refusal in
@@ -116,11 +115,6 @@ def main():
                       f"table_schema='vtest' AND table_name='{table}' AND column_name='v';")
         return rows[0][0] if rows and rows[0] else ""
 
-    def data_type(table):
-        rows, _ = run("SELECT data_type FROM information_schema.columns WHERE "
-                      f"table_schema='vtest' AND table_name='{table}' AND column_name='v';")
-        return rows[0][0].lower() if rows and rows[0] else ""
-
     def options(itype, dist):
         """Column options for an index type; dist None = no dist option."""
         opts = []
@@ -173,22 +167,18 @@ def main():
                     detail = err or comment(t)
                     if ok:
                         bv = itype == "HNSW_BV"
-                        # On MySQL 9 and later the DDL makes a VECTOR column,
-                        # which cannot hold a bit vector (its bytes are not
-                        # floats: ERROR 6136): there the HNSW_BV index is
-                        # built empty and only its status is checked.
-                        bv_no_rows = bv and data_type(t) == "vector"
-                        run(f"INSERT INTO {t} VALUES {BV_ROWS if bv else FLOAT_ROWS};")
+                        # A bit-vector column is VARBINARY on every MySQL
+                        # version (#397), so its rows go in and are searched.
+                        _, ins_err = run(f"INSERT INTO {t} VALUES "
+                                         f"{BV_ROWS if bv else FLOAT_ROWS};")
                         out, shown = build_and_status(t)
                         got = nearest(t, BV_QUERY if bv else QUERY)
                         # CosineNorm expects unit vectors: only its status is checked.
                         want = 2 if bv else NEAREST.get(metric)
-                        if bv_no_rows:
-                            want, got = None, "not checked (VECTOR column)"
-                        ok = (out.startswith("SUCCESS") and shown == metric and
-                              (want is None or got == want))
-                        detail = (f"build {out[:40]!r} | Distance : {shown} | "
-                                  f"nearest id {got}")
+                        ok = (not ins_err and out.startswith("SUCCESS") and
+                              shown == metric and (want is None or got == want))
+                        detail = ins_err or (f"build {out[:40]!r} | Distance : "
+                                             f"{shown} | nearest id {got}")
                     record(f"A. type={itype},dist={written} is accepted and "
                            f"uses {metric}", ok, detail)
 

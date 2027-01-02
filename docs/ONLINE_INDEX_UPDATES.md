@@ -132,6 +132,8 @@ CREATE TABLE products (
 
 **Example: VECTOR column (MySQL 9.x; MySQL 8.0 and 8.4 have no `VECTOR` type)**
 
+For float vectors. A bit-vector column (`type=HNSW_BV`) is `VARBINARY` on MySQL 9.x too.
+
 ```sql
 CREATE TABLE products (
   id INT PRIMARY KEY,

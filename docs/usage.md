@@ -36,7 +36,18 @@ CREATE TABLE docs (
 );
 ```
 
-On MySQL 9.x you can use the native `VECTOR(n)` type with the same comment.
+On MySQL 9.x you can use the native `VECTOR(n)` type with the same comment, for a column
+of float vectors (`type=KNN` or `type=HNSW`). The `MYVECTOR(...)` rewrite does that itself:
+it makes a `VECTOR(dim)` column on MySQL 9.0 and later and a `VARBINARY` column on MySQL 8.0
+and 8.4.
+
+A bit-vector column (`type=HNSW_BV`) is `VARBINARY` on every MySQL version: its value is
+`dim/8` bytes of bits, not `dim` floats, and a `VECTOR` column refuses most such values.
+The rewrite makes it `VARBINARY(dim/8)` on MySQL 9.0 and later and `VARBINARY(dim/8 + 8)`
+on 8.0 and 8.4; with a hand-written comment, declare a `VARBINARY` column of at least that
+size. Up to v1.26.12.1 the rewrite made a `VECTOR(dim)` column for `type=HNSW_BV` on
+MySQL 9.x ([#397](https://github.com/askdba/myvector/issues/397)); for a table created
+that way see [Known limitations](LIMITATIONS.md).
 
 ### Index types
 
