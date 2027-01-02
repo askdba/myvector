@@ -247,6 +247,61 @@ private:
  * myvectorutils.cc. */
 std::string quote_identifier(const std::string& identifier);
 
+/* The dist= values each index type accepts, as the MYVECTOR(...) DDL checks
+ * them (#381). They are the values the index implementations act on:
+ *   KNN     (KNNIndex)         L2, Euclidean (= L2), Cosine, IP
+ *   HNSW    (HNSWMemoryIndex)  L2, Euclidean (= L2), Cosine, CosineNorm, Angular
+ *   HNSW_BV (HNSWMemoryIndex)  Hamming: a bit-vector index has no other metric
+ * A value outside its type's list is not an error when an index is opened
+ * from an existing column comment: it is logged and L2 is used (HNSW_BV:
+ * Hamming, always), so a column created before the DDL check keeps working.
+ *
+ * MyVectorDistValuesForType() returns the list for an upper-case type name,
+ * nullptr for an unknown type. The list ends with a nullptr. */
+inline const char* const* MyVectorDistValuesForType(const std::string& typeUpper) {
+    static const char* const knn[] = {"L2", "Euclidean", "Cosine", "IP", nullptr};
+    static const char* const hnsw[] = {"L2", "Euclidean", "Cosine", "CosineNorm",
+                                       "Angular", nullptr};
+    static const char* const hnswbv[] = {"Hamming", nullptr};
+    if (typeUpper == "KNN")
+        return knn;
+    if (typeUpper == "HNSW")
+        return hnsw;
+    if (typeUpper == "HNSW_BV")
+        return hnswbv;
+    return nullptr;
+}
+
+/* "L2, Euclidean, Cosine or IP" - for error messages. "" for an unknown type. */
+inline std::string MyVectorDistValuesText(const std::string& typeUpper) {
+    const char* const* values = MyVectorDistValuesForType(typeUpper);
+    std::string text;
+    for (size_t i = 0; values && values[i]; i++) {
+        if (i)
+            text += values[i + 1] ? ", " : " or ";
+        text += values[i];
+    }
+    return text;
+}
+
+/* True if the index type (upper case) accepts this dist value, in any case. */
+inline bool MyVectorDistSupported(const std::string& typeUpper,
+                                  const std::string& dist) {
+    const char* const* values = MyVectorDistValuesForType(typeUpper);
+    for (size_t i = 0; values && values[i]; i++) {
+        const std::string v(values[i]);
+        if (v.size() != dist.size())
+            continue;
+        bool same = true;
+        for (size_t j = 0; same && j < v.size(); j++)
+            same = (std::toupper(static_cast<unsigned char>(v[j])) ==
+                    std::toupper(static_cast<unsigned char>(dist[j])));
+        if (same)
+            return true;
+    }
+    return false;
+}
+
 /* Escape a value for safe interpolation into a single-quoted SQL string
  * literal (default SQL mode: backslash escapes enabled). Equivalent to
  * mysql_real_escape_string()'s default behavior, reimplemented locally
