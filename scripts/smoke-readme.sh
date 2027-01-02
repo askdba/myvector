@@ -44,8 +44,8 @@ ensure_container_running() {
 
 MAX_ATTEMPTS=120
 
-# Wait until the server answers and the MyVector functions are there, twice in a row
-# (the entrypoint's temporary server answers too, and is then shut down).
+# Wait until the final server answers (over TCP, see below) and the MyVector
+# functions are there, twice in a row.
 wait_for_myvector() {
 	local ready_streak=0 udf_streak=0 udf_ready=0
 	echo "Waiting for MySQL and MyVector UDFs to be ready..."
