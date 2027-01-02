@@ -226,6 +226,22 @@ int main() {
                    "dist: empty, prefix, longer value and unknown type are refused");
     }
 
+    {
+        // The column type the MYVECTOR(...) DDL declares (#397). A bit-vector column
+        // (HNSW_BV) is VARBINARY also where the server has VECTOR (MySQL 9.0 and later):
+        // a VECTOR(dim) column holds dim floats and refuses dim/8 bytes of bits.
+        CHECK_EQ(MyVectorColumnSqlType("HNSW", 768, 3072, true), "VECTOR(768)",
+                 "column type: HNSW with VECTOR");
+        CHECK_EQ(MyVectorColumnSqlType("KNN", 4, 16, true), "VECTOR(4)",
+                 "column type: KNN with VECTOR");
+        CHECK_EQ(MyVectorColumnSqlType("HNSW_BV", 64, 8, true), "VARBINARY(8)",
+                 "column type: HNSW_BV with VECTOR is VARBINARY");
+        CHECK_EQ(MyVectorColumnSqlType("HNSW", 768, 3080, false), "VARBINARY(3080)",
+                 "column type: HNSW without VECTOR");
+        CHECK_EQ(MyVectorColumnSqlType("HNSW_BV", 64, 16, false), "VARBINARY(16)",
+                 "column type: HNSW_BV without VECTOR");
+    }
+
     if (failures) {
         std::printf("\n%d check(s) failed\n", failures);
         return 1;

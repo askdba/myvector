@@ -239,6 +239,10 @@ def run_tests(srv, args, component, rnd, failures):
     # exit before the 10000 cap. Hamming distances tie often: a row counts as
     # a hit if it is no farther than the k-th exact distance.
     bv_dim, bv_rows = 64, 5000
+    # Components: a hand-written VARBINARY column with the comment, the form
+    # the docs give as the alternative to the MYVECTOR(...) DDL. The DDL for a
+    # bit-vector column is covered on components by test-filtered-ann.py and
+    # test-hnsw-bv-column.py (#397).
     if component:
         srv.sql(f"""CREATE TABLE tb (id INT PRIMARY KEY, cat INT NOT NULL,
             v VARBINARY({bv_dim // 8 + 64}) COMMENT 'MYVECTOR COLUMN """

@@ -100,6 +100,29 @@ to the issue tracking it. Items marked *(untested)* are not verified by this pro
   whatever its `dist` says. To get rid of the log line, change `dist=` in the column
   comment with `ALTER TABLE ... MODIFY` to a value the type takes (`dist=L2` gives the
   same index) and rebuild the index.
+- **A `MYVECTOR(type=HNSW_BV,...)` column is `VARBINARY` on every MySQL version**
+  ([#397](https://github.com/askdba/myvector/issues/397)). Up to v1.26.12.1 the DDL made it
+  `VECTOR(dim)` on MySQL 9.0 and later, like a column of float vectors. A bit vector is
+  `dim/8` bytes of bits, and a `VECTOR` column takes only the ones that happen to read as
+  floats: the others fail with `ERROR 6136 ... cannot be converted to 'vector' type` (a
+  length that is not a multiple of 4 bytes, or bytes that read as a NaN or infinite float).
+  MySQL 8.0 and 8.4 were not affected. A column created that way is still `VECTOR(dim)`
+  after the upgrade, and its index builds, loads and searches as before with the rows the
+  column took. To make it take every bit vector, run `ALTER TABLE t MODIFY v
+  MYVECTOR(type=HNSW_BV,dim=...,...)` with the column's options: the column becomes
+  `VARBINARY` and keeps its rows. Then insert the rows that were refused and rebuild the
+  index (an `online=Y` index gets them by itself). A table that holds no rows can as well
+  be dropped and created again. Run the `ALTER TABLE` in strict SQL mode (the default):
+  without it MySQL may cut a value that is too long instead of refusing the statement. If
+  the `ALTER TABLE` fails with `Data too long for column`, nothing is changed, and the
+  column holds values of more than `dim/8` bytes:
+  `myvector_construct(..., 'i=float,o=bv')` returns whole 8-byte words, so 16 bytes for
+  `dim=72`. Such a value does not fit a `MYVECTOR(type=HNSW_BV,...)` column on any MySQL
+  version; use a `dim` that is a multiple of 64 with `i=float,o=bv`.
+- **`myvector_display()` prints a bit vector as floats on MySQL 9.0 and later.** A stored
+  value has no type marker there (on MySQL 8.0 and 8.4 it has one, and the bytes are
+  printed as numbers from 0 to 255), so the function reads every value as floats. Use
+  `HEX(v)` to look at a bit vector.
 - **`type` is case-insensitive** since v1.26.9-rc2 (`hnsw` and `HNSW` both build HNSW).
   A column comment written without the `|` marker (`MYVECTOR COLUMN type=hnsw,...`) now
   builds HNSW; on earlier versions it silently built a brute-force KNN index.
